@@ -1,0 +1,111 @@
+{
+  "test_id": "t003",
+  "name": "Quick check",
+  "description": "Fast functional check, about 25 s: connect, enable, hold, step +5 and -5 deg with 1 s dwells, 8 s sine, hold, disable. Uses the stored center; no find-center.",
+  "type": "sequential",
+  "steps": [
+    {
+      "op": "connect",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "select",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "limits",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "position_window_rad": 6.5
+      }
+    },
+    {
+      "op": "enable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "hold",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "move",
+      "node": 1,
+      "move_id": "m003",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "dwell",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 1.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "move",
+      "node": 1,
+      "move_id": "m008",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "dwell",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 1.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "move",
+      "node": 1,
+      "move_id": "m009",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "hold",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "disable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ],
+  "dut": {
+    "name": "Axon rotary actuator",
+    "part_number": "RB430-02",
+    "require_serial": true
+  }
+}

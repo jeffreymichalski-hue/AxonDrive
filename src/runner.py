@@ -1,0 +1,416 @@
+"""MotionRunner: turns Moves and test primitives into master commands, blocking until each
+completes (or fails, or is aborted). Used by the TestEngine; the GUI's own buttons keep their
+interactive generators. Everything here is headless, so it runs against the simulator."""
+import math
+import threading
+import time
+from typing import Callable, Dict, Optional, Tuple
+
+from . import axon_defs as D
+from .master import AxonMaster, Limits
+from .motion import Move, NodeCal, load_nodes, save_nodes
+
+TICK_S = 0.02
+
+
+class MotionRunner:
+    def __init__(self, get_master: Callable[[], Optional[AxonMaster]], make_master: Callable[[], AxonMaster], log: Callable[[str], None]):
+        self.get_master = get_master
+        self.make_master = make_master          # creates (and registers) a new AxonMaster with the chosen backend
+        self.log = log
+        self.nodes: Dict[int, NodeCal] = load_nodes()
+        self._ff_center = 0.0
+
+    # ---- helpers ----
+    def _deg(self, pos_rad: float, node: int = 1) -> str:
+        """Report positions in degrees from the node's center (0 = center); absolute if no center."""
+        c = self.nodes.get(node)
+        if c is not None and c.center_rad is not None:
+            return "%+.2f deg" % math.degrees(pos_rad - c.center_rad)
+        return "%+.2f deg (abs)" % math.degrees(pos_rad)
+
+    def _m(self) -> AxonMaster:
+        m = self.get_master()
+        if m is None:
+            raise RuntimeError("no master: run connect first")
+        return m
+
+    def _kick(self, m):
+        m.kick()
+
+    def _cal(self, node: int) -> NodeCal:
+        return self.nodes.setdefault(node, NodeCal(node=node))
+
+    def _center(self, node: int) -> float:
+        c = self._cal(node)
+        if c.center_rad is None:
+            raise RuntimeError("node %d has no center: run find_center first" % node)
+        return c.center_rad
+
+    # ---- primitives ----
+    def connect(self) -> Tuple[bool, str]:
+        m = self.get_master()
+        if m is None or not m.slaves:
+            m = self.make_master()
+            m.open_and_scan()
+        axons = [s for s in m.slaves if s.is_axon]
+        return (len(axons) > 0), "%d slave(s), %d Axon" % (len(m.slaves), len(axons))
+
+    def select(self, node: int) -> Tuple[bool, str]:
+        m = self._m()
+        pos = node - 1
+        if pos < 0 or pos >= len(m.slaves):
+            return False, "node %d not on the bus" % node
+        if not m.running:
+            m.select(pos)
+            if not m.start():
+                return False, m.last_error
+        cal = self._cal(node)
+        cal.gear_ratio = m.gear_ratio
+        cal.serial = m.slaves[pos].name
+        return True, "node %d in OP, gear ratio %.0f" % (node, m.gear_ratio)
+
+    def apply_limits(self, params: Dict) -> Tuple[bool, str]:
+        m = self._m()
+        cur = m.limits
+        vals = {k: float(params.get(k, getattr(cur, k))) for k in Limits.__dataclass_fields__}
+        m.limits = Limits(**vals)
+        return True, str(m.limits)
+
+    def enable(self) -> Tuple[bool, str]:
+        m = self._m()
+        m.enable()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 4.0:
+            self._kick(m)
+            if m.enable_phase == "enabled":
+                # let the alignment finish if it is running
+                t1 = time.monotonic()
+                while "COMMUTATION_INCOMPLETE" in m.telemetry.get("info_flags", "") and time.monotonic() - t1 < 5.0:
+                    self._kick(m); time.sleep(TICK_S)
+                return True, "enabled at %s" % self._deg(m.enable_position or 0.0)
+            if not m.enable_requested and m.enable_phase == "":
+                return False, m.last_error or "enable refused"
+            time.sleep(TICK_S)
+        return False, "enable did not complete"
+
+    def disable(self) -> Tuple[bool, str]:
+        m = self._m()
+        m.targets.mode = D.MODES["OFF"]
+        m.disable()
+        return True, "disabled"
+
+    def deenergize(self, params: Dict) -> Tuple[bool, str]:
+        """Disable the drive (voltage off, mode OFF) and wait for the firmware to report MOTOR_DISABLED.
+        Passes only on confirmation, so a test that ends with this step is known to have left the
+        motor de-energized."""
+        m = self._m()
+        m.sweep_active = False
+        m.targets.mode = D.MODES["OFF"]
+        m.disable()
+        timeout = float(params.get("timeout_s", 3.0))
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            self._kick(m)
+            if int(m.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_MOTOR_DISABLED_BIT:
+                return True, "motor de-energized (MOTOR_DISABLED confirmed in %.2f s)" % (time.monotonic() - t0)
+            time.sleep(TICK_S)
+        return False, "disable sent but MOTOR_DISABLED not reported within %.0f s" % timeout
+
+    def hold(self, kp=None, kd=None) -> Tuple[bool, str]:
+        m = self._m()
+        p = m.position() or 0.0
+        m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        m.set_targets(position_rad=p, velocity_radps=0.0, effort_nm=0.0,
+                      kp=float(kp if kp is not None else m.targets.kp or 150.0), kd=float(kd if kd is not None else m.targets.kd or 1.25))
+        return True, "holding at %s" % self._deg(p)
+
+    def halt(self) -> Tuple[bool, str]:
+        m = self._m()
+        m.sweep_active = False
+        return self.hold()
+
+    def _drive_lost(self, m) -> Optional[str]:
+        """Reason the move cannot continue, or None: link lost, stopping fault, drive disabled."""
+        if m.link_lost_at is not None:
+            return "link lost"
+        if m.telemetry.get("fault_flags"):
+            return "fault: " + m.telemetry["fault_flags"]
+        if not (m.status_word & D.SW_OPERATION_ENABLED):
+            return "drive disabled" + ((": " + m.stop_reason) if getattr(m, "stop_reason", "") else "")
+        return None
+
+    # ---- feed-forward ----
+    def _ff(self, mv: Move, pos_rad: float, center_rad: float) -> float:
+        """Constant + gravity feed-forward at this position (N m at the output)."""
+        ang = mv.from_rad(pos_rad - center_rad) if mv.motor_type == "rotary" else 0.0
+        return mv.ff_torque_nm + mv.gravity_nm * math.sin(math.radians(ang - mv.gravity_zero_deg))
+
+    # ---- moves ----
+    def run_move(self, mv: Move, abort: threading.Event) -> Tuple[bool, str]:
+        m = self._m()
+        if not (m.status_word & D.SW_OPERATION_ENABLED):
+            return False, "drive is not enabled"
+        errs = mv.validate()
+        if errs:
+            return False, "; ".join(errs)
+        if mv.kind == "dwell":
+            return self._dwell(mv.duration_s, abort)
+        if mv.kind == "find_center":
+            # the move's speed is the slow approach speed near a known stop; fast travel is always 45 deg/s
+            return self.find_center(mv.node, {"fast": 50.0, "slow": min(mv.speed, 50.0)}, abort, mv)
+        m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        m.set_targets(kp=mv.kp, kd=mv.kd, effort_nm=0.0, velocity_radps=0.0)
+        p0 = m.position() or 0.0
+        if mv.kind == "hold":
+            m.set_targets(position_rad=p0, effort_nm=self._ff(mv, p0, center))
+            return True, "holding at %s" % self._deg(p0, mv.node)
+        # limits in rad, absolute, from the node's center
+        center = self._center(mv.node) if mv.kind in ("ramp", "sweep") else (self._cal(mv.node).center_rad or p0)
+        self._ff_center = center
+        lo, hi = center - mv.to_rad(mv.minus_limit), center + mv.to_rad(mv.plus_limit)
+        if mv.kind == "step":
+            goal = min(hi, max(lo, p0 + mv.to_rad(mv.amplitude)))
+            m.set_targets(position_rad=goal, effort_nm=self._ff(mv, goal, center))
+            return self._complete(mv, goal, abort)
+        if mv.kind == "ramp":
+            goal = min(hi, max(lo, center + mv.to_rad(mv.target)))
+            return self._profile(mv, p0, goal, abort)
+        if mv.kind == "sine":
+            A, w = mv.to_rad(mv.amplitude), 2 * math.pi / max(mv.period_s, 0.05)
+            t0 = time.monotonic()
+            dur = mv.timeout_s
+            while time.monotonic() - t0 < dur and not abort.is_set():
+                el = time.monotonic() - t0
+                pt = min(hi, max(lo, p0 + A * math.sin(w * el)))
+                m.set_targets(position_rad=pt, velocity_radps=A * w * math.cos(w * el), effort_nm=self._ff(mv, pt, center))
+                self._kick(m)
+                lost = self._drive_lost(m)
+                if lost:
+                    return False, lost
+                time.sleep(TICK_S)
+            m.set_targets(position_rad=m.position() or p0, velocity_radps=0.0)
+            return (not abort.is_set()), ("sine ran %.1f s" % (time.monotonic() - t0))
+        if mv.kind == "sweep":
+            return self._sweep(mv, lo, hi, abort)
+        return False, "unsupported kind %s" % mv.kind
+
+    def dwell(self, s, abort):
+        return self._dwell(s, abort)
+
+    def _dwell(self, s, abort):
+        t0 = time.monotonic()
+        m = self.get_master()
+        while time.monotonic() - t0 < s and not abort.is_set():
+            if m:
+                self._kick(m)
+            time.sleep(TICK_S)
+        return (not abort.is_set()), "dwelt %.1f s" % s
+
+    def _complete(self, mv: Move, goal: float, abort: threading.Event) -> Tuple[bool, str]:
+        """Timed completion: within tolerance before the timeout; continuous: hold for timeout_s."""
+        m = self._m()
+        tol = mv.to_rad(mv.tolerance)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < mv.timeout_s:
+            if abort.is_set():
+                return False, "aborted"
+            lost = self._drive_lost(m)
+            if lost:
+                return False, lost
+            p = m.position() or 0.0
+            if mv.completion == "timed" and abs(p - goal) <= tol:
+                return True, "reached %s (goal %s) in %.1f s" % (self._deg(p, mv.node), self._deg(goal, mv.node), time.monotonic() - t0)
+            self._kick(m); time.sleep(TICK_S)
+        if mv.completion == "continuous":
+            return True, "held %.1f s" % mv.timeout_s
+        p = m.position() or 0.0
+        return False, "did not reach %s in %.1f s (at %s, error %.2f deg, tolerance %.2f %s)" % (
+            self._deg(goal, mv.node), mv.timeout_s, self._deg(p, mv.node), math.degrees(abs(p - goal)), mv.tolerance, mv.units)
+
+    def _profile(self, mv: Move, p0: float, goal: float, abort: threading.Event) -> Tuple[bool, str]:
+        """Trapezoidal target ramp at mv.speed with mv.accel, then timed completion at the goal."""
+        m = self._m()
+        v, a = mv.to_rad(mv.speed), max(mv.to_rad(mv.accel), 1e-6)
+        dist = goal - p0
+        sgn = 1.0 if dist >= 0 else -1.0
+        t0 = time.monotonic()
+        cur_v, pos = 0.0, p0
+        last = t0
+        while abs(pos - goal) > 1e-4 and not abort.is_set():
+            now = time.monotonic(); dt = now - last; last = now
+            remaining = abs(goal - pos)
+            v_allowed = max(min(v, math.sqrt(2 * a * remaining)), 0.02 * v)   # decelerate into the goal, never below a crawl
+            cur_v = min(v_allowed, cur_v + a * dt)
+            pos += sgn * cur_v * dt
+            if (sgn > 0 and pos > goal) or (sgn < 0 and pos < goal):
+                pos = goal
+            m.set_targets(position_rad=pos, velocity_radps=sgn * cur_v, effort_nm=self._ff(mv, pos, self._ff_center))
+            self._kick(m)
+            lost = self._drive_lost(m)
+            if lost:
+                return False, lost
+            if time.monotonic() - t0 > mv.timeout_s:
+                break
+            time.sleep(TICK_S)
+        m.set_targets(position_rad=goal, velocity_radps=0.0)
+        return self._complete(mv, goal, abort)
+
+    def _sweep(self, mv: Move, lo: float, hi: float, abort: threading.Event) -> Tuple[bool, str]:
+        m = self._m()
+        v = mv.to_rad(mv.speed)
+        dur = mv.timeout_s           # a continuous move runs for timeout_s inside a test, then holds
+        t0 = time.monotonic()
+        sgn = 1.0
+        pos = m.position() or lo
+        last = t0
+        legs = 0
+        while time.monotonic() - t0 < dur and not abort.is_set():
+            now = time.monotonic(); dt = now - last; last = now
+            pos += sgn * v * dt
+            if pos >= hi:
+                pos, sgn, legs = hi, -1.0, legs + 1
+            elif pos <= lo:
+                pos, sgn, legs = lo, 1.0, legs + 1
+            m.set_targets(position_rad=pos, velocity_radps=sgn * v, effort_nm=self._ff(mv, pos, self._ff_center))
+            self._kick(m)
+            lost = self._drive_lost(m)
+            if lost:
+                return False, lost
+            time.sleep(TICK_S)
+        m.set_targets(position_rad=m.position() or pos, velocity_radps=0.0)
+        return (not abort.is_set()), "swept %d leg(s) in %.1f s" % (legs, time.monotonic() - t0)
+
+    def home(self, node: int, params: Dict, abort: threading.Event) -> Tuple[bool, str]:
+        """Ramp to the node's center (0 deg) with acceleration and deceleration, settle within
+        `tolerance` deg (default 1.0) inside `timeout_s` (default 20), and hold there."""
+        m = self._m()
+        if not (m.status_word & D.SW_OPERATION_ENABLED):
+            return False, "drive is not enabled"
+        center = self._center(node)
+        v = min(math.radians(float(params.get("speed", 45.0))), 0.9 * m.limits.max_velocity_radps)
+        accel = math.radians(float(params.get("accel", 120.0)))
+        tol = math.radians(float(params.get("tolerance", 1.0)))
+        timeout = float(params.get("timeout_s", 20.0))
+        m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        m.set_targets(kp=float(params.get("kp", 150.0)), kd=float(params.get("kd", 1.25)), effort_nm=0.0)
+        pos = m.position() or center
+        sgn = 1.0 if center >= pos else -1.0
+        t0 = time.monotonic(); last = t0; vc = 0.0
+        while (sgn > 0 and pos < center) or (sgn < 0 and pos > center):
+            if abort.is_set():
+                return False, "aborted"
+            now = time.monotonic(); dt = now - last; last = now
+            remaining = abs(center - pos)
+            vc = min(v, vc + accel * dt, max(math.sqrt(2 * accel * remaining), 0.05 * v))
+            pos += sgn * vc * dt
+            if (sgn > 0 and pos > center) or (sgn < 0 and pos < center):
+                pos = center
+            m.set_targets(position_rad=pos, velocity_radps=sgn * vc)
+            self._kick(m)
+            lost = self._drive_lost(m)
+            if lost:
+                return False, lost
+            if time.monotonic() - t0 > timeout:
+                break
+            time.sleep(TICK_S)
+        m.set_targets(position_rad=center, velocity_radps=0.0)
+        while time.monotonic() - t0 < timeout:
+            if abort.is_set():
+                return False, "aborted"
+            lost = self._drive_lost(m)
+            if lost:
+                return False, lost
+            p = m.position() or 0.0
+            if abs(p - center) <= tol:
+                return True, "at center (%s) in %.1f s, holding" % (self._deg(p, node), time.monotonic() - t0)
+            self._kick(m); time.sleep(TICK_S)
+        p = m.position() or 0.0
+        return False, "did not reach center in %.0f s (at %s)" % (timeout, self._deg(p, node))
+
+    def find_center(self, node: int, params: Dict, abort: threading.Event, mv: Optional[Move] = None) -> Tuple[bool, str]:
+        """Find both end stops by stall and store the midpoint as the node's center.
+        Fast: travels at `fast` deg/s (default 45, capped by the velocity clamp) with an acceleration
+        ramp, slowing to `slow` deg/s (default 12; a `speed` param is taken as `slow`) inside
+        `slow_zone` deg (default 10) of a stop known from a previous calibration. Without a previous calibration the whole search runs at the fast
+        speed; the stall detector and the spring clamp keep the touch gentle either way. Then returns
+        to the center at the fast speed and dwells 2 s. About 12 s for 200 deg of travel."""
+        m = self._m()
+        if not (m.status_word & D.SW_OPERATION_ENABLED):
+            return False, "drive is not enabled"
+        rotary = (mv is None or mv.motor_type == "rotary")
+        conv = (lambda d: math.radians(d)) if rotary else (lambda d: d / 1000.0)
+        # "speed" (from older steps and from a move file) is the SLOW approach speed; fast travel is 45 deg/s unless "fast" is given
+        v_fast = min(conv(float(params.get("fast", 50.0))), 0.9 * m.limits.max_velocity_radps)
+        v_slow = min(conv(float(params.get("slow", params.get("speed", 12.0)))), v_fast)
+        zone = conv(float(params.get("slow_zone", 6.0)))
+        accel = conv(float(params.get("accel", 120.0)))
+        kp, kd = float(params.get("kp", 150.0)), float(params.get("kd", 1.25))
+        prev = self.nodes.get(node)
+        known = {+1.0: prev.stop_pos_rad, -1.0: prev.stop_neg_rad} if (prev and prev.stop_pos_rad is not None and prev.stop_neg_rad is not None) else {}
+        m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        m.set_targets(kp=kp, kd=kd, effort_nm=0.0)
+        m.sweep_active = True
+        stops = {}
+        t_all = time.monotonic()
+        try:
+            for sgn in (+1.0, -1.0):
+                pos = m.position() or 0.0
+                m._stall_since, m.stalled = None, False
+                t0 = time.monotonic(); last = t0; v = 0.0
+                while not abort.is_set():
+                    now = time.monotonic(); dt = now - last; last = now
+                    # speed: slow inside the zone of a known stop, fast elsewhere; accelerate smoothly
+                    v_cmd = v_fast
+                    if sgn in known and abs(known[sgn] - pos) < zone:
+                        v_cmd = v_slow
+                    v = min(v_cmd, v + accel * dt) if v_cmd >= v else v_cmd
+                    pos += sgn * v * dt
+                    m.set_targets(position_rad=pos, velocity_radps=sgn * v)
+                    self._kick(m)
+                    if m.stalled:
+                        stops[sgn] = m.position() or pos
+                        self.log("find_center: stop at %.2f deg (abs) going %s, %.1f s" % (math.degrees(stops[sgn]), "+" if sgn > 0 else "-", time.monotonic() - t0))
+                        break
+                    lost = self._drive_lost(m)
+                    if lost:
+                        return False, "%s while finding the %s stop" % (lost, "+" if sgn > 0 else "-")
+                    if time.monotonic() - t0 > float(params.get("timeout_s", 60.0)):
+                        return False, "no stop found going %s in %.0f s" % ("+" if sgn > 0 else "-", time.monotonic() - t0)
+                    time.sleep(TICK_S)
+                if abort.is_set():
+                    return False, "aborted"
+                m.set_targets(position_rad=stops[sgn] - sgn * 0.03, velocity_radps=0.0)   # back off the stop
+                self._dwell(0.3, abort)
+        finally:
+            m.sweep_active = False
+        v = v_fast
+        cal = self._cal(node)
+        cal.stop_pos_rad, cal.stop_neg_rad = stops[1.0], stops[-1.0]
+        cal.center_rad = 0.5 * (stops[1.0] + stops[-1.0])
+        cal.gear_ratio = m.gear_ratio
+        if mv is not None:
+            cal.motor_type = mv.motor_type
+        self.nodes[node] = cal
+        save_nodes(self.nodes)
+        # ramp to the center at the search speed, settle, dwell 2 s there
+        pos = m.position() or cal.center_rad
+        sgn = 1.0 if cal.center_rad >= pos else -1.0
+        last = time.monotonic(); t0 = last; vc = 0.0
+        while (sgn > 0 and pos < cal.center_rad) or (sgn < 0 and pos > cal.center_rad):
+            if abort.is_set():
+                return False, "aborted on the way to center"
+            now = time.monotonic(); dt = now - last; last = now
+            remaining = abs(cal.center_rad - pos)
+            vc = min(v_fast, vc + accel * dt, max(math.sqrt(2 * accel * remaining), 0.05 * v_fast))   # decelerate into the center
+            pos += sgn * vc * dt
+            pos = cal.center_rad if (sgn > 0 and pos > cal.center_rad) or (sgn < 0 and pos < cal.center_rad) else pos
+            m.set_targets(position_rad=pos, velocity_radps=sgn * vc)
+            self._kick(m); time.sleep(TICK_S)
+            if time.monotonic() - t0 > 60:
+                break
+        m.set_targets(position_rad=cal.center_rad, velocity_radps=0.0)
+        self._dwell(2.0, abort)
+        here = m.position() or cal.center_rad
+        return True, "stops %+.1f / %+.1f deg from center, travel %.1f deg; at center (%.2f deg) and dwelt 2 s; %.1f s total" % (
+            math.degrees(cal.stop_neg_rad - cal.center_rad), math.degrees(cal.stop_pos_rad - cal.center_rad), math.degrees(cal.travel_rad), math.degrees(here - cal.center_rad), time.monotonic() - t_all)

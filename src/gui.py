@@ -1,0 +1,1251 @@
+"""AxonDrive - the Axon EtherCAT master GUI, a small Tk application in the AESCANS style:
+a numbered step list on the left, one panel per step on the right, a log at the bottom,
+and an E-STOP that is always visible.
+
+Steps
+  1 Connect    - open the laptop's native Ethernet port (or the simulator), scan the bus,
+                 list every slave and flag the Axons; spinner cursor, 20 s timeout
+  2 Select     - choose one Axon, read its PDO layout and fixed-point scales
+  3 Limits     - set the software limits the master enforces
+  4 Enable     - CiA 402 power-on sequence, with fault display
+  5 Move       - jog, step and sine moves in impedance / velocity / effort / current modes
+  6 Monitor    - live telemetry, strip chart, parameter reader
+
+Run:  python run_axondrive.py            (hardware, needs pysoem and raw-socket rights)
+      python run_axondrive.py --sim      (no hardware)
+"""
+import math
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from . import axon_defs as D
+from .master import AxonMaster, PysoemBackend, SimBackend, Limits
+from .gui_test import TestPagesMixin
+
+STEPS = ["1  Connect", "2  Select Device", "3  Limits", "4  Enable", "5  Move", "6  Test", "7  Monitor"]
+CONNECT_TIMEOUT_S = 20.0
+BG_DARK, BG_PANEL, ACCENT, OK, BAD, WARN = "#1b1f23", "#f1f3f5", "#0b7285", "#2b8a3e", "#c92a2a", "#e8590c"
+
+
+class TimeChart(tk.Canvas):
+    """Plots named signals against time from the master's 400 Hz history. One band per signal,
+    auto-scaled; min/max decimation so single-cycle spikes still show."""
+    PALETTE = ["#0b7285", "#2b8a3e", "#e8590c", "#862e9c", "#c92a2a", "#1864ab", "#5f3dc4", "#495057"]
+
+    def __init__(self, parent, width=1000, height=420):
+        super().__init__(parent, width=width, height=height, bg="white", highlightthickness=1, highlightbackground="#ccc")
+        self.names = []
+        self.bind("<Configure>", lambda e: None)
+
+    def set_names(self, names):
+        self.names = list(names)
+
+    def draw(self, t_rel, series, window_s, t_end_offset_s):
+        self.delete("all")
+        w, h = self.winfo_width() or int(self["width"]), self.winfo_height() or int(self["height"])
+        if not self.names:
+            self.create_text(w / 2, h / 2, text="select signals to plot", fill="#999"); return
+        band = h / len(self.names)
+        if getattr(self, "stopped", False):
+            self.create_text(w - 8, 8, anchor="ne", text="STOPPED - scroll to pan, Run plot to resume", fill="#c92a2a", font=("TkDefaultFont", 9, "bold"))
+        t_end = -t_end_offset_s
+        t_start = t_end - window_s
+        tx = lambda t: (t - t_start) / window_s * w
+        # time grid
+        for k in range(0, 11):
+            t = t_start + window_s * k / 10
+            xg = tx(t)
+            self.create_line(xg, 0, xg, h, fill="#eee")
+            self.create_text(xg + 2, h - 8, anchor="w", text="%.1fs" % t, fill="#999", font=("TkDefaultFont", 7))
+        for k, n in enumerate(self.names):
+            col = self.PALETTE[k % len(self.PALETTE)]
+            y0 = k * band
+            self.create_line(0, y0 + band, w, y0 + band, fill="#ddd")
+            vals = series.get(n, [])
+            pts = [(t, v) for t, v in zip(t_rel, vals) if v == v]
+            if len(pts) < 2:
+                self.create_text(6, y0 + 8, anchor="w", text="%s  (no data)" % getattr(self, "display_names", {}).get(n, n), fill=col, font=("TkDefaultFont", 8)); continue
+            lo, hi = min(v for _, v in pts), max(v for _, v in pts)
+            if hi - lo < 1e-9:
+                hi, lo = hi + 0.5, lo - 0.5
+            coords = []
+            for t, v in pts:
+                coords.extend((tx(t), y0 + band - (v - lo) / (hi - lo) * (band - 16) - 8))
+            self.create_line(*coords, fill=col, width=1)
+            shown = getattr(self, "display_names", {}).get(n, n)
+            self.create_text(6, y0 + 8, anchor="w", text="%s  last %.4f  [%.4g .. %.4g]" % (shown, pts[-1][1], lo, hi), fill=col, font=("TkDefaultFont", 8))
+
+
+class AxonGui(TestPagesMixin, tk.Tk):
+    def __init__(self, simulate=False):
+        super().__init__()
+        self.title("AxonDrive  -  EtherCAT master for the RB430 Axon 6.2")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry("%dx%d+0+0" % (min(1400, sw - 40), min(1060, sh - 80)))
+        self.minsize(1000, 700)
+        self.simulate = simulate
+        self.master_: AxonMaster = None
+        self.logq = queue.Queue()
+        self.step = 0
+        self.closing = False
+        self.move_gen = None       # motion generator state
+        self._init_test_support()
+        from .motion import load_settings
+        self.units = load_settings().get("units", "deg")
+        self.unit_labels, self.unit_vars = [], []
+        self._build()
+        self.btn_mode.configure(text="Mode: %s" % self.app_mode.capitalize())
+        self.btn_units.configure(text="Units: %s" % self.units)
+        self._units_applied = "deg"
+        self._apply_units()
+        self.after(100, self._apply_mode)
+        icon = self._load_logo(128)
+        if icon:
+            try:
+                self.iconphoto(True, icon)
+                self.icon_img = icon
+            except tk.TclError:
+                pass
+        from . import __version__
+        from . import master as _m
+        if getattr(_m, "__version__", None) != __version__:
+            self.log("warning: gui %s and master %s are different versions; copy both files" % (__version__, getattr(_m, "__version__", "<0.1.8")))
+        self.after(50, self._tick)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------------------------------------------------------------- layout
+    def _build(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Step.TLabel", font=("TkDefaultFont", 11), padding=6)
+        style.configure("StepActive.TLabel", font=("TkDefaultFont", 11, "bold"), foreground="white", background=ACCENT, padding=6)
+        # all buttons teal unless a page says otherwise
+        style.configure("TButton", background=ACCENT, foreground="white", bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, padding=4)
+        style.map("TButton", background=[("active", "#095c6b"), ("disabled", "#9aa5ab")], foreground=[("disabled", "#eeeeee")])
+        for name, bg, act in (("Green.TButton", "#1e6b3a", "#17542d"), ("Red.TButton", BAD, "#a61e1e"), ("Orange.TButton", WARN, "#c94c09")):
+            style.configure(name, background=bg, foreground="white", bordercolor=bg, lightcolor=bg, darkcolor=bg, padding=4)
+            dis = {"Orange.TButton": "#c9b8a8", "Red.TButton": "#c98f8f"}.get(name, "#9aa5ab")
+            style.map(name, background=[("active", act), ("disabled", dis)], foreground=[("disabled", "#f3f3f3")])
+        style.configure("Estop.TButton", font=("TkDefaultFont", 14, "bold"), foreground="white", background=BAD, bordercolor=BAD, lightcolor=BAD, darkcolor=BAD)
+        style.map("Estop.TButton", background=[("active", "#a61e1e")])
+        style.configure("BigSel.TButton", font=("TkDefaultFont", 12, "bold"), padding=8, background=ACCENT, foreground="white", bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT)
+        style.configure("BigGreen.TButton", font=("TkDefaultFont", 12, "bold"), padding=8, background="#1e6b3a", foreground="white", bordercolor="#1e6b3a", lightcolor="#1e6b3a", darkcolor="#1e6b3a")
+        style.map("BigGreen.TButton", background=[("active", "#17542d"), ("disabled", "#9aa5ab")])
+        style.configure("Big.TLabel", font=("TkDefaultFont", 13, "bold"))
+
+        # banner first: images/axondrive_banner.png (logo + "AxonDrive Test Suite" + runner), scaled to the window width
+        self.banner_src = None
+        self.banner_img = None
+        self.lbl_banner = None
+        try:
+            from PIL import Image as _PImage
+            self._pil_image = _PImage
+            self.banner_src = _PImage.open(self._asset("axondrive_banner.png")).convert("RGB")
+        except Exception:
+            self._pil_image = None
+        if self.banner_src is None:
+            try:
+                self.banner_img = tk.PhotoImage(file=self._asset("axondrive_banner.png"))
+                sw = self.winfo_screenwidth()
+                if self.banner_img.width() > sw - 40:        # no Pillow: integer shrink so it fits the screen
+                    k = -(-self.banner_img.width() // (sw - 40))
+                    self.banner_img = self.banner_img.subsample(k, k)
+            except Exception:
+                self.banner_img = None
+        self.lbl_banner = tk.Label(self, image=self.banner_img, bg="white", bd=0)
+        self.lbl_banner.pack(fill="x", side="top")
+        self.bind("<Configure>", self._on_resize)
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        ttk.Label(top, text="AxonDrive", style="Big.TLabel").pack(side="left")
+        self.btn_mode = ttk.Button(top, text="Mode: Developer", width=16, command=self._toggle_mode); self.btn_mode.pack(side="left", padx=10)
+        self.btn_units = ttk.Button(top, text="Units: deg", width=11, command=self._toggle_units); self.btn_units.pack(side="left", padx=2)
+        self.lbl_state = ttk.Label(top, text="no bus", foreground=WARN)
+        self.lbl_state.pack(side="left", padx=20)
+        ttk.Button(top, text="E-STOP", style="Estop.TButton", command=self.estop, width=10).pack(side="right")
+        self.lbl_estop = ttk.Label(top, text="ESTOP ?", font=("TkDefaultFont", 11, "bold"), foreground="#666")
+        self.lbl_estop.pack(side="right", padx=12)
+        cyc = ttk.Frame(top); cyc.pack(side="right", padx=12)
+        self.lbl_cycle = ttk.Label(cyc, text=""); self.lbl_cycle.pack(anchor="e")
+        self.lbl_pos = ttk.Label(cyc, text="abs ---   rel ---   delta ---", font=("TkFixedFont", 9)); self.lbl_pos.pack(anchor="e")
+
+        # vertical split: panels on top, Status Log below. The top pane has a minimum height so the
+        # step list and the Connect controls can never be squeezed away; the sash can be dragged.
+        TOP_MIN = 560
+        self.split = tk.PanedWindow(self, orient="vertical", sashwidth=8, sashrelief="raised", bd=0)
+        self.split.pack(fill="both", expand=True)
+        body = ttk.Frame(self.split)
+        self.split.add(body, minsize=TOP_MIN, stretch="never")
+        nav = ttk.Frame(body, width=180, padding=(6, 10))
+        nav.pack(side="left", fill="y")
+        self.step_labels = []
+        for i, s in enumerate(STEPS):
+            lbl = ttk.Label(nav, text=s, style="Step.TLabel", width=16, cursor="hand2")
+            lbl.pack(fill="x", pady=2)
+            lbl.bind("<Button-1>", lambda e, i=i: self.goto(i))
+            self.step_labels.append(lbl)
+        ttk.Separator(nav).pack(fill="x", pady=8)
+        self.btn_back = ttk.Button(nav, text="< Back", command=lambda: self.goto(self.step - 1))
+        self.btn_back.pack(fill="x", pady=2)
+        self.btn_next = ttk.Button(nav, text="Next >", command=lambda: self.goto(self.step + 1))
+        self.btn_next.pack(fill="x", pady=2)
+
+        self.panels = ttk.Frame(body, padding=8)
+        self.panels.pack(side="left", fill="both", expand=True)
+        self.frames = [self._p_interface(), self._p_select(), self._p_limits(), self._p_enable(), self._p_move(), self._p_test(), self._p_monitor()]
+
+        logf = ttk.LabelFrame(self.split, text="Status Log", padding=4)
+        self.logf = logf
+        self.split.add(logf, minsize=160, stretch="always")
+        bar = ttk.Frame(logf); bar.pack(fill="x")
+        self.log_bar = bar
+        ttk.Button(bar, text="Copy all", command=self._copy_log).pack(side="left")
+        ttk.Button(bar, text="Save ...", command=self._save_log).pack(side="left", padx=4)
+        ttk.Button(bar, text="Clear", command=self._clear_log).pack(side="left", padx=4)
+        self.btn_log_collapse = ttk.Button(bar, text="Hide log", width=11, command=self._toggle_log_collapse); self.btn_log_collapse.pack(side="left", padx=(10, 2))
+        self.btn_log_size = ttk.Button(bar, text="\u25b2 Expand log", width=14, command=self._toggle_log_size); self.btn_log_size.pack(side="left", padx=2)
+        self.log_collapsed = False
+        self.log_expanded = False
+        ttk.Label(bar, text="select with the mouse, Ctrl+C copies; Ctrl+A selects all", foreground="#666").pack(side="left", padx=10)
+        self.txt_log = tk.Text(logf, height=7, font=("TkFixedFont", 9), bg="#f8f9fa", wrap="none", undo=False)
+        sb = ttk.Scrollbar(logf, orient="vertical", command=self.txt_log.yview)
+        self.log_sb = sb
+        self.txt_log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.txt_log.pack(fill="both", expand=True)
+        # read-only without 'disabled' (which breaks Ctrl+C on Linux): swallow every edit key
+        self.txt_log.bind("<Key>", self._log_key)
+        self.txt_log.bind("<Control-a>", lambda e: (self.txt_log.tag_add("sel", "1.0", "end-1c"), "break")[1])
+        self.after(200, lambda: self.split.sash_place(0, 0, TOP_MIN))
+        self.goto(0)
+
+    @staticmethod
+    def _asset(name):
+        """Image files live in <project dir>/images (the directory holding run_axondrive.py)."""
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(root, "images", name)
+
+    def _load_logo(self, size):
+        """AxD icon from the project's images folder; None if the file or PNG support is missing."""
+        try:
+            return tk.PhotoImage(file=self._asset("axd_icon_%d.png" % size))
+        except Exception:
+            return None
+
+    def _on_resize(self, event):
+        """Scale the banner to the window width (aspect kept) when Pillow is available."""
+        if event.widget is not self or self.banner_src is None:
+            return
+        w = max(200, self.winfo_width())
+        if getattr(self, "_banner_w", 0) == w:
+            return
+        self._banner_w = w
+        h = max(40, int(self.banner_src.height * w / self.banner_src.width))
+        try:
+            from PIL import ImageTk
+            self.banner_img = ImageTk.PhotoImage(self.banner_src.resize((w, h), self._pil_image.LANCZOS))
+            self.lbl_banner.configure(image=self.banner_img)
+        except Exception:
+            pass
+
+    def goto(self, i):
+        i = max(0, min(len(STEPS) - 1, i))
+        if i != 5 and hasattr(self, "_hide_result_screen"):
+            self._hide_result_screen()
+        for k, lbl in enumerate(self.step_labels):
+            lbl.configure(style="StepActive.TLabel" if k == i else "Step.TLabel")
+        for k, f in enumerate(self.frames):
+            f.pack_forget()
+        self.frames[i].pack(fill="both", expand=True)
+        self.step = i
+        self.btn_back.state(["disabled"] if i == 0 else ["!disabled"])
+        self.btn_next.state(["disabled"] if i == len(STEPS) - 1 else ["!disabled"])
+
+    def log(self, msg):
+        self.logq.put("%s  %s" % (time.strftime("%H:%M:%S"), msg))
+
+    def _set_split(self, body_min, log_min, sash_y):
+        """Change the pane minimums first, let Tk apply them, then place the sash. Placing the sash
+        in the same event as a minsize change leaves it constrained by the old minimum."""
+        body = self.split.panes()[0]
+        self.split.paneconfigure(body, minsize=body_min)
+        self.split.paneconfigure(self.logf, minsize=log_min)
+        self.update_idletasks()
+        self.split.sash_place(0, 0, int(sash_y))
+        self.update_idletasks()
+        self.after(30, lambda: self.split.sash_place(0, 0, int(sash_y)))   # once more after layout settles
+
+    # ---- angular units: degrees or radians for everything the operator types or reads; positions are
+    #      shown relative to the node's center (0 = center) when one has been found. Internals stay rad/abs.
+    def _toggle_units(self):
+        self.units = "rad" if self.units == "deg" else "deg"
+        from .motion import save_settings
+        save_settings({"units": self.units})
+        self.btn_units.configure(text="Units: %s" % self.units)
+        self._apply_units()
+
+    def _center_rad(self):
+        c = self.runner.nodes.get(1) if hasattr(self, "runner") else None
+        return c.center_rad if (c is not None and c.center_rad is not None) else 0.0
+
+    def u_pos(self, rad):            # absolute rad -> display (from center, in units)
+        v = rad - self._center_rad()
+        return math.degrees(v) if self.units == "deg" else v
+
+    def u_pos_in(self, val):         # display -> absolute rad
+        v = math.radians(val) if self.units == "deg" else val
+        return v + self._center_rad()
+
+    def u_ang(self, rad):            # rate / amplitude: no center offset
+        return math.degrees(rad) if self.units == "deg" else rad
+
+    def u_ang_in(self, val):
+        return math.radians(val) if self.units == "deg" else val
+
+    def _apply_units(self):
+        """Relabel every unit-bearing control and rescale its current value."""
+        u = self.units
+        for lbl, fmt in getattr(self, "unit_labels", []):
+            lbl.configure(text=fmt % {"u": u, "v": u + "/s", "a": u + "/s\u00b2"})
+        prev = getattr(self, "_units_applied", "deg")
+        if prev != u:
+            k = (math.pi / 180.0) if u == "rad" else (180.0 / math.pi)
+            for var in getattr(self, "unit_vars", []):
+                try:
+                    var.set(round(float(var.get()) * k, 4))
+                except (ValueError, tk.TclError):
+                    pass
+        self._units_applied = u
+
+    ANGULAR = (("position", "rad"), ("velocity", "radps"), ("accel", "radps2"), ("position_rad", ""), ("velocity_radps", ""))
+
+    def disp_kind(self, name):
+        """'pos' / 'vel' / 'acc' for angular telemetry fields (and their cmd: twins), else None."""
+        n = name.split(":", 1)[-1]
+        if "position" in n and ("rad" in n or n == "position_rad"):
+            return "pos"
+        if "velocity" in n and "radps" in n:
+            return "vel"
+        if "accel" in n:
+            return "acc"
+        return None
+
+    def disp_value(self, name, v):
+        """Convert an angular field to the selected units; positions relative to the center."""
+        k = self.disp_kind(name)
+        if k is None or not isinstance(v, (int, float)) or v != v:
+            return v
+        if k == "pos":
+            # joint-side positions are center-referenced; motor-side ones are just rescaled
+            if "motor__" in name:
+                return self.u_ang(v)
+            return self.u_pos(v)
+        return self.u_ang(v)
+
+    def disp_name(self, name):
+        k = self.disp_kind(name)
+        if k is None:
+            return name
+        return "%s [%s%s]" % (name, self.units, {"pos": " from ctr" if "motor__" not in name else "", "vel": "/s", "acc": "/s\u00b2"}[k])
+
+    def _ulabel(self, parent, fmt, **kw):
+        """A label whose text carries %(u)s / %(v)s / %(a)s unit placeholders, relabelled on a units change."""
+        lbl = ttk.Label(parent, text=fmt % {"u": self.units, "v": self.units + "/s", "a": self.units + "/s\u00b2"}, **kw)
+        self.unit_labels.append((lbl, fmt))
+        return lbl
+
+    def _toggle_log_collapse(self):
+        """Hide: the log text disappears and the page gets the whole height; the bar stays so the log
+        can be shown again from any page. Lines keep accumulating while hidden."""
+        self.log_collapsed = not self.log_collapsed
+        h = self.winfo_height()
+        if self.log_collapsed:
+            self._log_sash_before = self.split.sash_coord(0)[1]
+            self.txt_log.pack_forget(); self.log_sb.pack_forget()
+            self.update_idletasks()
+            bar_h = self.log_bar.winfo_reqheight() + 36      # button row + LabelFrame title and padding
+            self._set_split(120, bar_h, h - bar_h - 10)
+            self.btn_log_collapse.configure(text="Show log")
+            self.btn_log_size.state(["disabled"])
+        else:
+            self.log_sb.pack(side="right", fill="y"); self.txt_log.pack(fill="both", expand=True)
+            if self.log_expanded:
+                self._set_split(120, 160, h * 0.25)
+            else:
+                self._set_split(560, 160, max(560, min(getattr(self, "_log_sash_before", 560), h - 190)))
+            self.txt_log.see("end")
+            self.btn_log_collapse.configure(text="Hide log")
+            self.btn_log_size.state(["!disabled"])
+
+    def _toggle_log_size(self):
+        """Expand: three quarters of the window to the log (the page shrinks below its usual minimum);
+        Contract: back to the normal split."""
+        h = self.winfo_height()
+        self.log_expanded = not self.log_expanded
+        if self.log_expanded:
+            self._log_sash_normal = self.split.sash_coord(0)[1]
+            self._set_split(120, 160, max(120, h * 0.25))
+            self.btn_log_size.configure(text="\u25bc Contract log")
+        else:
+            self._set_split(560, 160, max(560, min(getattr(self, "_log_sash_normal", 560), h - 190)))
+            self.btn_log_size.configure(text="\u25b2 Expand log")
+        self.txt_log.see("end")
+
+    def _log_key(self, e):
+        # allow copy / select / navigation, block everything that would edit
+        if e.state & 0x4 and e.keysym.lower() in ("c", "a"):
+            return None
+        if e.keysym in ("Up", "Down", "Left", "Right", "Prior", "Next", "Home", "End", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+            return None
+        return "break"
+
+    def _copy_log(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.txt_log.get("1.0", "end-1c"))
+        self.update()
+
+    @staticmethod
+    def _data_dir(sub):
+        """<project dir>/<sub>, created on demand (the project dir holds run_axondrive.py)."""
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        d = os.path.join(root, sub)
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _save_log(self):
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(defaultextension=".txt", initialdir=self._data_dir("status_logs"),
+                                            initialfile="axondrive_status_%s.txt" % time.strftime("%Y%m%d_%H%M%S"))
+        if path:
+            with open(path, "w") as fh:
+                fh.write(self.txt_log.get("1.0", "end-1c"))
+
+    def _clear_log(self):
+        self.txt_log.delete("1.0", "end")
+
+    # ------------------------------------------------------------- panels
+    def _panel(self, title):
+        f = ttk.Frame(self.panels)
+        ttk.Label(f, text=title, style="Big.TLabel").pack(anchor="w", pady=(0, 8))
+        return f
+
+    def _p_interface(self):
+        f = self._panel("1  Connect")
+        row = ttk.Frame(f); row.pack(anchor="w", pady=8)
+        ttk.Label(row, text="Host PC (EtherCAT Master) Interface:").pack(side="left")
+        self.lbl_if = ttk.Label(row, text="-", font=("TkFixedFont", 10)); self.lbl_if.pack(side="left", padx=6)
+        self.var_sim = tk.BooleanVar(value=self.simulate)
+        ttk.Checkbutton(f, text="Use the built-in simulator (no hardware)", variable=self.var_sim).pack(anchor="w", pady=4)
+        brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
+        self.btn_connect = ttk.Button(brow, text="Connect", style="BigGreen.TButton", command=self._open); self.btn_connect.pack(side="left")
+        self.btn_rescan = ttk.Button(brow, text="Rescan", command=self._open, state="disabled"); self.btn_rescan.pack(side="left", padx=6)
+        self.lbl_connect = ttk.Label(brow, text=""); self.lbl_connect.pack(side="left", padx=10)
+        ttk.Label(f, text="Slaves found on the bus", style="Big.TLabel").pack(anchor="w", pady=(10, 4))
+        cols = (("pos", "ECAT NODE #", 90), ("node", "NODE TYPE", 90), ("motor", "MOTOR TYPE", 100), ("hw", "HW VER", 80),
+                ("man", "MANUFACTURER", 110), ("id", "NODE ID", 100), ("rev", "NODE REV", 100), ("name", "NAME DATA", 230))
+        self.tree_slaves = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=8)
+        for key, head, w in cols:
+            left = key == "name"
+            self.tree_slaves.heading(key, text=head, anchor="w" if left else "center")
+            self.tree_slaves.column(key, width=w, anchor="w" if left else "center")
+        self.tree_slaves.pack(fill="x")
+        self._refresh_adapters()
+        return f
+
+    @staticmethod
+    def _native_ethernet(adapters):
+        """Pick the laptop's wired port: skip loopback, Wi-Fi, bridges, docker and virtual links;
+        prefer kernel names that mean wired (en*, eth*). AXONDRIVE_IF in the environment overrides."""
+        import os
+        forced = os.environ.get("AXONDRIVE_IF")
+        if forced:
+            return forced
+        skip = ("lo", "wl", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "vbox")
+        wired = [n for n, _ in adapters if not n.startswith(skip)]
+        for n in wired:
+            if n.startswith(("en", "eth")):
+                return n
+        return wired[0] if wired else None
+
+    def _refresh_adapters(self):
+        self.adapters = PysoemBackend.adapters()
+        self.ifname = self._native_ethernet(self.adapters)
+        self.lbl_if.configure(text=self.ifname or "(no wired adapter found - pysoem installed?)")
+
+    def _p_select(self):
+        f = self._panel("2  Select the EtherCAT Device Node")
+        ttk.Label(f, text="Click a device in the list, then press the button to read its interface (object dictionary, PDO layout, fixed-point scales) and start the cyclic exchange.", wraplength=900).pack(anchor="w")
+        cols = (("node", "ECAT NODE #", 110), ("dev", "ETHERCAT DEVICE", 520))
+        self.tree_nodes = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=6, selectmode="browse")
+        for key, head, w in cols:
+            self.tree_nodes.heading(key, text=head, anchor="center")
+            self.tree_nodes.column(key, width=w, anchor="center")
+        self.tree_nodes.pack(anchor="w", pady=6)
+        ttk.Button(f, text="Select and Read Node Information", style="BigSel.TButton", command=self._select).pack(anchor="w", pady=(2, 10))
+        self.cmb_slave = None
+        self.tree_layout = ttk.Treeview(f, columns=("dir", "off", "name", "bits", "kind", "group"), show="headings", height=14)
+        for c, w in zip(("dir", "off", "name", "bits", "kind", "group"), (60, 60, 340, 60, 60, 260)):
+            self.tree_layout.heading(c, text=c.upper(), anchor="center"); self.tree_layout.column(c, width=w, anchor="center")
+        self.tree_layout.pack(fill="both", expand=True, pady=6)
+        return f
+
+    def _p_limits(self):
+        f = self._panel("3  Software limits (enforced in the master every cycle)")
+        self.lim_vars = {}
+        grid = ttk.Frame(f); grid.pack(anchor="w")
+        for r, (key, label, dflt) in enumerate([("max_velocity_radps", "Max |velocity| (rad/s)", 1.0), ("max_effort_nm", "Max |effort| (N m)", 5.0),
+                                                 ("max_kp", "Max Kp (N m/rad)", 200.0), ("max_kd", "Max Kd (N m s/rad)", 5.0),
+                                                 ("position_window_rad", "Position window from enable point (rad)", 6.5),
+                                                 ("max_motor_current_a", "Max |motor current| (A)", 3.0),
+                                                 ("max_spring_nm", "Max spring torque Kp x error (N m)", 8.0)]):
+            ttk.Label(grid, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            v = tk.DoubleVar(value=dflt); self.lim_vars[key] = v
+            ttk.Entry(grid, textvariable=v, width=10).grid(row=r, column=1, padx=8)
+        ttk.Button(f, text="Apply limits", command=self._apply_limits).pack(anchor="w", pady=8)
+        ttk.Label(f, text="The limits are applied by AxonDrive at the EtherCAT interface.\nThe firmware has its own limits. These are intended to keep the AxonDrive testing safe.", wraplength=700, justify="left").pack(anchor="w")
+        return f
+
+    def _p_enable(self):
+        f = self._panel("4  Enable the drive (CiA 402)")
+        row = ttk.Frame(f); row.pack(anchor="w")
+        ttk.Button(row, text="Enable", style="BigGreen.TButton", width=12, command=self._enable).pack(side="left")
+        ttk.Button(row, text="Disable", style="Red.TButton", width=12, command=self._disable).pack(side="left", padx=6)
+        self.btn_fault = ttk.Button(row, text="Fault reset", style="Orange.TButton", width=12, command=self._fault_reset, state="disabled"); self.btn_fault.pack(side="left", padx=6)
+        self.lbl_cia = ttk.Label(f, text="state: -", font=("TkDefaultFont", 12, "bold")); self.lbl_cia.pack(anchor="w", pady=8)
+        self.lbl_flags = ttk.Label(f, text="", wraplength=760); self.lbl_flags.pack(anchor="w")
+        self.lbl_faults = ttk.Label(f, text="", foreground=BAD, wraplength=760); self.lbl_faults.pack(anchor="w")
+        ef = ttk.LabelFrame(f, text="E-stop input", padding=10); ef.pack(anchor="w", fill="both", expand=True, pady=10)
+        self.lbl_estop_diag = ttk.Label(ef, text="-", font=("TkDefaultFont", 13, "bold")); self.lbl_estop_diag.pack(anchor="w", pady=(0, 8))
+        ttk.Label(ef, text="The E-stop switch must be released before the drive can be enabled.\n"
+                           "ASSERTED means the motor sees the E-stop pressed; release it and this line turns green.\n"
+                           "If the switch is released and the line still says ASSERTED, check the E-stop wiring to the motor connector.",
+                  wraplength=900, justify="left").pack(anchor="w")
+        return f
+
+    def _scroll_panel(self, title):
+        """A page whose content can be taller than the pane: canvas + inner frame + scrollbar."""
+        outer = ttk.Frame(self.panels)
+        ttk.Label(outer, text=title, style="Big.TLabel").pack(anchor="w", pady=(0, 6))
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        def wheel(e):
+            if str(e.widget).startswith(str(outer)):
+                canvas.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1, "units")
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(ev, wheel, add="+")
+        return outer, inner
+
+    def _p_move(self):
+        outer, f = self._scroll_panel("5  Move")
+        self._build_move_library(f)
+        top = ttk.Frame(f); top.pack(anchor="w", fill="x")
+        self.var_mode = tk.StringVar(value="ACTUATOR_IMPEDANCE")     # set by the buttons, never by hand
+        ttk.Label(top, text="Motion mode:").pack(side="left")
+        self.var_mode_show = tk.StringVar(value="-")
+        ttk.Entry(top, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
+        ttk.Label(top, text="each button selects its own mode: Hold/Step/Sine/ramps/Jog use impedance, Spin uses motor velocity", foreground="#666").pack(side="left", padx=8)
+        ttk.Label(f, text="Manual controls (developer)", style="Big.TLabel").pack(anchor="w", pady=(4, 0))
+        g = ttk.LabelFrame(f, text="Targets", padding=6); g.pack(anchor="w", fill="x", pady=6)
+        self.tv = {}
+        for c, (key, label, dflt) in enumerate([("position_rad", "position (%(u)s from ctr)", 0.0), ("velocity_radps", "velocity (%(v)s)", 0.0),
+                                                 ("effort_nm", "effort / tau_ff (N m)", 0.0), ("kp", "Kp", 150.0), ("kd", "Kd", 1.25),
+                                                 ("motor_current_a", "motor current (A)", 0.0)]):
+            (self._ulabel(g, label) if "%(" in label else ttk.Label(g, text=label)).grid(row=0, column=c, padx=4)
+            v = tk.DoubleVar(value=dflt); self.tv[key] = v
+            if "%(" in label:
+                self.unit_vars.append(v)
+            ttk.Entry(g, textvariable=v, width=10).grid(row=1, column=c, padx=4)
+        ttk.Button(g, text="Apply targets", command=self._apply_targets).grid(row=1, column=6, padx=10)
+        ttk.Button(g, text="Hold here", command=self._hold_here).grid(row=1, column=7)
+        j = ttk.LabelFrame(f, text="Jog (hold the button)", padding=6); j.pack(anchor="w", fill="x", pady=6)
+        self._ulabel(j, "jog speed (%(v)s)").pack(side="left")
+        self.var_jog = tk.DoubleVar(value=10.0); self.unit_vars.append(self.var_jog); ttk.Entry(j, textvariable=self.var_jog, width=8).pack(side="left", padx=4)
+        for txt, sgn in (("<  -", -1), ("+  >", +1)):
+            b = ttk.Button(j, text=txt, width=6); b.pack(side="left", padx=6)
+            b.bind("<ButtonPress-1>", lambda e, s=sgn: self._jog(s))
+            b.bind("<ButtonRelease-1>", lambda e: self._jog(0))
+        s = ttk.LabelFrame(f, text="Generated moves", padding=6); s.pack(anchor="w", fill="x", pady=6)
+        self._ulabel(s, "amplitude (%(u)s)").grid(row=0, column=0); self.var_amp = tk.DoubleVar(value=5.0); self.unit_vars.append(self.var_amp); ttk.Entry(s, textvariable=self.var_amp, width=8).grid(row=0, column=1)
+        ttk.Label(s, text="period (s)").grid(row=0, column=2); self.var_per = tk.DoubleVar(value=4.0); ttk.Entry(s, textvariable=self.var_per, width=8).grid(row=0, column=3)
+        ttk.Button(s, text="Sine about current position", command=lambda: self._start_gen("sine")).grid(row=0, column=4, padx=6)
+        ttk.Button(s, text="Step +amplitude", command=lambda: self._start_gen("step")).grid(row=0, column=5, padx=6)
+        ttk.Button(s, text="Stop generator", command=lambda: self._start_gen(None)).grid(row=0, column=6, padx=6)
+        self._ulabel(s, "move to (%(u)s from ctr)").grid(row=1, column=0, pady=(6, 0)); self.var_goto = tk.DoubleVar(value=0.0); self.unit_vars.append(self.var_goto); ttk.Entry(s, textvariable=self.var_goto, width=8).grid(row=1, column=1, pady=(6, 0))
+        self._ulabel(s, "at speed (%(v)s)").grid(row=1, column=2, pady=(6, 0)); self.var_goto_v = tk.DoubleVar(value=15.0); self.unit_vars.append(self.var_goto_v); ttk.Entry(s, textvariable=self.var_goto_v, width=8).grid(row=1, column=3, pady=(6, 0))
+        ttk.Button(s, text="Move to (ramp)", command=lambda: self._start_gen("ramp")).grid(row=1, column=4, padx=6, pady=(6, 0))
+        ttk.Button(s, text="Move by +amplitude (ramp)", command=lambda: self._start_gen("ramp_rel")).grid(row=1, column=5, padx=6, pady=(6, 0))
+        sw = ttk.LabelFrame(f, text="Sweep between the end stops (impedance ramp: speed-independent torque, reverses at the stops)", padding=6); sw.pack(anchor="w", fill="x", pady=6)
+        self._ulabel(sw, "speed (%(v)s)").grid(row=0, column=0); self.var_sweep_v = tk.DoubleVar(value=4.5); self.unit_vars.append(self.var_sweep_v); ttk.Entry(sw, textvariable=self.var_sweep_v, width=8).grid(row=0, column=1, padx=4)
+        self.lbl_sweep_rate = ttk.Label(sw, text="= 270 deg/min"); self.lbl_sweep_rate.grid(row=0, column=2, padx=4)
+        ttk.Button(sw, text="Start sweep +", command=lambda: self._sweep(+1)).grid(row=0, column=3, padx=6)
+        ttk.Button(sw, text="Start sweep -", command=lambda: self._sweep(-1)).grid(row=0, column=4, padx=6)
+        ttk.Button(sw, text="Stop sweep", command=lambda: self._sweep(0)).grid(row=0, column=5, padx=6)
+        self._ulabel(sw, "margin (%(u)s)").grid(row=0, column=6, padx=(12, 2)); self.var_margin = tk.DoubleVar(value=5.0); self.unit_vars.append(self.var_margin); ttk.Entry(sw, textvariable=self.var_margin, width=6).grid(row=0, column=7, padx=2)
+        ttk.Button(sw, text="Forget limits", command=self._forget_limits).grid(row=0, column=8, padx=6)
+        self.lbl_limits = ttk.Label(sw, text="end stops: not found yet", foreground="#555"); self.lbl_limits.grid(row=1, column=0, columnspan=9, sticky="w", pady=(4, 0))
+        ttk.Label(sw, text="first pass finds each stop by stall (1 A, no motion for 0.25 s); later passes turn round a margin before the stop", foreground="#555").grid(row=2, column=0, columnspan=9, sticky="w", pady=(2, 0))
+        self.lbl_move = ttk.Label(f, text="", foreground="#555"); self.lbl_move.pack(anchor="w", pady=4)
+        cm = ttk.LabelFrame(f, text="Command on the wire  ->  firmware response", padding=6); cm.pack(anchor="w", fill="x", pady=6)
+        self.lbl_wire = ttk.Label(cm, text="-", font=("TkFixedFont", 9), justify="left"); self.lbl_wire.pack(anchor="w")
+        return outer
+
+    DEFAULT_PLOTS = ["position_rad", "actuator__velocity__fxp_radps", "motor__effort__a__fxp"]
+
+    def _p_monitor(self):
+        f = self._panel("7  Monitor")
+        row = ttk.Frame(f); row.pack(anchor="w", fill="x")
+        self.mb_signals = ttk.Button(row, text="Signals to plot  \u25be", width=20, command=self._toggle_signal_panel)
+        self.mb_signals.pack(side="left")
+        self.signal_panel = None        # a stay-open panel of checkboxes, built on first use
+        ttk.Button(row, text="Clear plots", command=self._clear_plots).pack(side="left", padx=6)
+        ttk.Button(row, text="Default set", command=lambda: self._set_plots(self.DEFAULT_PLOTS)).pack(side="left")
+        ttk.Button(row, text="Save CSV ...", command=self._save_csv).pack(side="left", padx=6)
+        ttk.Label(row, text="   Motion mode:").pack(side="left")
+        ttk.Entry(row, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
+        row2 = ttk.Frame(f); row2.pack(anchor="w", fill="x", pady=(4, 0))
+        self.btn_run = ttk.Button(row2, text="\u25a0 Stop plot", width=12, command=self._toggle_plot); self.btn_run.pack(side="left")
+        self.plot_running = True
+        ttk.Label(row2, text="   X window (s):").pack(side="left")
+        self.var_win = tk.DoubleVar(value=10.0)
+        e = ttk.Entry(row2, textvariable=self.var_win, width=7); e.pack(side="left", padx=2)
+        e.bind("<Return>", lambda ev: self._window_changed())
+        ttk.Button(row2, text="Zoom in", width=8, command=lambda: self._zoom(0.5)).pack(side="left", padx=2)
+        ttk.Button(row2, text="Zoom out", width=9, command=lambda: self._zoom(2.0)).pack(side="left", padx=2)
+        ttk.Button(row2, text="Newest", width=7, command=self._go_live).pack(side="left", padx=6)
+        self.var_live = tk.BooleanVar(value=True)
+        self.lbl_rate = ttk.Label(row2, text="sampled at 400 Hz, drawn at 20 Hz; 120 s kept", foreground="#666"); self.lbl_rate.pack(side="left", padx=10)
+        self.plot_vars = {}          # signal name -> BooleanVar
+        self.plot_selected = list(self.DEFAULT_PLOTS)
+        self.lbl_values = ttk.Label(f, text="", font=("TkFixedFont", 9), justify="left")
+        self.lbl_values.pack(anchor="w", pady=4)
+        self.chart = TimeChart(f)
+        self.chart.set_names(self.plot_selected)
+        self.chart.pack(fill="both", expand=True)
+        self.xscroll = ttk.Scrollbar(f, orient="horizontal", command=self._xscroll)
+        self.xscroll.pack(fill="x")
+        self.t_end_offset = 0.0      # seconds behind the newest sample (0 = live edge)
+        self.frozen_newest = None
+        pr = ttk.LabelFrame(f, text="Read a parameter or service by name (SDO)", padding=6); pr.pack(fill="x", pady=6)
+        self.var_pname = tk.StringVar(value="Limits__Motor__Effort__Upper_a")
+        ttk.Entry(pr, textvariable=self.var_pname, width=46).pack(side="left")
+        ttk.Button(pr, text="Read", command=self._read_param).pack(side="left", padx=6)
+        self.lbl_pval = ttk.Label(pr, text=""); self.lbl_pval.pack(side="left")
+        return f
+
+    def _sync_signal_menu(self, keys):
+        """Register any new telemetry field (sticky, sorted); the panel is rebuilt when it is next opened."""
+        new = [k for k in keys if k not in self.plot_vars]
+        if not new:
+            return
+        for k in new:
+            self.plot_vars[k] = tk.BooleanVar(value=k in self.plot_selected)
+        self._signal_panel_dirty = True
+        if self.signal_panel is not None and self.signal_panel.winfo_exists():
+            self._fill_signal_panel()
+
+    def _toggle_signal_panel(self):
+        """Open a panel of checkboxes under the button that stays open until Done (or the button again)."""
+        if self.signal_panel is not None and self.signal_panel.winfo_exists():
+            self.signal_panel.destroy(); self.signal_panel = None; return
+        p = tk.Toplevel(self)
+        p.overrideredirect(True)
+        p.transient(self)
+        x = self.mb_signals.winfo_rootx(); yy = self.mb_signals.winfo_rooty() + self.mb_signals.winfo_height()
+        p.geometry("+%d+%d" % (x, yy))
+        outer = ttk.Frame(p, padding=6, relief="solid", borderwidth=1); outer.pack(fill="both", expand=True)
+        bar = ttk.Frame(outer); bar.pack(fill="x")
+        ttk.Label(bar, text="tick the signals to plot").pack(side="left")
+        ttk.Button(bar, text="All off", width=7, command=lambda: self._set_plots([]) or self._fill_signal_panel()).pack(side="right", padx=2)
+        ttk.Button(bar, text="Done", width=7, command=lambda: (p.destroy(), setattr(self, "signal_panel", None))).pack(side="right", padx=2)
+        canvas = tk.Canvas(outer, width=760, height=420, highlightthickness=0)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); canvas.pack(side="left", fill="both", expand=True)
+        self.signal_inner = ttk.Frame(canvas)
+        canvas.create_window((0, 0), window=self.signal_inner, anchor="nw")
+        self.signal_inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(-1 * (e.delta // 120), "units"))
+        canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
+        canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+        self.signal_panel = p
+        self._fill_signal_panel()
+
+    def _fill_signal_panel(self):
+        if self.signal_panel is None or not self.signal_panel.winfo_exists():
+            return
+        for w in self.signal_inner.winfo_children():
+            w.destroy()
+        names = sorted(self.plot_vars)
+        cols = 3
+        for i, k in enumerate(names):
+            ttk.Checkbutton(self.signal_inner, text=k, variable=self.plot_vars[k], command=self._plots_changed).grid(row=i // cols, column=i % cols, sticky="w", padx=6, pady=1)
+        self._signal_panel_dirty = False
+
+    def _plots_changed(self):
+        self.plot_selected = [k for k in sorted(self.plot_vars) if self.plot_vars[k].get()]
+        self.chart.set_names(self.plot_selected)
+
+    def _set_plots(self, names):
+        for k, v in self.plot_vars.items():
+            v.set(k in names)
+        self.plot_selected = [n for n in names if n in self.plot_vars] or list(names)
+        self.chart.set_names(self.plot_selected)
+
+    def _clear_plots(self):
+        self._set_plots([])
+
+    def _window_changed(self):
+        try:
+            float(self.var_win.get())
+        except Exception:
+            self.var_win.set(10.0)
+        self._redraw_chart()
+
+    def _toggle_plot(self):
+        """Stop freezes the display (recording continues at 400 Hz); the scrollbar then pans
+        through everything recorded, including what has scrolled off. Run returns to the live edge."""
+        self.plot_running = not self.plot_running
+        self.chart.stopped = not self.plot_running
+        self.btn_run.configure(text="\u25a0 Stop plot" if self.plot_running else "\u25b6 Run plot")
+        if self.plot_running:
+            self._go_live()
+        else:
+            m = self.master_
+            self.frozen_newest = m.hist_t[-1] if (m and m.hist_t) else None   # anchor so the view does not drift
+            self._redraw_chart()
+
+    def _go_live(self):
+        self.var_live.set(True)
+        self.t_end_offset = 0.0
+        self._redraw_chart()
+
+    def _zoom(self, factor):
+        """Zoom the X axis about the right edge of the current view (newest sample when live)."""
+        win = max(0.05, min(120.0, float(self.var_win.get()) * factor))
+        self.var_win.set(round(win, 3))
+        self._redraw_chart()
+
+    def _xscroll(self, *args):
+        """Scrollbar drives the window's position inside the recorded history (newest at the right)."""
+        m = self.master_
+        if not m:
+            return
+        span = max(m.history_span_s(), 1e-6)
+        win = float(self.var_win.get())
+        if args[0] == "moveto":
+            frac = float(args[1])
+        else:
+            cur = self.xscroll.get()[0]
+            frac = cur + float(args[1]) * (win / span) * (0.1 if args[2] == "units" else 1.0)
+        frac = max(0.0, min(1.0 - win / span if span > win else 0.0, frac))
+        self.t_end_offset = max(0.0, span - win - frac * span)
+        self.var_live.set(False)
+        self._redraw_chart()
+
+    def _redraw_chart(self):
+        m = self.master_
+        if not m or not m.running:
+            return
+        win = max(0.05, float(self.var_win.get()))
+        if self.var_live.get() and self.plot_running:
+            self.t_end_offset = 0.0
+        offset = self.t_end_offset
+        if not self.plot_running and getattr(self, "frozen_newest", None) is not None and m.hist_t:
+            offset += max(0.0, m.hist_t[-1] - self.frozen_newest)   # recording keeps going; keep the frozen view still
+        t_rel, series = m.history_window(self.plot_selected, offset, win)
+        series = {k: [self.disp_value(k, v) for v in vals] for k, vals in series.items()}
+        self.chart.display_names = {k: self.disp_name(k) for k in self.plot_selected}
+        self.chart.draw(t_rel, series, win, offset)
+        span = max(m.history_span_s(), 1e-6)
+        if span > win:
+            lo = (span - win - self.t_end_offset) / span
+            self.xscroll.set(lo, lo + win / span)
+        else:
+            self.xscroll.set(0.0, 1.0)
+
+    def _save_csv(self):
+        from tkinter import filedialog
+        if not self.master_:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", initialdir=self._data_dir("monitor_data"),
+                                            initialfile="axondrive_%s.csv" % time.strftime("%Y%m%d_%H%M%S"))
+        if path:
+            m = self.master_
+            def work():
+                n = m.save_history_csv(path)
+                self.after(0, lambda: self.log("saved %d samples (%.1f s at 400 Hz) to %s (angles in radians, absolute; the display conversion is not applied to the CSV)" % (n, n * D.CYCLE_PERIOD_S, path)))
+            threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------- actions
+    def _open(self):
+        if self.master_:
+            self.master_.stop()
+        if self.var_sim.get():
+            backend = SimBackend()
+        else:
+            self._refresh_adapters()
+            if not self.ifname:
+                self._error("No adapter", "No wired Ethernet adapter found (is pysoem installed?)"); return
+            try:
+                backend = PysoemBackend(self.ifname)
+            except Exception as e:
+                self._error("pysoem", str(e)); return
+        self.master_ = AxonMaster(backend, log=self.log)
+        self._connect_async()
+
+    def _connect_async(self):
+        """Open the bus and scan in a worker so the window stays responsive; spinner cursor
+        until it finishes or CONNECT_TIMEOUT_S passes."""
+        self.log("connecting on %s ..." % ("simulator" if self.var_sim.get() else self.ifname))
+        self.btn_connect.state(["disabled"]); self.btn_rescan.state(["disabled"])
+        self.lbl_connect.configure(text="connecting ...", foreground=WARN)
+        self.configure(cursor="watch"); self.update_idletasks()
+        result = {}
+
+        def work():
+            try:
+                result["slaves"] = self.master_.open_and_scan()
+            except Exception as e:
+                result["error"] = str(e)
+        th = threading.Thread(target=work, daemon=True); th.start()
+        self._poll_connect(th, result, time.monotonic())
+
+    def _poll_connect(self, th, result, t0):
+        if self.closing:
+            return
+        if th.is_alive() and time.monotonic() - t0 < CONNECT_TIMEOUT_S:
+            self.after(100, self._poll_connect, th, result, t0); return
+        self.configure(cursor="")
+        self.btn_connect.state(["!disabled"])
+        if th.is_alive():
+            self.lbl_connect.configure(text="timed out after %.0f s" % CONNECT_TIMEOUT_S, foreground=BAD)
+            self.log("connect timed out after %.0f s: no answer from the adapter or the bus" % CONNECT_TIMEOUT_S)
+            self.master_ = None
+            return
+        if "error" in result:
+            self.lbl_connect.configure(text="failed", foreground=BAD)
+            self.log("connect failed: %s" % result["error"])
+            self._error("Connect failed", result["error"])
+            return
+        self.btn_rescan.state(["!disabled"])
+        self._show_slaves(result["slaves"])
+
+    def _show_slaves(self, slaves):
+        self.tree_slaves.delete(*self.tree_slaves.get_children())
+        # hide the columns nothing on the bus could fill
+        have_hw = any(getattr(s, "hw_version", "") for s in slaves)
+        have_mt = any(getattr(s, "motor_type", "") in ("Rotary", "Linear") for s in slaves)
+        shown = [c for c in ("pos", "node", "motor", "hw", "man", "id", "rev", "name") if (c != "hw" or have_hw) and (c != "motor" or have_mt)]
+        self.tree_slaves["displaycolumns"] = shown
+        self.tree_slaves.insert("", "end", values=(0, "Master", "", "", "", "", "", "AxonDrive on %s" % ("simulator" if self.var_sim.get() else self.ifname)))
+        for s in slaves:
+            man = "Apptronik" if s.man == D.APPTRONIK_VENDOR_ID else "0x%08X" % s.man
+            self.tree_slaves.insert("", "end", values=(s.pos + 1, getattr(s, "node_type", "Axon" if s.is_axon else "Other"),
+                                                       getattr(s, "motor_type", ""), getattr(s, "hw_version", ""), man,
+                                                       "0x%08X" % s.id, "0x%08X" % s.rev, s.name))
+        self.tree_nodes.delete(*self.tree_nodes.get_children())
+        for i, s in enumerate(slaves):
+            if s.is_axon:
+                desc = "Apptronik Axon %s actuator, HW %s%s" % (getattr(s, "motor_type", "") or "", getattr(s, "hw_version", "") or "?",
+                                                               (", " + s.actuator_type) if getattr(s, "actuator_type", "") else "")
+            else:
+                desc = "%s  (manufacturer 0x%08X, id 0x%08X)" % (s.name or "unknown device", s.man, s.id)
+            self.tree_nodes.insert("", "end", iid=str(i), values=(s.pos + 1, desc))
+        axons = [i for i, s in enumerate(slaves) if s.is_axon]
+        first = str(axons[0]) if axons else (str(0) if slaves else None)
+        if first is not None:
+            self.tree_nodes.selection_set(first); self.tree_nodes.focus(first)
+        if slaves and not axons and all(s.man == 0 for s in slaves):
+            self.log("no Apptronik identity read; a halted target reads as zeros. Resume the CPU and rescan, or select node 1 anyway")
+        self.lbl_state.configure(text="%d slave(s), %d Axon" % (len(slaves), len(axons)), foreground=OK if axons else WARN)
+        self.lbl_connect.configure(text="connected: %d slave(s), %d Axon" % (len(slaves), len(axons)), foreground=OK if axons else WARN)
+
+    def _select(self):
+        if not self.master_ or not self.master_.slaves:
+            return
+        chosen = self.tree_nodes.selection()
+        if not chosen:
+            self._error("Select a node", "Click a device in the list first"); return
+        sel = self.master_.slaves[int(chosen[0])]
+        pos = sel.pos
+        if not sel.is_axon and not messagebox.askyesno("Unidentified slave", "Node %d did not report an Apptronik identity.\nContinue and treat it as an Axon?" % (pos + 1)):
+            return
+        try:
+            self.master_.select(pos)
+            if not self.master_.start():
+                self._error("OP", self.master_.last_error); return
+        except Exception as e:
+            self._error("Select failed", str(e)); self.log("select failed: %s" % e); return
+        self.tree_layout.delete(*self.tree_layout.get_children())
+        for d, lay in (("IN", self.master_.layout_in), ("OUT", self.master_.layout_out)):
+            for fld in lay.fields:
+                self.tree_layout.insert("", "end", values=(d, "0x%02X" % fld.offset, fld.name, fld.bits, fld.kind, fld.fxp_group or ""))
+        self.lbl_state.configure(text="node %d in OP, cyclic running" % (pos + 1), foreground=OK)
+        self._apply_limits()
+        # stay on this page so the interface tables can be read
+
+    def _apply_limits(self):
+        if not self.master_:
+            return
+        self.master_.limits = Limits(**{k: float(v.get()) for k, v in self.lim_vars.items()})
+        self.log("limits: %s" % self.master_.limits)
+
+    def _enable(self):
+        if not self.master_ or not self.master_.running:
+            messagebox.showwarning("Not ready", "Open the bus and select an Axon first"); return
+        self.master_.enable()
+        self.log("enable requested")
+
+    def _disable(self):
+        if self.master_:
+            self.master_.targets.mode = D.MODES["OFF"]
+            self.master_.disable()
+            self.log("disable")
+
+    def _fault_reset(self):
+        if self.master_:
+            self.master_.fault_reset()
+            self.master_.enable()
+
+    def _mode_changed(self):
+        if self.master_ and self.master_.set_mode(D.MODES[self.var_mode.get()]):
+            self.log("mode %s" % self.var_mode.get())
+
+    def _apply_targets(self):
+        if not self.master_:
+            return
+        self._mode_changed()
+        vals = {k: v.get() for k, v in self.tv.items()}
+        vals["position_rad"] = self.u_pos_in(vals["position_rad"])          # entries are in the display units, from center
+        vals["velocity_radps"] = self.u_ang_in(vals["velocity_radps"])
+        self.master_.set_targets(**vals)
+        self.log("targets: %s" % {k: round(v.get(), 3) for k, v in self.tv.items()} + " (%s)" % self.units)
+
+    def _hold_here(self):
+        if not self.master_:
+            return
+        p = self.master_.position() or 0.0
+        self.tv["position_rad"].set(round(self.u_pos(p), 3))
+        self.var_mode.set("ACTUATOR_IMPEDANCE")
+        self._apply_targets()
+
+    def _jog(self, sgn):
+        """Press-and-hold jog. The target advances at the jog speed while the button is held and the
+        spring clamp keeps it a few degrees ahead of the joint; release holds where the joint is.
+        A tap shorter than 0.2 s advances the target by one jog-second (a 'nudge') so a click
+        still produces a visible move instead of a sub-degree twitch lost in friction."""
+        if not self.master_:
+            return
+        m = self.master_
+        if sgn == 0:
+            if not self.move_gen or self.move_gen[0] != "jog":
+                return
+            kind, t0, a, p0 = self.move_gen
+            held = time.monotonic() - t0
+            self.move_gen = None
+            if held < 0.2:
+                goal = p0 + a * 1.0                                    # tap: one second's worth of jog
+                self.tv["position_rad"].set(round(self.u_pos(goal), 3))
+                self._apply_targets()
+                self.log("jog tap: nudged target by %.1f %s to %.2f %s from center" % (self.u_ang(a), self.units, self.u_pos(goal), self.units))
+            else:
+                self._hold_here()
+                p = m.position() or 0.0
+                self.log("jog ended after %.1f s: joint at %.2f %s from center (moved %.2f %s)" % (held, self.u_pos(p), self.units, self.u_ang(p - p0), self.units))
+            return
+        if not (m.status_word & D.SW_OPERATION_ENABLED):
+            self._error("Jog", "Enable the drive first"); return
+        self.var_mode.set("ACTUATOR_IMPEDANCE")
+        self._apply_targets()
+        self.move_gen = ("jog", time.monotonic(), sgn * self.u_ang_in(float(self.var_jog.get())), m.position() or 0.0)
+        self.log("jog %s at %.1f %s/s - hold the button" % ("+" if sgn > 0 else "-", float(self.var_jog.get()), self.units))
+
+    def _start_gen(self, kind):
+        if not self.master_:
+            return
+        if kind is None:
+            if self.master_:
+                self.master_.sweep_active = False
+            self.move_gen = None; self._hold_here(); return
+        p0 = self.master_.position() or 0.0
+        self.var_mode.set("ACTUATOR_IMPEDANCE"); self._apply_targets()
+        if kind in ("ramp", "ramp_rel"):
+            goal = self.u_pos_in(float(self.var_goto.get())) if kind == "ramp" else p0 + self.u_ang_in(float(self.var_amp.get()))
+            speed = self.u_ang_in(abs(float(self.var_goto_v.get()))) or 0.01
+            self.move_gen = ("ramp", time.monotonic(), (goal, speed), p0)
+            self.log("ramp from %.3f to %.3f rad at %.2f rad/s" % (p0, goal, speed))
+            return
+        self.move_gen = (kind, time.monotonic(), self.u_ang_in(float(self.var_amp.get())), p0)
+
+    def _sweep(self, sgn):
+        """Slow impedance ramp between the end stops. Target advances at the set speed; the spring
+        clamp bounds the torque; a stall records a stop and reverses, a known stop reverses early."""
+        if not self.master_:
+            return
+        m = self.master_
+        if sgn == 0:
+            m.sweep_active = False
+            self.move_gen = None
+            self._hold_here()
+            self.log("sweep stopped; holding")
+            return
+        try:
+            speed = self.u_ang_in(abs(float(self.var_sweep_v.get())))
+        except ValueError:
+            speed = 0.0785
+        dpm = speed * 180.0 / math.pi * 60.0
+        self.lbl_sweep_rate.configure(text="= %.0f deg/min = %.4f rad/s" % (dpm, speed))
+        self.var_mode.set("ACTUATOR_IMPEDANCE")
+        m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        self.tv["velocity_radps"].set(0.0)
+        self._apply_targets()
+        p0 = m.position() or 0.0
+        m.sweep_active = True
+        m._stall_since = None; m.stalled = False
+        self.move_gen = ("sweep", time.monotonic(), (sgn, speed), p0)
+        self.log("sweep: %.1f deg/min (%.4f rad/s) going %s from %.3f rad" % (dpm, speed, "+" if sgn > 0 else "-", p0))
+
+    def _reverse_sweep(self, m, why, pos):
+        sgn, speed = self.move_gen[2]
+        if why == "stall":
+            if sgn > 0:
+                m.limit_pos = pos
+            else:
+                m.limit_neg = pos
+        self.log("sweep: %s at %.3f rad going %s - reversing" % ("end stop (stall)" if why == "stall" else "known limit", pos, "+" if sgn > 0 else "-"))
+        self.lbl_limits.configure(text=self._limits_text(m))
+        m._stall_since = None; m.stalled = False
+        self.move_gen = ("sweep", time.monotonic(), (-sgn, speed), pos)
+
+    def _forget_limits(self):
+        if self.master_:
+            self.master_.limit_pos = self.master_.limit_neg = None
+            self.lbl_limits.configure(text="end stops: not found yet")
+            self.log("end-stop positions forgotten")
+
+    def _limits_text(self, m):
+        lo = "%.2f %s" % (self.u_pos(m.limit_neg), self.units) if m.limit_neg is not None else "?"
+        hi = "%.2f %s" % (self.u_pos(m.limit_pos), self.units) if m.limit_pos is not None else "?"
+        span = ("%.2f %s" % (self.u_ang(m.limit_pos - m.limit_neg), self.units)) if (m.limit_pos is not None and m.limit_neg is not None) else "?"
+        return "end stops: - %s   + %s   travel %s   (reversing %.2f %s before a known stop)" % (lo, hi, span, float(self.var_margin.get()), self.units)
+
+    def _read_param(self):
+        if not self.master_:
+            return
+        try:
+            v = self.master_.read_param(self.var_pname.get())
+            self.lbl_pval.configure(text="= %s" % ("not found" if v is None else repr(v)))
+        except Exception as e:
+            self.lbl_pval.configure(text="error: %s" % e)
+
+    def estop(self):
+        if self.master_:
+            self.master_.sweep_active = False
+            self.master_.estop()
+        self.move_gen = None
+        self.log("E-STOP pressed")
+
+    # ------------------------------------------------------------- periodic
+    def _error(self, title, msg):
+        """Error dialog that is safe to call after the window has started closing."""
+        if self.closing:
+            return
+        try:
+            messagebox.showerror(title, msg, parent=self)
+        except tk.TclError:
+            pass
+
+    def _tick(self):
+        if self.closing:
+            return
+        try:
+            m = self.master_
+            if m and m.running:
+                m.kick()                      # the deadman is fed before anything that can fail
+            self._drain_log()
+            self._refresh_test_progress()
+            if m and m.running:
+                self._refresh(m)
+        except Exception as e:
+            self.log("display error: %s" % e)
+        finally:
+            if not self.closing:
+                self.after(50, self._tick)
+
+    def _drain_log(self):
+        while True:
+            try:
+                line = self.logq.get_nowait()
+            except queue.Empty:
+                break
+            self.txt_log.insert("end", line + "\n"); self.txt_log.see("end")
+
+    def _refresh(self, m):
+        t = m.telemetry
+        sw = int(t.get("status_word", 0))
+        st0 = int(t.get("diag__status_0__x", 0))
+        estop = bool(st0 & D.STATUS0_HARDWARE_STO_BIT)
+        self.lbl_estop.configure(text="ESTOP ON" if estop else "ESTOP OFF", foreground=BAD if estop else OK)
+        self.lbl_estop_diag.configure(
+            text="E-stop input: %s" % ("ASSERTED - the drive cannot be enabled" if estop else "CLEAR - the drive can be enabled"),
+            foreground=BAD if estop else OK)
+        self.btn_fault.state(["!disabled"] if (sw & D.SW_FAULT) else ["disabled"])
+        self.lbl_cia.configure(text="state: %s   (phase: %s)" % (D.cia402_state_name(sw), m.enable_phase or "-"),
+                               foreground=OK if sw & D.SW_OPERATION_ENABLED else (BAD if sw & D.SW_FAULT else "black"))
+        self.lbl_flags.configure(text="status: %s   mode reported: %s" % (t.get("status_flags", ""), D.MODE_NAMES.get(int(t.get("slow:diag__mode", -1)), "-")))
+        txt = ("faults: " + t["fault_flags"]) if t.get("fault_flags") else ""
+        if t.get("info_flags"):
+            txt += ("   " if txt else "") + "info: " + t["info_flags"]
+        self.lbl_faults.configure(text=txt, foreground=BAD if t.get("fault_flags") else WARN)
+        # absolute sensor, center-relative, and the delta (= the center): '---' until find-center has run
+        p = m.position()
+        c = self.runner.nodes.get(1) if hasattr(self, "runner") else None
+        if p is None or p != p:
+            self.lbl_pos.configure(text="abs ---   rel ---   delta ---")
+        elif c is None or c.center_rad is None:
+            self.lbl_pos.configure(text="abs %+8.2f deg   rel ---   delta ---" % math.degrees(p))
+        else:
+            self.lbl_pos.configure(text="abs %+8.2f deg   rel %+8.2f deg   delta %+8.2f deg" % (math.degrees(p), math.degrees(p - c.center_rad), math.degrees(c.center_rad)))
+        if m.link_lost_at is not None:
+            self.lbl_cycle.configure(text="LINK LOST %.0f s  (wkc miss %d) - telemetry stale, reconnect from step 1" % (time.monotonic() - m.link_lost_at, m.wkc_misses), foreground=BAD)
+            self.lbl_state.configure(text="link lost", foreground=BAD)
+        else:
+            self.lbl_cycle.configure(text="cycles %d  wkc miss %d  cycle %.0f us" % (m.cycles, m.wkc_misses, m.cycle_jitter_us), foreground="black")
+        if m.cycles % 10 == 0:
+            w = m.last_wire
+            cmd_mode = D.MODE_NAMES.get(int(w.get("control_mode", -1)), "?")
+            if not (sw & D.SW_OPERATION_ENABLED):
+                st = "drive not enabled"
+            elif self.move_gen:
+                st = {"sine": "sine", "step": "step", "ramp": "ramp move", "jog": "jogging", "sweep": "sweeping between end stops"}.get(self.move_gen[0], self.move_gen[0])
+            elif cmd_mode == "ACTUATOR_IMPEDANCE" and w.get("gain__actuator_impedance_kp__fxp_nmprad", 0) == 0:
+                st = "floating (Kp = Kd = 0)"
+            else:
+                st = "holding"
+            self.var_mode_show.set("%s  -  %s" % (cmd_mode, st))
+        # motion generator at the GUI rate (jog / sine / step / ramp / sweep from the Move page)
+        if self.move_gen and sw & D.SW_OPERATION_ENABLED:
+            kind, t0, a, p0 = self.move_gen
+            el = time.monotonic() - t0
+            if kind == "jog":
+                m.set_targets(position_rad=p0 + a * el, velocity_radps=a)
+            elif kind == "sine":
+                per = max(0.2, float(self.var_per.get()))
+                m.set_targets(position_rad=p0 + a * math.sin(2 * math.pi * el / per), velocity_radps=a * 2 * math.pi / per * math.cos(2 * math.pi * el / per))
+            elif kind == "step":
+                m.set_targets(position_rad=p0 + a)
+            elif kind == "sweep":
+                sgn, speed = a
+                pos = m.position()
+                margin = self.u_ang_in(float(self.var_margin.get()))
+                if pos is not None:
+                    if m.stalled:
+                        self._reverse_sweep(m, "stall", pos); return
+                    if sgn > 0 and m.limit_pos is not None and pos >= m.limit_pos - margin:
+                        self._reverse_sweep(m, "limit", pos); return
+                    if sgn < 0 and m.limit_neg is not None and pos <= m.limit_neg + margin:
+                        self._reverse_sweep(m, "limit", pos); return
+                m.set_targets(position_rad=p0 + sgn * speed * el, velocity_radps=sgn * speed)
+            elif kind == "ramp":
+                goal, speed = a
+                dist = goal - p0
+                travelled = min(abs(dist), speed * el)
+                target = p0 + math.copysign(travelled, dist)
+                m.set_targets(position_rad=target, velocity_radps=math.copysign(speed, dist) if travelled < abs(dist) else 0.0)
+                if travelled >= abs(dist):
+                    self.move_gen = None
+                    self.tv["position_rad"].set(round(self.u_pos(goal), 3))
+                    self.log("ramp done: target %.3f %s from center" % (self.u_pos(goal), self.units))
+            if self.move_gen:
+                self.lbl_move.configure(text="%s running: target %.3f %s from center" % (kind, self.u_pos(m.targets.position_rad), self.units))
+        if self.step == 4 and m.cycles % 10 == 0:
+            w = m.last_wire
+            g = lambda k, f="%.3f": (f % w[k]) if k in w else "-"
+            r = lambda k, f="%.3f": (f % t[k]) if k in t and isinstance(t[k], float) else str(t.get(k, "-"))
+            deg = lambda k, src: ("%.3f" % (self.u_pos(src[k]) if "position" in k else self.u_ang(src[k]))) if k in src and isinstance(src[k], (int, float)) else "-"
+            U = self.units
+            fmt = ("SENT   mode %-3s cw 0x%04X  pos %s " + U + " from ctr  vel %s " + U + "/s  tau_ff %s Nm  Kp %s  Kd %s\n"
+                   "SEEN   mode %s  position %s " + U + " from ctr%s  velocity %s " + U + "/s  effort_des %s Nm  i_des %s A  i_act %s A  vbus %s V\n"
+                   "        error = cmd - pos = %s " + U + "  ->  Kp * error = %s Nm expected")
+            self.lbl_wire.configure(text=fmt % (
+                    g("control_mode", "%d"), int(w.get("control_word", 0)), deg("cmd__actuator__position__rad", w), deg("cmd__actuator__velocity__fxp_radps", w),
+                    g("cmd__actuator__effort__fxp_nm"), g("gain__actuator_impedance_kp__fxp_nmprad", "%.1f"), g("gain__actuator_impedance_kd__fxp_nmsprad", "%.2f"),
+                    D.MODE_NAMES.get(int(t.get("slow:diag__mode", -1)), "-"), deg("position_rad", t), (" (PDO saturated, motor-derived)" if t.get("position_saturated") else ""), deg("actuator__velocity__fxp_radps", t),
+                    r("actuator__effortDes__fxp"), r("motor__effortDes__a__fxp"), r("motor__effort__a__fxp"), r("slow:bus_voltage__fxp_v", "%.1f"),
+                    ("%.3f" % self.u_ang(w.get("cmd__actuator__position__rad", 0) - t.get("position_rad", 0))) if "position_rad" in t else "-",
+                    ("%.2f" % (w.get("gain__actuator_impedance_kp__fxp_nmprad", 0) * (w.get("cmd__actuator__position__rad", 0) - t.get("position_rad", 0)))) if "position_rad" in t else "-"))
+        # monitor: dropdown of signals (sticky), live values of the selected ones, time chart from the 400 Hz history
+        self._sync_signal_menu([k for k in m.hist.keys()])
+        if self.step == 6:
+            self.lbl_values.configure(text="   ".join("%s = %s" % (self.disp_name(k), ("%.4f" % self.disp_value(k, t[k])) if isinstance(t.get(k), float) else str(t.get(k, "-"))) for k in self.plot_selected))
+            if self.plot_running:
+                self._redraw_chart()
+
+    def _on_close(self):
+        self.closing = True
+        self.deenergize("application closing")
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def deenergize(self, why="exit"):
+        """Bring the motor to a de-energized state before the master goes away: abort any test,
+        cancel motion, send the CiA 402 disable (voltage off, mode OFF), wait for the firmware to
+        report MOTOR_DISABLED, then stop the cyclic exchange and close the bus. Safe to call twice."""
+        m = self.master_
+        if m is None:
+            return
+        self.master_ = None
+        try:
+            if hasattr(self, "engine") and self.engine.running:
+                self.engine.stop()
+            self.move_gen = None
+            m.sweep_active = False
+            m.targets = type(m.targets)()           # zero every target
+            m.disable()                             # CW 0x0000 + mode OFF
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 1.5 and m.running:
+                m.kick()
+                st0 = int(m.telemetry.get("diag__status_0__x", 0))
+                if st0 & D.STATUS0_MOTOR_DISABLED_BIT:
+                    break
+                time.sleep(0.02)
+            disabled = bool(int(m.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_MOTOR_DISABLED_BIT)
+            print("axondrive: %s - motor %s" % (why, "de-energized (MOTOR_DISABLED confirmed)" if disabled else "disable sent, not confirmed"))
+            time.sleep(0.1)                          # a few more cycles carrying the disable
+        except Exception as e:
+            print("axondrive: de-energize on %s failed: %s" % (why, e))
+        finally:
+            try:
+                m.stop()
+            except Exception:
+                pass
+
+
+def main(argv=None):
+    """Run the GUI; whatever ends the process, the motor is de-energized on the way out."""
+    argv = sys.argv[1:] if argv is None else argv
+    app = AxonGui(simulate="--sim" in argv)
+    import signal
+    signal.signal(signal.SIGINT, lambda *a: app.after(0, app._on_close))      # Ctrl-C in the terminal
+    signal.signal(signal.SIGTERM, lambda *a: app.after(0, app._on_close))
+    try:
+        app.mainloop()
+    finally:
+        app.deenergize("process exit")

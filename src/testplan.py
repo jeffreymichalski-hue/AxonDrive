@@ -1,0 +1,338 @@
+"""Tests: a stored sequence of primitives and moves, run by the TestEngine.
+
+Test types
+  sequential   steps run one after another; a step completes before the next starts
+  parallel     all steps start together (one per node), the test ends when all complete
+  timed        every step has start_s; the engine starts it at that offset from test start
+
+Primitives (op)
+  connect   open the bus and scan                      select    read the node interface, go OP
+  limits    apply AxonDrive limits (fields = Limits)   enable    CiA 402 enable (floating)
+  move      run a saved move (move_id)                 dwell     wait duration_s
+  hold      lock the joint where it is (kp/kd)         halt      stop any generator, hold
+  disable   disable the drive                          find_center  sweep to both stops, store center
+
+Every step carries `node` (ECAT node number). The master drives one node per bus today; the
+model carries the node so tests do not need to change when a second actuator arrives.
+"""
+import json
+import math
+import os
+import threading
+import time
+from dataclasses import dataclass, field, asdict
+from typing import Callable, Dict, List, Optional
+
+from . import axon_defs as D
+from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
+
+OPS = ("connect", "select", "limits", "enable", "move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize")
+TEST_TYPES = ("sequential", "parallel", "timed")
+
+
+def tests_dir() -> str:
+    d = os.path.join(project_dir(), "tests")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def results_dir() -> str:
+    d = os.path.join(project_dir(), "axddata")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _safe(s: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_") else "_" for c in s.strip())[:60]
+
+
+@dataclass
+class Step:
+    op: str
+    node: int = 1
+    move_id: str = ""
+    duration_s: float = 0.0
+    start_s: float = 0.0          # timed tests
+    params: Dict = field(default_factory=dict)
+
+    def label(self) -> str:
+        if self.op == "move":
+            return "move %s (node %d)" % (self.move_id, self.node)
+        if self.op == "dwell":
+            return "dwell %.1f s" % self.duration_s
+        return "%s (node %d)" % (self.op, self.node)
+
+
+@dataclass
+class Dut:
+    """What is under test. require_serial makes Run ask for (or scan) the serial number first."""
+    name: str = ""                # e.g. "Apollo 2 shoulder actuator"
+    part_number: str = ""         # e.g. "RB430-02"
+    require_serial: bool = False
+
+
+@dataclass
+class Test:
+    test_id: str
+    name: str                     # short
+    type: str = "sequential"
+    steps: List[Step] = field(default_factory=list)
+    description: str = ""         # detailed
+    dut: Dut = field(default_factory=Dut)
+    notes: str = ""               # kept for files written by 0.2.0
+
+    def __post_init__(self):
+        if self.notes and not self.description:
+            self.description, self.notes = self.notes, ""
+
+    def path(self) -> str:
+        return os.path.join(tests_dir(), "%s.json" % self.test_id)
+
+    def save(self):
+        with open(self.path(), "w") as fh:
+            json.dump({"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type,
+                       "dut": asdict(self.dut), "steps": [asdict(s) for s in self.steps]}, fh, indent=2)
+
+    @classmethod
+    def load(cls, path: str) -> "Test":
+        with open(path) as fh:
+            d = json.load(fh)
+        dd = d.get("dut", {}) or {}
+        return cls(test_id=d["test_id"], name=d.get("name", d["test_id"]), type=d.get("type", "sequential"),
+                   description=d.get("description", d.get("notes", "")), steps=[Step(**s) for s in d.get("steps", [])],
+                   dut=Dut(name=dd.get("name", ""), part_number=dd.get("part_number", ""), require_serial=bool(dd.get("require_serial", False))))
+
+    @classmethod
+    def load_all(cls) -> Dict[str, "Test"]:
+        out = {}
+        for f in sorted(os.listdir(tests_dir())):
+            if f.endswith(".json"):
+                try:
+                    t = cls.load(os.path.join(tests_dir(), f))
+                    out[t.test_id] = t
+                except Exception:
+                    pass
+        return out
+
+    @staticmethod
+    def next_id(existing: Dict[str, "Test"]) -> str:
+        n = 1
+        while "t%03d" % n in existing:
+            n += 1
+        return "t%03d" % n
+
+    def validate(self, moves: Dict[str, Move]) -> List[str]:
+        errs = []
+        if self.type not in TEST_TYPES:
+            errs.append("unknown test type %r" % self.type)
+        for i, s in enumerate(self.steps):
+            if s.op not in OPS:
+                errs.append("step %d: unknown op %r" % (i + 1, s.op))
+            if s.op == "move" and s.move_id not in moves:
+                errs.append("step %d: move %r not found" % (i + 1, s.move_id))
+        return errs
+
+
+# --------------------------------------------------------------------------- engine
+@dataclass
+class StepResult:
+    index: int
+    label: str
+    status: str = "pending"      # pending | running | pass | fail | skipped | aborted
+    t_start: float = 0.0
+    t_end: float = 0.0
+    detail: str = ""
+
+
+class TestEngine:
+    """Runs one Test in a thread against an AxonMaster (or an object with the same surface).
+    The GUI supplies `motion` - a MotionRunner that knows how to execute a Move - so the engine
+    stays independent of Tk."""
+
+    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None]):
+        self.master_getter = master_getter      # returns the current AxonMaster or None
+        self.motion = motion                     # MotionRunner (see gui.py)
+        self.log = log
+        self.results: List[StepResult] = []
+        self.running = False
+        self.abort = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.test: Optional[Test] = None
+        self.outcome = ""
+        self.result_path = ""
+        self.csv_path = ""
+        self.dut_serial = ""
+        self.started_str = ""
+        self.duration_s = 0.0
+
+    # ---- control ----
+    def start(self, test: Test, moves: Dict[str, Move], dut_serial: str = ""):
+        if self.running:
+            return False
+        self.dut_serial = dut_serial
+        errs = test.validate(moves)
+        if errs:
+            self.log("test %s not run: %s" % (test.test_id, "; ".join(errs)))
+            return False
+        self.test, self.moves = test, moves
+        self.results = [StepResult(i, s.label()) for i, s in enumerate(test.steps)]
+        self.abort.clear()
+        self.running = True
+        self.outcome = "running"
+        self.thread = threading.Thread(target=self._run, name="test-engine", daemon=True)
+        self.thread.start()
+        return True
+
+    def stop(self):
+        self.abort.set()
+
+    # ---- execution ----
+    def _kicker(self):
+        """Feed the master's deadman for the whole run, whatever a step is doing."""
+        while self.running:
+            m = self.master_getter()
+            if m is not None:
+                m.kick()
+            time.sleep(0.1)
+
+    def _run(self):
+        t = self.test
+        t0 = time.monotonic()
+        self.started_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.log("TEST %s '%s' (%s) started" % (t.test_id, t.name, t.type))
+        threading.Thread(target=self._kicker, daemon=True).start()
+        try:
+            if t.type == "sequential":
+                for i, s in enumerate(t.steps):
+                    if self.abort.is_set():
+                        self._mark_rest(i, "aborted"); break
+                    self._exec(i, s, wait=True)
+                    if self.results[i].status == "fail":
+                        self._mark_rest(i + 1, "skipped"); break
+            elif t.type == "parallel":
+                # one sequential list per node, the nodes running at the same time
+                by_node = {}
+                for i, s in enumerate(t.steps):
+                    by_node.setdefault(s.node, []).append(i)
+                def run_list(idxs):
+                    for i in idxs:
+                        if self.abort.is_set():
+                            self.results[i].status = "aborted"; continue
+                        self._exec(i, t.steps[i], True)
+                        if self.results[i].status == "fail":
+                            for j in idxs[idxs.index(i) + 1:]:
+                                self.results[j].status = "skipped"
+                            break
+                threads = [threading.Thread(target=run_list, args=(idxs,), daemon=True) for idxs in by_node.values()]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join()
+            elif t.type == "timed":
+                order = sorted(range(len(t.steps)), key=lambda i: t.steps[i].start_s)
+                threads = []
+                for i in order:
+                    s = t.steps[i]
+                    while time.monotonic() - t0 < s.start_s and not self.abort.is_set():
+                        time.sleep(0.01)
+                    if self.abort.is_set():
+                        self._mark_rest(0, "aborted", only_pending=True); break
+                    th = threading.Thread(target=self._exec, args=(i, s, True), daemon=True); th.start(); threads.append(th)
+                for th in threads:
+                    th.join()
+        except Exception as e:
+            self.log("test engine error: %s" % e)
+        finally:
+            self.running = False
+            fails = [r for r in self.results if r.status == "fail"]
+            aborted = any(r.status == "aborted" for r in self.results) or self.abort.is_set()
+            self.outcome = "ABORTED" if aborted else ("FAIL" if fails else "PASS")
+            self.duration_s = time.monotonic() - t0
+            self.log("TEST %s %s in %.1f s" % (t.test_id, self.outcome, time.monotonic() - t0))
+            self._write_result(t, t0)
+
+    def _mark_rest(self, start, status, only_pending=False):
+        for r in self.results[start:]:
+            if not only_pending or r.status == "pending":
+                r.status = status
+
+    def _exec(self, i: int, s: Step, wait: bool):
+        r = self.results[i]
+        r.status, r.t_start = "running", time.monotonic()
+        self.log("  step %d: %s" % (i + 1, r.label))
+        try:
+            ok, detail = self._do(s)
+            r.status, r.detail = ("pass" if ok else "fail"), detail
+        except Exception as e:
+            r.status, r.detail = "fail", str(e)
+        r.t_end = time.monotonic()
+        self.log("  step %d: %s %s" % (i + 1, r.status.upper(), r.detail))
+
+    def _wait(self, cond: Callable[[], bool], timeout_s: float, what: str):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if self.abort.is_set():
+                return False, "aborted"
+            if cond():
+                return True, ""
+            time.sleep(0.02)
+        return False, "%s: timed out after %.1f s" % (what, timeout_s)
+
+    def _do(self, s: Step):
+        mo = self.motion
+        if s.op == "connect":
+            return mo.connect()
+        if s.op == "select":
+            return mo.select(s.node)
+        if s.op == "limits":
+            return mo.apply_limits(s.params)
+        if s.op == "enable":
+            return mo.enable()
+        if s.op == "disable":
+            return mo.disable()
+        if s.op == "hold":
+            return mo.hold(s.params.get("kp"), s.params.get("kd"))
+        if s.op == "halt":
+            return mo.halt()
+        if s.op == "dwell":
+            return mo.dwell(s.duration_s, self.abort)
+        if s.op == "find_center":
+            return mo.find_center(s.node, s.params, self.abort)
+        if s.op == "home":
+            return mo.home(s.node, s.params, self.abort)
+        if s.op == "deenergize":
+            return mo.deenergize(s.params)
+        if s.op == "move":
+            mv = self.moves[s.move_id]
+            return mo.run_move(mv, self.abort)
+        return False, "unknown op %s" % s.op
+
+    def _write_result(self, t: Test, t0: float):
+        stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))
+        if self.dut_serial:
+            stem += "-SN" + _safe(self.dut_serial)
+        path = os.path.join(results_dir(), stem + ".json")
+        # CSV report: header block then one row per step
+        self.csv_path = os.path.join(results_dir(), stem + ".csv")
+        try:
+            import csv
+            with open(self.csv_path, "w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["test_id", t.test_id]); w.writerow(["name", t.name]); w.writerow(["description", t.description])
+                w.writerow(["dut_name", t.dut.name]); w.writerow(["dut_part_number", t.dut.part_number]); w.writerow(["dut_serial", self.dut_serial])
+                w.writerow(["type", t.type]); w.writerow(["started", self.started_str]); w.writerow(["duration_s", "%.2f" % (time.monotonic() - t0)])
+                w.writerow(["outcome", self.outcome]); w.writerow([])
+                w.writerow(["step", "label", "status", "t_start_s", "t_end_s", "detail"])
+                for r in self.results:
+                    w.writerow([r.index + 1, r.label, r.status.upper(), ("%.3f" % (r.t_start - t0)) if r.t_start else "", ("%.3f" % (r.t_end - t0)) if r.t_end else "", r.detail])
+        except Exception as e:
+            self.log("CSV report not written: %s" % e)
+        with open(path, "w") as fh:
+            json.dump({"test_id": t.test_id, "name": t.name, "description": t.description, "type": t.type, "outcome": self.outcome,
+                       "dut": {"name": t.dut.name, "part_number": t.dut.part_number, "serial": self.dut_serial},
+                       "started": self.started_str, "duration_s": round(time.monotonic() - t0, 2),
+                       "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail,
+                                  "t_start_s": round(r.t_start - t0, 3) if r.t_start else None,
+                                  "t_end_s": round(r.t_end - t0, 3) if r.t_end else None} for r in self.results]}, fh, indent=2)
+        self.result_path = path
+        self.log("report written to %s (.csv/.json)" % self.csv_path)

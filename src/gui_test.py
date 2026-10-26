@@ -1,0 +1,998 @@
+"""Test page, saved-move library, move editor, move calculator and test builder for AxonDrive.
+Built as mix-in methods on the AxonGui class so gui.py stays readable."""
+import math
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from . import axon_defs as D
+from .motion import Move, KINDS, MOTOR_TYPES, ActuatorModel, estimate, load_nodes, load_settings, save_settings
+from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
+from .runner import MotionRunner
+
+OK, BAD, WARN, ACCENT = "#2b8a3e", "#c92a2a", "#e8590c", "#0b7285"
+
+
+class TestPagesMixin:
+    # ------------------------------------------------------------------ setup
+    def _init_test_support(self):
+        self.moves = Move.load_all()
+        self.tests = Test.load_all()
+        self.runner = MotionRunner(lambda: self.master_, self._make_master_for_runner, self.log)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log)
+        self.app_mode = load_settings().get("mode", "developer")
+        self._results_shown_for = None
+
+    def _make_master_for_runner(self):
+        """connect primitive: build a master with the backend chosen on the Connect page."""
+        from .master import AxonMaster, PysoemBackend, SimBackend
+        if self.master_:
+            try:
+                self.master_.stop()
+            except Exception:
+                pass
+        backend = SimBackend() if self.var_sim.get() else PysoemBackend(self.ifname or self._native_ethernet(self.adapters))
+        self.master_ = AxonMaster(backend, log=self.log)
+        return self.master_
+
+    # ------------------------------------------------------------------ mode toggle
+    def _toggle_mode(self):
+        self.app_mode = "user" if self.app_mode == "developer" else "developer"
+        save_settings({"mode": self.app_mode})
+        self.btn_mode.configure(text="Mode: %s" % self.app_mode.capitalize())
+        self._apply_mode()
+
+    def _apply_mode(self):
+        """User mode shows only Test and Monitor; developer mode shows every page and the editing buttons."""
+        dev = self.app_mode == "developer"
+        for i, lbl in enumerate(self.step_labels):
+            if i < 5:                       # Connect, Select, Limits, Enable, Move
+                if dev:
+                    lbl.pack(fill="x", pady=2, before=self.step_labels[5])
+                else:
+                    lbl.pack_forget()
+        for w in getattr(self, "dev_only_widgets", []):
+            if dev:
+                w.pack(side="left", padx=4, before=self.lbl_test_outcome)
+            else:
+                w.pack_forget()
+        for w in getattr(self, "dev_only_move_widgets", []):
+            if dev:
+                w.pack(anchor="w", fill="x", pady=6)
+            else:
+                w.pack_forget()
+        if not dev and self.step < 5:
+            self.goto(5)
+
+    # ------------------------------------------------------------------ Test page
+    def _p_test(self):
+        f = self._panel("6  Test")
+        bar = ttk.Frame(f); bar.pack(anchor="w", fill="x")
+        ttk.Button(bar, text="Run", style="BigGreen.TButton", width=10, command=self._run_test).pack(side="left")
+        self.btn_test_stop = ttk.Button(bar, text="Stop", style="Red.TButton", width=10, command=self._stop_test, state="disabled")
+        self.btn_test_stop.pack(side="left", padx=6)
+        ttk.Button(bar, text="Refresh", command=self._refresh_tests).pack(side="left", padx=4)
+        self.dev_only_widgets = []
+        for txt, cmd in (("New", self._new_test), ("Edit", self._edit_test), ("Delete", self._delete_test)):
+            b = ttk.Button(bar, text=txt, command=cmd); b.pack(side="left", padx=4); self.dev_only_widgets.append(b)
+        ttk.Button(bar, text="Import ...", command=self._import_test).pack(side="left", padx=(12, 4))
+        ttk.Button(bar, text="Export ...", command=self._export_test).pack(side="left", padx=4)
+        self.lbl_test_outcome = ttk.Label(bar, text="", font=("TkDefaultFont", 12, "bold")); self.lbl_test_outcome.pack(side="left", padx=16)
+        cols = (("id", "TEST ID", 80), ("name", "NAME", 240), ("dut", "DUT / P/N", 200), ("type", "TYPE", 90), ("steps", "STEPS", 60), ("notes", "DESCRIPTION", 420))
+        self.tree_tests = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=7, selectmode="browse")
+        for k, h, w in cols:
+            self.tree_tests.heading(k, text=h, anchor="center"); self.tree_tests.column(k, width=w, anchor="center" if k not in ("name", "notes", "dut") else "w")
+        self.tree_tests.pack(anchor="w", fill="x", pady=6)
+        ttk.Label(f, text="Progress", style="Big.TLabel").pack(anchor="w")
+        pc = (("n", "#", 40), ("step", "STEP", 360), ("status", "STATUS", 90), ("detail", "DETAIL", 620))
+        self.tree_prog = ttk.Treeview(f, columns=[c[0] for c in pc], show="headings", height=10)
+        for k, h, w in pc:
+            self.tree_prog.heading(k, text=h, anchor="center"); self.tree_prog.column(k, width=w, anchor="center" if k in ("n", "status") else "w")
+        self.tree_prog.tag_configure("pass", foreground=OK); self.tree_prog.tag_configure("fail", foreground=BAD)
+        self.tree_prog.tag_configure("running", foreground=ACCENT); self.tree_prog.tag_configure("skipped", foreground="#888"); self.tree_prog.tag_configure("aborted", foreground=WARN)
+        self.tree_prog.pack(anchor="w", fill="both", expand=True)
+        self._refresh_tests()
+        return f
+
+    def _refresh_tests(self):
+        self.tests = Test.load_all(); self.moves = Move.load_all()
+        self.tree_tests.delete(*self.tree_tests.get_children())
+        for t in self.tests.values():
+            dut = ("%s %s%s" % (t.dut.name, t.dut.part_number, " (S/N)" if t.dut.require_serial else "")).strip()
+            self.tree_tests.insert("", "end", iid=t.test_id, values=(t.test_id, t.name, dut, t.type, len(t.steps), t.description[:80]))
+
+    def _selected_test(self):
+        sel = self.tree_tests.selection()
+        return self.tests.get(sel[0]) if sel else None
+
+    def _run_test(self):
+        self._hide_result_screen()
+        t = self._selected_test()
+        if not t:
+            self._error("Run test", "Select a test in the list"); return
+        if t.dut.require_serial:
+            self._dut_dialog(t)          # continues in _start_test when RUN Test is pressed
+            return
+        self._start_test(t, "")
+
+    def _dut_dialog(self, t):
+        """AESCANS-style DUT entry: DUT name and part number shown, serial number typed or scanned,
+        Cancel / RUN Test. A barcode scanner types the serial and sends Enter, which also runs."""
+        w = tk.Toplevel(self); w.title("DUT serial number"); w.transient(self); w.resizable(False, False)
+        w.geometry("+%d+%d" % (self.winfo_rootx() + 300, self.winfo_rooty() + 220))
+        f = ttk.Frame(w, padding=16); f.pack(fill="both", expand=True)
+        try:
+            self._barcode_img = tk.PhotoImage(file=self._asset("barcode_2d.png"))
+            tk.Label(f, image=self._barcode_img).grid(row=0, column=0, rowspan=5, padx=(0, 20), sticky="n")
+        except Exception:
+            pass
+        ttk.Label(f, text="Scan or type the DUT serial number", font=("TkDefaultFont", 13, "bold")).grid(row=0, column=1, columnspan=2, sticky="w", pady=(0, 10))
+        ttk.Label(f, text="Test").grid(row=1, column=1, sticky="w"); ttk.Label(f, text="%s  %s" % (t.test_id, t.name)).grid(row=1, column=2, sticky="w", padx=8)
+        ttk.Label(f, text="DUT").grid(row=2, column=1, sticky="w"); ttk.Label(f, text=t.dut.name or "-", font=("TkDefaultFont", 10, "bold")).grid(row=2, column=2, sticky="w", padx=8)
+        ttk.Label(f, text="Part number").grid(row=3, column=1, sticky="w"); ttk.Label(f, text=t.dut.part_number or "-", font=("TkFixedFont", 11, "bold")).grid(row=3, column=2, sticky="w", padx=8)
+        ttk.Label(f, text="Serial number").grid(row=4, column=1, sticky="w", pady=(8, 0))
+        v_sn = tk.StringVar(value="")
+        e = ttk.Entry(f, textvariable=v_sn, width=32, font=("TkFixedFont", 13)); e.grid(row=4, column=2, sticky="w", padx=8, pady=(8, 0))
+        lbl_err = ttk.Label(f, text="", foreground=BAD); lbl_err.grid(row=5, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        def go(*a):
+            sn = v_sn.get().strip()
+            if not sn:
+                lbl_err.configure(text="a serial number is required for this test"); e.focus_set(); return
+            w.grab_release(); w.destroy()
+            self._start_test(t, sn)
+        btns = ttk.Frame(f); btns.grid(row=6, column=0, columnspan=3, pady=(16, 0), sticky="ew")
+        ttk.Button(btns, text="Cancel", width=12, command=lambda: (w.grab_release(), w.destroy())).pack(side="left")
+        ttk.Button(btns, text="RUN Test", style="BigGreen.TButton", width=14, command=go).pack(side="right")
+        e.bind("<Return>", go)
+        w.protocol("WM_DELETE_WINDOW", lambda: (w.grab_release(), w.destroy()))
+        w.grab_set(); e.focus_set()
+
+    def _start_test(self, t, serial):
+        self.dut_serial = serial
+        self.tree_prog.delete(*self.tree_prog.get_children())
+        for i, s in enumerate(t.steps):
+            self.tree_prog.insert("", "end", iid=str(i), values=(i + 1, s.label(), "pending", ""))
+        self.lbl_test_outcome.configure(text="running", foreground=ACCENT)
+        if serial:
+            self.log("DUT %s  part %s  serial %s" % (t.dut.name, t.dut.part_number, serial))
+        if not self.engine.start(t, self.moves, serial):
+            self.lbl_test_outcome.configure(text="not started", foreground=BAD)
+
+    def _stop_test(self):
+        self.engine.stop()
+
+    def _refresh_test_progress(self):
+        if hasattr(self, "btn_test_stop"):
+            self.btn_test_stop.state(["!disabled"] if self.engine.running else ["disabled"])
+        if not self.engine.test:
+            return
+        for r in self.engine.results:
+            if self.tree_prog.exists(str(r.index)):
+                self.tree_prog.item(str(r.index), values=(r.index + 1, r.label, r.status, r.detail[:120]), tags=(r.status,))
+        if not self.engine.running and self.engine.outcome and self.engine.outcome != "running":
+            self.lbl_test_outcome.configure(text=self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
+            if self._results_shown_for != self.engine.result_path and self.engine.result_path:
+                self._results_shown_for = self.engine.result_path
+                self._show_result_screen()
+
+    RESULT_COLORS = {"PASS": "#6FC58B", "FAIL": "#E85555", "ABORTED": "#F2A03D"}
+
+    def _show_result_screen(self):
+        """AESCANS-style result: a modal dialog with a colored background, logo, big PASS/FAIL, DUT line,
+        test time, failure detail panel, and Test Next DUT / Show Report / Close."""
+        eng, t = self.engine, self.engine.test
+        if not t:
+            return
+        self._hide_result_screen()
+        bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
+        w = tk.Toplevel(self, bg=bg); w.title("%s - Result" % t.test_id); w.transient(self)
+        w.geometry("1100x640+%d+%d" % (self.winfo_rootx() + 120, self.winfo_rooty() + 160))
+        w.protocol("WM_DELETE_WINDOW", self._hide_result_screen)
+        self.result_screen = w
+        f = tk.Frame(w, bg=bg); f.pack(fill="both", expand=True)
+        logo = self._load_logo(128)
+        if logo:
+            self._result_logo = logo
+            tk.Label(f, image=logo, bg=bg).grid(row=0, column=0, padx=16, pady=8, sticky="w")
+        tk.Label(f, text="%s  -  %s  -  Result" % (t.test_id, t.name), bg=bg, font=("Verdana", 15, "bold"), wraplength=760).grid(row=0, column=1, columnspan=2, pady=8)
+        tk.Label(f, text=eng.outcome, bg=bg, fg="white", font=("Verdana", 64, "bold")).grid(row=1, column=0, columnspan=3, pady=10, sticky="nsew")
+        m = self.master_
+        dut = "node 1: %s" % (m.slaves[0].name if (m and m.slaves) else "no device")
+        if m and m.slaves and m.slaves[0].is_axon:
+            s = m.slaves[0]
+            dut = "node 1: Apptronik Axon %s, HW %s, firmware %s, %s" % (s.motor_type, s.hw_version, getattr(s, "fw_version", "?"), s.actuator_type)
+        if t.dut.name or eng.dut_serial:
+            dut = "DUT: %s   P/N %s   S/N %s   -   %s" % (t.dut.name or "-", t.dut.part_number or "-", eng.dut_serial or "-", dut)
+        tk.Label(f, text=dut, bg=bg, font=("Verdana", 12, "bold"), wraplength=1000).grid(row=2, column=0, columnspan=3, pady=2)
+        tk.Label(f, text="Test time: %.1f s      Result: %s      %s" % (eng.duration_s, eng.outcome, eng.started_str), bg=bg, font=("Verdana", 11)).grid(row=3, column=0, columnspan=3, pady=2)
+        fails = [r for r in eng.results if r.status in ("fail", "aborted")]
+        if fails:
+            fd = tk.Frame(f, bg="white", relief="ridge", bd=2)
+            fd.grid(row=4, column=0, columnspan=3, padx=60, pady=8, sticky="ew")
+            tk.Label(fd, text="FAILURE DETAIL : %d failed step(s)" % len(fails), bg="white", fg="#C22020", font=("Verdana", 11, "bold")).grid(row=0, column=0, columnspan=3, pady=4)
+            for c, h in enumerate(("Failed Step", "Measured", "Pass Criteria")):
+                tk.Label(fd, text=h, bg="white", anchor="w", font=("Verdana", 10, "bold")).grid(row=1, column=c, sticky="w", padx=14, pady=2)
+            for i, r in enumerate(fails[:8], start=2):
+                criteria = ""
+                if r.label.startswith("move "):
+                    mv = self.moves.get(r.label.split()[1])
+                    if mv:
+                        criteria = ("find both stops within %.0f s" % mv.timeout_s) if mv.kind == "find_center" else ("within %.2f %s of the goal in %.0f s" % (mv.tolerance, mv.units, mv.timeout_s))
+                elif r.label.startswith("enable"):
+                    criteria = "operation enabled within 4 s"
+                elif r.label.startswith("home"):
+                    criteria = "within 1 deg of center in 20 s"
+                elif r.label.startswith("deenergize"):
+                    criteria = "MOTOR_DISABLED reported within 3 s"
+                tk.Label(fd, text="%d  %s" % (r.index + 1, r.label), bg="white", anchor="w", font=("Verdana", 10)).grid(row=i, column=0, sticky="w", padx=14, pady=1)
+                tk.Label(fd, text=r.detail[:80], bg="white", anchor="w", fg="#C22020", font=("Verdana", 10)).grid(row=i, column=1, sticky="w", padx=14, pady=1)
+                tk.Label(fd, text=criteria, bg="white", anchor="w", fg="#1E8A3C", font=("Verdana", 10)).grid(row=i, column=2, sticky="w", padx=14, pady=1)
+            if len(fails) > 8:
+                tk.Label(fd, text="... and %d more - see the report" % (len(fails) - 8), bg="white", anchor="w", font=("Verdana", 10)).grid(row=10, column=0, columnspan=3, sticky="w", padx=14)
+            fd.columnconfigure(2, weight=1)
+        br = tk.Frame(f, bg=bg); br.grid(row=5, column=0, columnspan=3, pady=18, sticky="ew")
+        ttk.Button(br, text="Test Next DUT", style="BigGreen.TButton", width=16, command=self._next_dut).pack(side="left", padx=50)
+        ttk.Button(br, text="Show Report", style="BigSel.TButton", width=14, command=self._show_results).pack(side="left", padx=20)
+        ttk.Button(br, text="Close", style="BigSel.TButton", width=10, command=self._hide_result_screen).pack(side="right", padx=50)
+        from . import __version__
+        tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
+        f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
+        w.grab_set(); w.focus_set()
+
+    def _next_dut(self):
+        """Close the result, drop the bus so the next actuator can be plugged in, and return to the
+        Test page ready to Run (the test's own connect step reconnects)."""
+        self._hide_result_screen()
+        if self.master_:
+            try:
+                self.master_.estop("test next DUT"); time.sleep(0.05); self.master_.stop()
+            except Exception:
+                pass
+            self.master_ = None
+        self.lbl_state.configure(text="no bus - plug in the next DUT and press Run", foreground=WARN)
+        self.tree_prog.delete(*self.tree_prog.get_children())
+        self.lbl_test_outcome.configure(text="")
+        self.goto(5)
+
+    def _hide_result_screen(self):
+        rs = getattr(self, "result_screen", None)
+        if rs is not None and rs.winfo_exists():
+            try:
+                rs.grab_release()
+            except Exception:
+                pass
+            rs.destroy()
+        self.result_screen = None
+
+    def _show_results(self):
+        """AESCANS-style results viewer: title bar, monospace body, button row. The same text
+        is saved beside the JSON result as .txt."""
+        import os
+        eng = self.engine; t = eng.test
+        if not t:
+            return
+        lines = []
+        lines.append("Test ID      : %s" % t.test_id)
+        lines.append("Name         : %s" % t.name)
+        lines.append("Description  : %s" % t.description)
+        lines.append("DUT          : %s   P/N %s   S/N %s" % (t.dut.name or "-", t.dut.part_number or "-", eng.dut_serial or "-"))
+        lines.append("Type         : %s" % t.type)
+        lines.append("Started      : %s" % eng.started_str)
+        lines.append("Duration     : %.1f s" % eng.duration_s)
+        lines.append("Outcome      : %s" % eng.outcome)
+        lines.append("")
+        lines.append("%-3s %-44s %-8s %9s %9s  %s" % ("#", "STEP", "STATUS", "START s", "END s", "DETAIL"))
+        lines.append("-" * 110)
+        t0 = min((r.t_start for r in eng.results if r.t_start), default=0.0)
+        for r in eng.results:
+            ts = ("%9.2f" % (r.t_start - t0)) if r.t_start else "%9s" % "-"
+            te = ("%9.2f" % (r.t_end - t0)) if r.t_end else "%9s" % "-"
+            lines.append("%-3d %-44s %-8s %s %s  %s" % (r.index + 1, r.label[:44], r.status.upper(), ts, te, r.detail))
+        lines.append("")
+        lines.append("Report files : %s (.csv/.json/.txt)" % os.path.splitext(eng.csv_path)[0])
+        text = "\n".join(lines)
+        txt_path = os.path.splitext(eng.result_path)[0] + ".txt"
+        try:
+            with open(txt_path, "w") as fh:
+                fh.write(text + "\n")
+        except Exception:
+            pass
+        w = tk.Toplevel(self); w.title("Test Results - %s" % os.path.basename(eng.result_path)); w.transient(self)
+        w.geometry("1000x640+60+40")
+        tk.Label(w, text="%s   %s   -   %s" % (t.test_id, t.name, eng.outcome), font=("Verdana", 12, "bold"), bg="#e0e0e0", relief="ridge", bd=1, pady=6,
+                 fg=OK if eng.outcome == "PASS" else BAD).pack(fill="x", padx=8, pady=6)
+        body = ttk.Frame(w); body.pack(fill="both", expand=True, padx=8)
+        tb = tk.Text(body, font=("Courier", 11), wrap="none")
+        sy = ttk.Scrollbar(body, orient="vertical", command=tb.yview); sx = ttk.Scrollbar(body, orient="horizontal", command=tb.xview)
+        tb.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        sy.pack(side="right", fill="y"); sx.pack(side="bottom", fill="x"); tb.pack(side="left", fill="both", expand=True)
+        tb.insert("1.0", text)
+        tb.tag_configure("pass", foreground=OK); tb.tag_configure("fail", foreground=BAD)
+        for i, line in enumerate(lines, start=1):
+            if " PASS " in line or line.endswith("PASS"):
+                tb.tag_add("pass", "%d.0" % i, "%d.end" % i)
+            elif " FAIL" in line or " ABORTED" in line:
+                tb.tag_add("fail", "%d.0" % i, "%d.end" % i)
+        tb.configure(state="disabled")
+        btns = ttk.Frame(w); btns.pack(pady=8)
+        ttk.Button(btns, text="Save copy ...", width=14, command=lambda: self._save_results_copy(text)).pack(side="left", padx=12)
+        ttk.Button(btns, text="Close", width=10, command=w.destroy).pack(side="left", padx=12)
+
+    def _save_results_copy(self, text):
+        from tkinter import filedialog
+        from .testplan import results_dir
+        path = filedialog.asksaveasfilename(defaultextension=".txt", initialdir=results_dir(), initialfile="results_%s.txt" % time.strftime("%Y%m%d_%H%M%S"))
+        if path:
+            with open(path, "w") as fh:
+                fh.write(text + "\n")
+
+    def _import_test(self):
+        """Copy a test JSON (and, if it sits beside it, any move JSON it references) into the library.
+        A clashing test_id gets the next free id; move ids are kept."""
+        from tkinter import filedialog
+        import os, shutil, json
+        from .motion import moves_dir
+        from .testplan import tests_dir
+        path = filedialog.askopenfilename(title="Import test", initialdir=tests_dir(), filetypes=[("Test JSON", "*.json")])
+        if not path:
+            return
+        try:
+            t = Test.load(path)
+        except Exception as e:
+            self._error("Import test", "Not a valid test file:\n%s" % e); return
+        self.tests = Test.load_all()
+        note = ""
+        if t.test_id in self.tests:
+            new_id = Test.next_id(self.tests)
+            note = " (id %s was taken, saved as %s)" % (t.test_id, new_id)
+            t.test_id = new_id
+        # moves referenced but missing: look beside the imported file
+        src_dir = os.path.dirname(path)
+        moves = Move.load_all()
+        brought = []
+        for s in t.steps:
+            if s.op == "move" and s.move_id and s.move_id not in moves:
+                cand = os.path.join(src_dir, "%s.json" % s.move_id)
+                if os.path.exists(cand):
+                    shutil.copy(cand, os.path.join(moves_dir(), "%s.json" % s.move_id)); brought.append(s.move_id)
+        t.save()
+        self._refresh_tests()
+        self.log("imported test %s '%s'%s%s" % (t.test_id, t.name, note, (" with moves " + ", ".join(brought)) if brought else ""))
+        missing = [s.move_id for s in t.steps if s.op == "move" and s.move_id not in Move.load_all()]
+        if missing:
+            self._error("Import test", "Imported, but these moves are missing from moves/: %s" % ", ".join(missing))
+
+    def _export_test(self):
+        """Write the selected test and every move it references into a folder of the user's choice."""
+        from tkinter import filedialog
+        import os, shutil
+        t = self._selected_test()
+        if not t:
+            self._error("Export test", "Select a test in the list"); return
+        from .testplan import tests_dir
+        folder = filedialog.askdirectory(title="Export %s into folder" % t.test_id, initialdir=tests_dir())
+        if not folder:
+            return
+        shutil.copy(t.path(), os.path.join(folder, os.path.basename(t.path())))
+        n = 0
+        for s in t.steps:
+            if s.op == "move" and s.move_id in self.moves:
+                shutil.copy(self.moves[s.move_id].path(), os.path.join(folder, "%s.json" % s.move_id)); n += 1
+        self.log("exported test %s and %d move(s) to %s" % (t.test_id, n, folder))
+
+    def _new_test(self):
+        tid = Test.next_id(self.tests)
+        self._test_editor(Test(tid, "new test"))
+
+    def _edit_test(self):
+        t = self._selected_test()
+        if t:
+            self._test_editor(t)
+
+    def _delete_test(self):
+        t = self._selected_test()
+        if t and messagebox.askyesno("Delete test", "Delete %s '%s'?" % (t.test_id, t.name), parent=self):
+            import os
+            os.remove(t.path()); self._refresh_tests()
+
+    # ------------------------------------------------------------------ test builder
+    ACTIONS = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize")   # no start, no duration
+    PALETTE_ORDER = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize")
+
+    def _test_editor(self, t: Test):
+        """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
+        steps on the right, with arrow buttons between them and drag-and-drop both ways. Timed tests
+        show start times; dwells always have a duration; actions have neither. A parallel test has one
+        step list per actuator (node), as tabs."""
+        w = tk.Toplevel(self); w.title("Test editor - %s" % t.test_id); w.transient(self); w.geometry("1380x760")
+        steps = [Step(**{k: getattr(s, k) for k in ("op", "node", "move_id", "duration_s", "start_s", "params")}) for s in t.steps]
+        # ---- header: id, name, DUT, description, type
+        top = ttk.Frame(w, padding=8); top.pack(fill="x")
+        ttk.Label(top, text="ID").grid(row=0, column=0, sticky="w"); ttk.Label(top, text=t.test_id, font=("TkFixedFont", 10)).grid(row=0, column=1, sticky="w")
+        ttk.Label(top, text="Name").grid(row=0, column=2, padx=(12, 2)); v_name = tk.StringVar(value=t.name); ttk.Entry(top, textvariable=v_name, width=40).grid(row=0, column=3, columnspan=2, sticky="w")
+        ttk.Label(top, text="DUT name").grid(row=1, column=0, pady=(6, 0), sticky="w"); v_dut = tk.StringVar(value=t.dut.name); ttk.Entry(top, textvariable=v_dut, width=28).grid(row=1, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(top, text="Part number").grid(row=1, column=2, padx=(12, 2), pady=(6, 0)); v_pn = tk.StringVar(value=t.dut.part_number); ttk.Entry(top, textvariable=v_pn, width=18).grid(row=1, column=3, sticky="w", pady=(6, 0))
+        v_sn = tk.BooleanVar(value=t.dut.require_serial); ttk.Checkbutton(top, text="ask for serial number on Run", variable=v_sn).grid(row=1, column=4, sticky="w", pady=(6, 0), padx=8)
+        ttk.Label(top, text="Description").grid(row=2, column=0, pady=(6, 0), sticky="nw")
+        txt_desc = tk.Text(top, width=90, height=2, font=("TkDefaultFont", 9)); txt_desc.grid(row=2, column=1, columnspan=4, sticky="w", pady=(6, 0)); txt_desc.insert("1.0", t.description)
+        tr = ttk.Frame(top); tr.grid(row=3, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        ttk.Label(tr, text="Test type:", font=("TkDefaultFont", 10, "bold")).pack(side="left")
+        v_type = tk.StringVar(value=t.type)
+        for tt_, txt in (("sequential", "Sequential - steps run one after another"), ("timed", "Timed - each step starts at its start time"), ("parallel", "Parallel - one step list per actuator, lists run at the same time")):
+            ttk.Radiobutton(tr, text=txt, value=tt_, variable=v_type).pack(side="left", padx=10)
+        # ---- body: palette | arrows | step lists
+        body = ttk.Frame(w, padding=8); body.pack(fill="both", expand=True)
+        pal = ttk.LabelFrame(body, text="Available: actions, dwell, saved moves", padding=6); pal.pack(side="left", fill="y")
+        lb_pal = tk.Listbox(pal, width=46, height=26, font=("TkFixedFont", 10), activestyle="none", exportselection=False)
+        sb_pal = ttk.Scrollbar(pal, orient="vertical", command=lb_pal.yview); lb_pal.configure(yscrollcommand=sb_pal.set)
+        sb_pal.pack(side="right", fill="y"); lb_pal.pack(side="left", fill="both", expand=True)
+        pal_items = [("action", op, op) for op in self.PALETTE_ORDER]
+        for mid, mv in self.moves.items():
+            pal_items.append(("move", mid, "move  %s  %s  [%s]" % (mid, mv.name, mv.kind)))
+        for kind_, key, label in pal_items:
+            lb_pal.insert("end", ("  " if kind_ == "action" else "") + label)
+        mid_ = ttk.Frame(body); mid_.pack(side="left", fill="y", padx=6)
+        lists = ttk.LabelFrame(body, text="Test steps", padding=6); lists.pack(side="left", fill="both", expand=True)
+        nb = ttk.Notebook(lists); nb.pack(fill="both", expand=True)
+        cols = (("n", "#", 36), ("step", "STEP", 300), ("node", "NODE", 50), ("start", "START s", 70), ("dur", "DURATION s", 90))
+        trees = {}            # node -> Treeview (parallel: one per node; otherwise a single tree under node 0)
+
+        def make_tree(node_key, title):
+            fr = ttk.Frame(nb); nb.add(fr, text=title)
+            tv = ttk.Treeview(fr, columns=[c[0] for c in cols], show="headings", height=22, selectmode="browse")
+            for k, h, wd in cols:
+                tv.heading(k, text=h, anchor="center"); tv.column(k, width=wd, anchor="w" if k == "step" else "center")
+            sb = ttk.Scrollbar(fr, orient="vertical", command=tv.yview); tv.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y"); tv.pack(side="left", fill="both", expand=True)
+            tv.node_key = node_key
+            trees[node_key] = tv
+            tv.bind("<<TreeviewSelect>>", lambda e, tv=tv: show_fields(tv))
+            tv.bind("<ButtonPress-1>", lambda e, tv=tv: drag_start(e, tv))
+            tv.bind("<B1-Motion>", drag_motion)
+            tv.bind("<ButtonRelease-1>", lambda e, tv=tv: drag_drop(e, tv))
+            return tv
+
+        def steps_of(tv):
+            return [s for s in steps if (v_type.get() != "parallel" or s.node == tv.node_key)]
+
+        def label_of(s):
+            if s.op == "move":
+                mv = self.moves.get(s.move_id)
+                return "move %s  %s" % (s.move_id, mv.name if mv else "(missing)")
+            return s.op
+
+        def dur_of(s):
+            if s.op == "dwell":
+                return "%.1f" % s.duration_s
+            if s.op == "move":
+                mv = self.moves.get(s.move_id)
+                return ("%.0f" % mv.timeout_s) if mv else "?"
+            return "-"
+
+        def redraw(tv=None, sel=None):
+            for tvx in trees.values():
+                tvx.delete(*tvx.get_children())
+                for i, s in enumerate(steps):
+                    if v_type.get() == "parallel" and s.node != tvx.node_key:
+                        continue
+                    start = ("%.1f" % s.start_s) if (v_type.get() == "timed" and s.op not in self.ACTIONS) else "-"
+                    tvx.insert("", "end", iid=str(i), values=(i + 1, label_of(s), s.node, start, dur_of(s)))
+            if tv is not None and sel is not None and tv.exists(str(sel)):
+                tv.selection_set(str(sel)); tv.see(str(sel))
+
+        def current_tree():
+            try:
+                fr = nb.nametowidget(nb.select())
+                for tv in trees.values():
+                    if tv.master is fr:
+                        return tv
+            except Exception:
+                pass
+            return next(iter(trees.values()))
+
+        def selected_index(tv):
+            s = tv.selection()
+            return int(s[0]) if s else None
+
+        def add_from_palette(at=None):
+            sel = lb_pal.curselection()
+            if not sel:
+                return
+            kind_, key, _ = pal_items[sel[0]]
+            tv = current_tree()
+            try:
+                node = tv.node_key if v_type.get() == "parallel" else int(v_node.get() or 1)
+            except ValueError:
+                node = 1
+            def num(var, default):
+                try:
+                    return float(var.get())
+                except (ValueError, TypeError):
+                    return default
+            s = Step("move" if kind_ == "move" else key, node=node, move_id=key if kind_ == "move" else "")
+            if s.op == "dwell":
+                s.duration_s = num(v_dur, 2.0) if v_dur.get() not in ("", "-") else 2.0
+            if s.op == "limits":
+                s.params = {"position_window_rad": 6.5}
+            if s.op == "find_center":
+                s.params = {"fast": 45.0, "slow": 12.0, "slow_zone": 10.0}
+            if v_type.get() == "timed" and s.op not in self.ACTIONS:
+                s.start_s = num(v_start, 0.0)
+            idx = len(steps) if at is None else at
+            steps.insert(idx, s); redraw(tv, idx)
+
+        def remove_selected():
+            tv = current_tree(); i = selected_index(tv)
+            if i is not None:
+                steps.pop(i); redraw(tv, min(i, len(steps) - 1))
+
+        def move_selected(d):
+            tv = current_tree(); i = selected_index(tv)
+            if i is None:
+                return
+            order = [int(k) for k in tv.get_children()]       # visible order in this list
+            pos = order.index(i)
+            if not (0 <= pos + d < len(order)):
+                return
+            j = order[pos + d]
+            steps[i], steps[j] = steps[j], steps[i]; redraw(tv, j)
+
+        for txt, cmd in (("\u2192  Add", lambda: add_from_palette()), ("\u2190  Remove", remove_selected), ("\u25b2  Up", lambda: move_selected(-1)), ("\u25bc  Down", lambda: move_selected(1))):
+            ttk.Button(mid_, text=txt, width=12, command=cmd).pack(pady=4)
+        ttk.Label(mid_, text="or drag items\nbetween the lists", foreground="#666", justify="center").pack(pady=10)
+
+        # ---- step fields (node / start / duration) below the lists
+        fld = ttk.LabelFrame(lists, text="Selected step", padding=6); fld.pack(fill="x", pady=(6, 0))
+        ttk.Label(fld, text="node").grid(row=0, column=0); v_node = tk.StringVar(value="1"); e_node = ttk.Entry(fld, textvariable=v_node, width=5); e_node.grid(row=0, column=1, padx=4)
+        ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
+        ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
+        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=7, padx=12)
+        def apply_fields():
+            tv = current_tree(); i = selected_index(tv)
+            if i is None:
+                return
+            s = steps[i]
+            try:
+                if v_type.get() != "parallel":
+                    s.node = int(v_node.get() or s.node)
+                if s.op == "dwell":
+                    s.duration_s = float(v_dur.get() or s.duration_s)
+                if v_type.get() == "timed" and s.op not in self.ACTIONS:
+                    s.start_s = float(v_start.get() or 0.0)
+            except ValueError as e:
+                self._error("Step", "bad number: %s" % e); return
+            redraw(tv, i)
+        ttk.Button(fld, text="Apply to step", command=apply_fields).grid(row=0, column=6, padx=10)
+        def show_fields(tv):
+            i = selected_index(tv)
+            if i is None:
+                return
+            s = steps[i]
+            v_node.set(str(s.node)); v_start.set("%.1f" % s.start_s); v_dur.set("%.1f" % s.duration_s if s.op == "dwell" else dur_of(s))
+            is_action = s.op in self.ACTIONS
+            e_start.state(["!disabled"] if (v_type.get() == "timed" and not is_action) else ["disabled"])
+            e_dur.state(["!disabled"] if s.op == "dwell" else ["disabled"])
+            e_node.state(["disabled"] if v_type.get() == "parallel" else ["!disabled"])
+            lbl_hint.configure(text={"dwell": "a dwell always has a duration", "move": "a move's duration is its timeout (edit the move)"}.get(s.op, "actions have no start time or duration"))
+
+        # ---- parallel: one tab per actuator
+        pr = ttk.Frame(lists); pr.pack(fill="x", pady=(6, 0))
+        v_newnode = tk.StringVar(value="2")
+        btn_addnode = ttk.Button(pr, text="Add actuator list (node)", command=lambda: add_node_tab(int(v_newnode.get() or 2)))
+        btn_addnode.pack(side="left"); ttk.Entry(pr, textvariable=v_newnode, width=5).pack(side="left", padx=4)
+        ttk.Label(pr, text="parallel tests: one list per actuator; the tabs scroll left/right with the mouse wheel over them", foreground="#666").pack(side="left", padx=10)
+
+        def add_node_tab(node):
+            if node in trees:
+                nb.select([k for k, tv in trees.items() if tv.node_key == node][0] and trees[node].master); return
+            make_tree(node, "node %d" % node); redraw()
+
+        def rebuild_tabs(*a):
+            for tab in nb.tabs():
+                nb.forget(tab)
+            trees.clear()
+            if v_type.get() == "parallel":
+                nodes = sorted({s.node for s in steps}) or [1]
+                for n in nodes:
+                    make_tree(n, "node %d" % n)
+                btn_addnode.state(["!disabled"])
+            else:
+                make_tree(0, "steps")
+                btn_addnode.state(["disabled"])
+            redraw()
+        nb.bind("<MouseWheel>", lambda e: nb.select((nb.index(nb.select()) + (1 if e.delta < 0 else -1)) % max(1, len(nb.tabs()))))
+        nb.bind("<Button-4>", lambda e: nb.select((nb.index(nb.select()) - 1) % max(1, len(nb.tabs()))))
+        nb.bind("<Button-5>", lambda e: nb.select((nb.index(nb.select()) + 1) % max(1, len(nb.tabs()))))
+        v_type.trace_add("write", rebuild_tabs)
+
+        # ---- drag and drop
+        drag = {"src": None, "idx": None}
+        def pal_press(e):
+            i = lb_pal.nearest(e.y); lb_pal.selection_clear(0, "end"); lb_pal.selection_set(i); drag.update(src="pal", idx=i)
+        def drag_start(e, tv):
+            row = tv.identify_row(e.y)
+            drag.update(src=tv, idx=int(row) if row else None)
+        def drag_motion(e):
+            if drag["src"] is not None and drag["idx"] is not None:
+                w.configure(cursor="hand2")
+        def drag_drop(e, tv_release=None):
+            w.configure(cursor="")
+            src, idx = drag["src"], drag["idx"]
+            drag.update(src=None, idx=None)
+            if src is None or idx is None:
+                return
+            target = w.winfo_containing(e.x_root, e.y_root)
+            tv_target = next((tv for tv in trees.values() if target is tv), None)
+            if tv_target is None:
+                if target is lb_pal and isinstance(src, ttk.Treeview):      # dropped a step back on the palette: remove
+                    steps.pop(idx); redraw(src, min(idx, len(steps) - 1))
+                return
+            row = tv_target.identify_row(e.y_root - tv_target.winfo_rooty())
+            at = int(row) if row else None
+            if src == "pal":
+                lb_pal.selection_clear(0, "end"); lb_pal.selection_set(idx)
+                nb.select(tv_target.master)
+                add_from_palette(at)
+            elif isinstance(src, ttk.Treeview) and at is not None and at != idx:
+                s = steps.pop(idx); steps.insert(at, s); redraw(tv_target, at)
+        lb_pal.bind("<ButtonPress-1>", pal_press)
+        lb_pal.bind("<B1-Motion>", drag_motion)
+        lb_pal.bind("<ButtonRelease-1>", drag_drop)
+        lb_pal.bind("<Double-Button-1>", lambda e: add_from_palette())
+
+        # ---- save / cancel
+        def save():
+            t.name, t.type, t.description, t.steps = v_name.get(), v_type.get(), txt_desc.get("1.0", "end").strip(), steps
+            t.dut = Dut(name=v_dut.get().strip(), part_number=v_pn.get().strip(), require_serial=bool(v_sn.get()))
+            errs = t.validate(self.moves)
+            if errs:
+                self._error("Test", "\n".join(errs)); return
+            t.save(); self._refresh_tests(); self.log("test %s saved (%d steps, %s)" % (t.test_id, len(steps), t.type)); w.destroy()
+        bot = ttk.Frame(w, padding=8); bot.pack(fill="x")
+        ttk.Button(bot, text="Save test", style="BigGreen.TButton", command=save).pack(side="right")
+        ttk.Button(bot, text="Cancel", command=w.destroy).pack(side="right", padx=6)
+        rebuild_tabs()
+
+    # ------------------------------------------------------------------ move definition (Move page)
+    MOVE_FIELDS = [("name", "Name", "str", 28), ("kind", "Kind", KINDS, 12), ("motor_type", "Motor", MOTOR_TYPES, 8),
+                   ("plus_limit", "+limit", "f", 7), ("minus_limit", "-limit", "f", 7), ("target", "Target", "f", 7), ("amplitude", "Amplitude", "f", 7),
+                   ("speed", "Speed", "f", 7), ("accel", "Accel", "f", 7), ("period_s", "Period s", "f", 7), ("kp", "Kp", "f", 7), ("kd", "Kd", "f", 7),
+                   ("completion", "Completion", ("timed", "continuous"), 11), ("timeout_s", "Timeout s", "f", 7), ("tolerance", "Tolerance", "f", 7),
+                   ("ff_torque_nm", "FF torque N m", "f", 7), ("gravity_nm", "Gravity N m", "f", 7), ("gravity_zero_deg", "Gravity zero deg", "f", 7)]
+    FIELDS_PER_ROW = 15
+
+    def _icon(self, name):
+        if not hasattr(self, "_icons"):
+            self._icons = {}
+        if name not in self._icons:
+            try:
+                self._icons[name] = tk.PhotoImage(file=self._asset("icon_%s.png" % name))
+            except Exception:
+                self._icons[name] = None
+        return self._icons[name]
+
+    def _ibutton(self, parent, icon, text, cmd, style="TButton"):
+        """Icon button with the text as a tooltip-ish label underneath (keeps the row short)."""
+        f = ttk.Frame(parent)
+        img = self._icon(icon)
+        b = ttk.Button(f, image=img, text=("" if img else text), command=cmd, style=style, width=3 if img else 8)
+        b.pack()
+        ttk.Label(f, text=text, font=("TkDefaultFont", 7)).pack()
+        return f
+
+    def _build_move_library(self, parent):
+        box = ttk.LabelFrame(parent, text="Move definition (saved as JSON in moves/; limits are +/- from the node center, degrees for rotary)", padding=6)
+        box.pack(anchor="w", fill="x", pady=(0, 6))
+        self.move_library_box = box
+        row0 = ttk.Frame(box); row0.pack(anchor="w", fill="x")
+        ttk.Label(row0, text="Saved:").pack(side="left")
+        self.v_move_sel = tk.StringVar()
+        self.cmb_moves = ttk.Combobox(row0, textvariable=self.v_move_sel, state="readonly", width=46); self.cmb_moves.pack(side="left", padx=4)
+        self.cmb_moves.bind("<<ComboboxSelected>>", lambda e: self._load_move_fields())
+        self.lbl_move_id = ttk.Label(row0, text="id: -", font=("TkFixedFont", 9)); self.lbl_move_id.pack(side="left", padx=8)
+        self.move_buttons = {}
+        for icon, text, cmd, st in (("clear", "Clear", self._clear_move_fields, "TButton"),
+                                    ("calc", "Calc", lambda: self._calculator(mv_from=self._move_from_fields), "TButton"),
+                                    ("check", "Check", self._check_move_fields, "TButton"), ("play", "Test", self._run_move_fields, "TButton"),
+                                    ("save", "Save", self._save_move_fields, "Green.TButton"), ("cancel", "Cancel", self._load_move_fields, "TButton")):  # noqa
+            fr = self._ibutton(row0, icon, text, cmd, st); fr.pack(side="left", padx=3)
+            self.move_buttons[icon] = fr.winfo_children()[0]
+        self.btn_find_home = ttk.Button(row0, text="Find Home", style="BigSel.TButton", command=self._find_center_now); self.btn_find_home.pack(side="left", padx=(16, 3))
+        self.btn_go_home = ttk.Button(row0, text="Go Home", style="BigGreen.TButton", command=self._go_home_now, state="disabled"); self.btn_go_home.pack(side="left", padx=3)
+        self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
+        self.btn_move_delete.pack(side="left", padx=8)
+        self._move_checked_ok = False
+        grid = ttk.Frame(box); grid.pack(anchor="w", fill="x", pady=(6, 0))
+        self.mv_vars = {}
+        self.mv_unit_labels = {}
+        for i, (key, label, typ, width) in enumerate(self.MOVE_FIELDS):
+            r, col = (i // self.FIELDS_PER_ROW) * 3, i % self.FIELDS_PER_ROW
+            ttk.Label(grid, text=label).grid(row=r, column=col, sticky="w", padx=(0 if col == 0 else 6, 0), pady=(8 if r else 0, 0))
+            v = tk.StringVar()
+            if isinstance(typ, tuple):
+                ttk.Combobox(grid, textvariable=v, values=typ, state="readonly", width=width).grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
+            else:
+                ttk.Entry(grid, textvariable=v, width=width).grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
+            ul = ttk.Label(grid, text="", foreground="#777", font=("TkDefaultFont", 8))
+            ul.grid(row=r + 2, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
+            self.mv_unit_labels[key] = ul
+            v.trace_add("write", lambda *a: self._move_fields_changed())
+            self.mv_vars[key] = v
+        self.mv_vars["motor_type"].trace_add("write", lambda *a: self._update_move_units())
+        self._update_move_units()
+        rb = ttk.LabelFrame(box, text="Check result", padding=4); rb.pack(anchor="w", fill="x", pady=(6, 2))
+        self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg="#fbfbfb")
+        self.txt_move_check.pack(fill="x")
+        self.txt_move_check.tag_configure("pass", foreground=OK); self.txt_move_check.tag_configure("fail", foreground=BAD); self.txt_move_check.tag_configure("info", foreground="#555")
+        self.txt_move_check.bind("<Key>", lambda e: "break")
+        self._set_check_text([("press Check before Test or Save", "info")])
+        cols = (("cid", "CHECK", 60), ("name", "NAME", 170), ("desc", "DESCRIPTION", 620), ("value", "VALUE", 80), ("limit", "LIMIT", 80), ("res", "RESULT", 70))
+        self.tree_checks = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=8)
+        for k, h, w in cols:
+            self.tree_checks.heading(k, text=h, anchor="center"); self.tree_checks.column(k, width=w, anchor="w" if k == "desc" else "center")
+        self.tree_checks.tag_configure("pass", foreground=OK); self.tree_checks.tag_configure("fail", foreground=BAD)
+        self.tree_checks.pack(anchor="w", fill="x", pady=(2, 0))
+        self.lbl_center = ttk.Label(box, text="", foreground="#555"); self.lbl_center.pack(anchor="w")
+        self._refresh_moves()
+        self._clear_move_fields()
+        self._update_home_buttons()
+
+    def _update_move_units(self):
+        """Unit captions under the fields follow the motor type: degrees for rotary, mm for linear."""
+        u = "mm" if self.mv_vars["motor_type"].get() == "linear" else "deg"
+        units = {"name": "", "kind": "", "motor_type": "", "plus_limit": u + " from ctr", "minus_limit": u + " from ctr", "target": u + " from ctr",
+                 "amplitude": u, "speed": u + "/s", "accel": u + "/s\u00b2", "period_s": "s", "kp": "N m/rad", "kd": "N m s/rad",
+                 "completion": "", "timeout_s": "s", "tolerance": u, "ff_torque_nm": "N m", "gravity_nm": "N m (m g r)", "gravity_zero_deg": "deg from ctr"}
+        for key, lbl in self.mv_unit_labels.items():
+            lbl.configure(text=units.get(key, ""))
+
+    def _refresh_moves(self):
+        self.moves = Move.load_all()
+        vals = ["%s  %s  [%s]" % (m.move_id, m.name, m.kind) for m in self.moves.values()]
+        self.cmb_moves["values"] = vals
+        nodes = load_nodes()
+        c = nodes.get(1)
+        self.lbl_center.configure(text=("node 1 center %.3f rad, stops %.3f / %.3f rad, travel %.1f deg" % (c.center_rad, c.stop_neg_rad, c.stop_pos_rad, math.degrees(c.travel_rad)))
+                                  if c and c.center_rad is not None else "node 1 center not found yet - press Find Home before ramps, sweeps or Go Home")
+
+    def _selected_move(self):
+        s = self.v_move_sel.get()
+        return self.moves.get(s.split("  ")[0]) if s else None
+
+    def _move_from_fields(self) -> Move:
+        mv = Move(getattr(self, "_edit_move_id", None) or Move.next_id(self.moves), "")
+        for key, label, typ, width in self.MOVE_FIELDS:
+            val = self.mv_vars[key].get()
+            setattr(mv, key, float(val) if typ == "f" else val)
+        mv.units = "deg" if mv.motor_type == "rotary" else "mm"
+        return mv
+
+    def _fields_from_move(self, mv: Move):
+        self._edit_move_id = mv.move_id
+        self._loading_fields = True
+        try:
+            for key, label, typ, width in self.MOVE_FIELDS:
+                v = getattr(mv, key)
+                self.mv_vars[key].set(("%g" % v) if isinstance(v, float) else str(v))
+        finally:
+            self._loading_fields = False
+        self.lbl_move_id.configure(text="id: %s" % mv.move_id)
+        self._move_fields_changed()
+        if hasattr(self, "tree_checks"):
+            self.tree_checks.delete(*self.tree_checks.get_children())
+        self._update_delete_state()
+
+    def _update_delete_state(self):
+        import os
+        saved = bool(self._edit_move_id) and self._edit_move_id in self.moves and os.path.exists(self.moves[self._edit_move_id].path())
+        if hasattr(self, "btn_move_delete"):
+            self.btn_move_delete.state(["!disabled"] if saved else ["disabled"])
+
+    def _load_move_fields(self):
+        mv = self._selected_move()
+        if mv:
+            self._fields_from_move(mv)
+
+    def _clear_move_fields(self):
+        self.v_move_sel.set("")
+        self._edit_move_id = None
+        self._fields_from_move(Move(Move.next_id(self.moves), "new move"))
+        self.lbl_move_id.configure(text="id: %s (new)" % Move.next_id(self.moves))
+
+    def _set_check_text(self, lines):
+        """lines: list of (text, tag). Rendered one per line in the outlined result box."""
+        if not hasattr(self, "txt_move_check"):
+            return
+        self.txt_move_check.configure(state="normal")
+        self.txt_move_check.delete("1.0", "end")
+        for i, (txt, tag) in enumerate(lines):
+            self.txt_move_check.insert("end", txt + ("\n" if i < len(lines) - 1 else ""), tag)
+        self.txt_move_check.configure(height=max(3, len(lines)))
+
+    def _move_fields_changed(self):
+        """Any edit invalidates the last Check: Save greys out until Check passes again."""
+        if getattr(self, "_loading_fields", False):
+            return
+        self._move_checked_ok = False
+        if hasattr(self, "move_buttons"):
+            self.move_buttons["save"].state(["disabled"])
+            self.move_buttons["play"].state(["disabled"])
+            self._set_check_text([("fields changed - press Check before Test or Save", "info")])
+
+    def _check_move_fields(self, quiet=False):
+        try:
+            mv = self._move_from_fields()
+        except ValueError as e:
+            self._set_check_text([("LIMITS: not checked", "info"), ("CALCULATION: FAIL - bad number: %s" % e, "fail")]); return None
+        errs = mv.validate()
+        est = estimate(mv, self._actuator_model())
+        self.tree_checks.delete(*self.tree_checks.get_children())
+        for c in est.checks:
+            self.tree_checks.insert("", "end", values=(c.cid, c.name, c.description, c.value, c.limit, "PASS" if c.passed else "FAIL"), tags=("pass" if c.passed else "fail",))
+        for i, e in enumerate(errs):
+            self.tree_checks.insert("", "end", values=("E-%d" % (i + 1), "Definition", e, "", "", "FAIL"), tags=("fail",))
+        # line 1: parameter limits (C-8 .. C-13 and definition errors); line 2: calculated quantities (C-1 .. C-7)
+        limit_ids = ("C-8", "C-9", "C-10", "C-11", "C-12", "C-13")
+        lim_fail = [c for c in est.checks if c.cid in limit_ids and not c.passed]
+        calc_fail = [c for c in est.checks if c.cid not in limit_ids and not c.passed]
+        all_ok = not errs and not lim_fail and not calc_fail
+        lines = []
+        if errs:
+            lines.append(("DEFINITION: FAIL - " + "; ".join(errs), "fail"))
+        if lim_fail:
+            lines.append(("LIMITS: FAIL - " + "; ".join("%s %s (%s > limit %s)" % (c.cid, c.name, c.value, c.limit) for c in lim_fail), "fail"))
+        else:
+            lines.append(("LIMITS: PASS - every move parameter is within the AxonDrive limits", "pass"))
+        if calc_fail:
+            lines.append(("CALCULATION: FAIL - " + "; ".join("%s %s (%s vs %s)" % (c.cid, c.name, c.value, c.limit) for c in calc_fail), "fail"))
+        else:
+            lines.append(("CALCULATION: PASS - time %.1f s, peak vel %.2f %s/s, peak torque %.1f N m (ff %.1f), peak current %.2f A" % (
+                est.total_time_s, est.peak_velocity, mv.units, est.peak_torque_nm, est.ff_peak_nm, est.peak_current_a), "pass"))
+        lines.append(("MOVE: %s" % ("READY - Test and Save enabled" if all_ok else "NOT READY - fix the failures above, then Check again"), "pass" if all_ok else "fail"))
+        self._set_check_text(lines)
+        self._move_checked_ok = all_ok
+        self.move_buttons["save"].state(["!disabled"] if all_ok else ["disabled"])
+        self.move_buttons["play"].state(["!disabled"] if all_ok else ["disabled"])
+        return mv if all_ok else None
+
+    def _actuator_model(self) -> ActuatorModel:
+        model = ActuatorModel()
+        try:   # Limits page entries, even before a connection
+            lv = {k: float(v.get()) for k, v in self.lim_vars.items()}
+            model.max_current_a, model.max_spring_nm, model.max_velocity_radps = lv["max_motor_current_a"], lv["max_spring_nm"], lv["max_velocity_radps"]
+            model.max_effort_nm, model.max_kp, model.max_kd, model.position_window_rad = lv["max_effort_nm"], lv["max_kp"], lv["max_kd"], lv["position_window_rad"]
+        except Exception:
+            pass
+        if self.master_:
+            model.gear_ratio = self.master_.gear_ratio
+            L = self.master_.limits
+            model.max_current_a, model.max_spring_nm, model.max_velocity_radps, model.max_effort_nm = L.max_motor_current_a, L.max_spring_nm, L.max_velocity_radps, L.max_effort_nm
+            model.max_kp, model.max_kd, model.position_window_rad = L.max_kp, L.max_kd, L.position_window_rad
+            vb = self.master_.telemetry.get("slow:bus_voltage__fxp_v")
+            if vb:
+                model.bus_voltage_v = float(vb)
+        return model
+
+    def _save_move_fields(self):
+        if not self._move_checked_ok:
+            self._error("Save move", "Press Check first; Save is enabled only when every check passes"); return
+        mv = self._check_move_fields()
+        if mv is None:
+            return
+        if not mv.name.strip():
+            self._error("Save move", "Give the move a name"); return
+        mv.save(); self._refresh_moves()
+        self.v_move_sel.set("%s  %s  [%s]" % (mv.move_id, mv.name, mv.kind)); self._edit_move_id = mv.move_id
+        self.lbl_move_id.configure(text="id: %s" % mv.move_id)
+        self._update_delete_state()
+        self.log("move %s '%s' saved" % (mv.move_id, mv.name))
+
+    def _run_move_fields(self):
+        if not self._move_checked_ok:
+            self._error("Test move", "Press Check first; Test is enabled only when every check passes"); return
+        mv = self._check_move_fields()
+        if mv is None:
+            return
+        if not self.master_ or not self.master_.running:
+            self._error("Test move", "Connect, select and enable the drive first"); return
+        self.move_gen = None
+        ab = threading.Event(); self._move_abort = ab
+        self.log("testing move %s '%s'" % (mv.move_id, mv.name))
+        def work():
+            ok, detail = self.runner.run_move(mv, ab)
+            self.after(0, lambda: self.log("move %s %s: %s" % (mv.move_id, "PASS" if ok else "FAIL", detail)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _find_center_now(self):
+        if not self.master_ or not self.master_.running:
+            self._error("Find Home", "Connect and enable the drive first"); return
+        if not (self.master_.status_word & D.SW_OPERATION_ENABLED):
+            self._error("Find Home", "Enable the drive first"); return
+        ab = threading.Event(); self._move_abort = ab
+        self.move_gen = None
+        self.btn_find_home.state(["disabled"]); self.btn_go_home.state(["disabled"])
+        self.log("Find Home: searching for both end stops ...")
+        def work():
+            ok, detail = self.runner.find_center(1, {}, ab)
+            def done():
+                self.log("Find Home %s: %s" % ("PASS" if ok else "FAIL", detail))
+                self._refresh_moves(); self._update_home_buttons()
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _go_home_now(self):
+        if not self.master_ or not self.master_.running or not (self.master_.status_word & D.SW_OPERATION_ENABLED):
+            self._error("Go Home", "Connect and enable the drive first"); return
+        c = self.runner.nodes.get(1)
+        if c is None or c.center_rad is None:
+            self._error("Go Home", "Run Find Home first"); return
+        ab = threading.Event(); self._move_abort = ab
+        self.move_gen = None
+        self.btn_go_home.state(["disabled"])
+        self.log("Go Home: ramping to center")
+        def work():
+            ok, detail = self.runner.home(1, {}, ab)
+            self.after(0, lambda: (self.log("Go Home %s: %s" % ("PASS" if ok else "FAIL", detail)), self._update_home_buttons()))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_home_buttons(self):
+        """Go Home is available only once a center has been found (this session or a stored one)."""
+        c = self.runner.nodes.get(1)
+        have = c is not None and c.center_rad is not None
+        if hasattr(self, "btn_go_home"):
+            self.btn_go_home.state(["!disabled"] if have else ["disabled"])
+            self.btn_find_home.state(["!disabled"])
+
+    def _delete_move(self):
+        mv = self.moves.get(self._edit_move_id) if self._edit_move_id else None
+        if mv and messagebox.askyesno("Delete move", "Delete %s '%s'?" % (mv.move_id, mv.name), parent=self):
+            import os
+            os.remove(mv.path()); self._refresh_moves(); self._clear_move_fields()
+            self.log("move %s deleted" % mv.move_id)
+
+    # ------------------------------------------------------------------ calculator
+    def _calculator(self, mv_from=None):
+        w = tk.Toplevel(self); w.title("Move calculator"); w.transient(self); w.geometry("1180x560")
+        fr = ttk.Frame(w, padding=10); fr.pack(fill="both", expand=True)
+        model = self._actuator_model()
+        mfields = [("kt_nm_per_a", "Kt (N m / A, motor)"), ("gear_ratio", "Gear ratio"), ("efficiency", "Gear efficiency"), ("inertia_out_kgm2", "Inertia at output (kg m^2)"),
+                   ("friction_nm", "Friction at output (N m)"), ("max_current_a", "Current clamp (A)"), ("max_spring_nm", "Spring clamp (N m)"), ("max_effort_nm", "Effort clamp (N m)"),
+                   ("max_velocity_radps", "Velocity clamp (rad/s)"), ("max_kp", "Kp limit (N m/rad)"), ("max_kd", "Kd limit (N m s/rad)"), ("position_window_rad", "Position window (rad)"),
+                   ("bus_voltage_v", "Bus voltage (V)"), ("ke_v_per_radps", "Ke (V per rad/s, motor)"), ("supply_current_a", "Supply current limit (A)")]
+        try:
+            mv = mv_from() if mv_from else self._move_from_fields()
+        except ValueError:
+            mv = Move("tmp", "from Move page")
+        ttk.Label(fr, text="Move: %s '%s' [%s]   speed %.3g, accel %.3g, target %.3g, amplitude %.3g, limits +%.3g/-%.3g %s, feed-forward %.2g N m, gravity %.2g N m @ %.3g deg" % (
+            mv.move_id, mv.name, mv.kind, mv.speed, mv.accel, mv.target, mv.amplitude, mv.plus_limit, mv.minus_limit, mv.units, mv.ff_torque_nm, mv.gravity_nm, mv.gravity_zero_deg),
+            wraplength=1140).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+        vars_ = {}
+        left = ttk.Frame(fr); left.grid(row=1, column=0, sticky="nw")
+        for r, (key, label) in enumerate(mfields):
+            ttk.Label(left, text=label).grid(row=r, column=0, sticky="w", pady=1)
+            v = tk.StringVar(value="%g" % getattr(model, key)); ttk.Entry(left, textvariable=v, width=12).grid(row=r, column=1, sticky="w"); vars_[key] = v
+        right = ttk.Frame(fr); right.grid(row=1, column=1, sticky="nsew", padx=(16, 0))
+        fr.columnconfigure(1, weight=1); fr.rowconfigure(1, weight=1)
+        lbl_sum = ttk.Label(right, text="", font=("TkFixedFont", 9), justify="left"); lbl_sum.pack(anchor="w")
+        cols = (("cid", "CHECK", 60), ("name", "NAME", 170), ("desc", "DESCRIPTION", 460), ("value", "VALUE", 80), ("limit", "LIMIT", 80), ("res", "RESULT", 70))
+        tree = ttk.Treeview(right, columns=[c[0] for c in cols], show="headings", height=10)
+        for k, h, wd in cols:
+            tree.heading(k, text=h, anchor="center"); tree.column(k, width=wd, anchor="w" if k == "desc" else "center")
+        tree.tag_configure("pass", foreground=OK); tree.tag_configure("fail", foreground=BAD)
+        tree.pack(fill="both", expand=True, pady=(6, 0))
+        def calc():
+            try:
+                for key, _ in mfields:
+                    setattr(model, key, float(vars_[key].get()))
+            except ValueError as e:
+                self._error("Calculator", "bad number: %s" % e); return
+            e = estimate(mv, model)
+            lbl_sum.configure(text=("distance %.3f %s   peak velocity %.3f %s/s   accel %.2f s   cruise %.2f s   TOTAL %.2f s\n"
+                                    "peak torque %.2f N m (feed-forward %.2f)   cruise torque %.2f N m   PEAK CURRENT %.2f A   bus current %.2f A   back-EMF margin %.1f V") % (
+                e.distance, mv.units, e.peak_velocity, mv.units, e.accel_time_s, e.cruise_time_s, e.total_time_s, e.peak_torque_nm, e.ff_peak_nm, e.cruise_torque_nm, e.peak_current_a, e.bus_current_peak_a, e.back_emf_margin_v))
+            tree.delete(*tree.get_children())
+            for c in e.checks:
+                tree.insert("", "end", values=(c.cid, c.name, c.description, c.value, c.limit, "PASS" if c.passed else "FAIL"), tags=("pass" if c.passed else "fail",))
+        ttk.Button(left, text="Calculate", style="BigGreen.TButton", command=calc).grid(row=len(mfields), column=0, columnspan=2, sticky="w", pady=8)
+        calc()

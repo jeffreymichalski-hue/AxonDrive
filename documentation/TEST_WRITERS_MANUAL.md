@@ -1,0 +1,344 @@
+# AxonDrive Test Writer's Manual
+
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.3.9.*
+
+AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
+EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
+they can be written, versioned and reviewed without the GUI. This manual describes the files the
+engine reads and writes, their units and semantics, and how a test executes.
+
+## 1. Files and folders
+
+```
+<axondrive>/
+  moves/          m001.json, m002.json ...   one Move per file, named <move_id>.json
+  tests/          t001.json, t002.json ...   one Test per file, named <test_id>.json
+  nodes.json                                 per-node calibration written by find_center
+  axddata/        20261023_101047-t001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
+
+  monitor_data/   CSV exports of the 400 Hz telemetry history
+  status_logs/    saved Status Log text
+```
+
+The GUI's **Refresh** button on the Test page re-reads `moves/` and `tests/`, so files edited by
+hand are picked up without restarting. Ids must match file names: `moves/m004.json` must contain
+`"move_id": "m004"`. The GUI allocates ids `mNNN` and `tNNN` but any string without spaces works.
+
+## 2. Units and the center convention
+
+| Quantity | Rotary actuator | Linear actuator |
+|---|---|---|
+| position, limits, target, amplitude, tolerance | degrees at the output | mm |
+| speed | deg/s | mm/s |
+| acceleration | deg/s² | mm/s² |
+| Kp | N·m per rad (firmware units) | N per m |
+| Kd | N·m·s per rad | N·s per m |
+| torque, feed-forward | N·m at the output | N |
+| time | seconds | seconds |
+
+**Positions in a move are relative to the node's center**, the midpoint between the two mechanical
+end stops. The center is found by a `find_center` move (or primitive) and stored in `nodes.json`;
+until it exists, ramps and sweeps refuse to run with `node N has no center: run find_center first`.
+Steps, sines, holds and dwells do not need it. A move's `plus_limit` / `minus_limit` are the
+distances it may travel from center in each direction; the engine clamps every target to them.
+
+For reference, 270 deg/min is 4.5 deg/s, and the RB430's gear ratio is 80, so 1 deg/s at the
+output is 1.4 rad/s at the motor.
+
+## 3. Move file
+
+```json
+{
+  "move_id": "m004",
+  "name": "Ramp to +30 deg from center at 270 deg/min",
+  "kind": "ramp",
+  "motor_type": "rotary",
+  "units": "deg",
+  "node": 1,
+  "plus_limit": 80.0,
+  "minus_limit": 80.0,
+  "target": 30.0,
+  "amplitude": 5.0,
+  "speed": 4.5,
+  "accel": 10.0,
+  "period_s": 4.0,
+  "duration_s": 2.0,
+  "kp": 150.0,
+  "kd": 1.25,
+  "ff_torque_nm": 0.0,
+  "gravity_nm": 0.0,
+  "gravity_zero_deg": 0.0,
+  "completion": "timed",
+  "timeout_s": 30.0,
+  "tolerance": 1.5,
+  "notes": ""
+}
+```
+
+### 3.1 Fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `move_id` | string | Unique id; equals the file name stem |
+| `name` | string | Short human name shown in lists |
+| `kind` | enum | `hold`, `step`, `ramp`, `sine`, `sweep`, `find_center`, `dwell` (see 3.2) |
+| `motor_type` | enum | `rotary` or `linear`; selects the units above |
+| `units` | string | `deg` or `mm`; informational, derived from `motor_type` |
+| `node` | int | ECAT node number the move is written for (1 = first slave) |
+| `plus_limit`, `minus_limit` | number ≥ 0 | Allowed travel from center in each direction |
+| `target` | number | `ramp` only: destination relative to center; must be within the limits |
+| `amplitude` | number | `step`: size of the step; `sine`: half the swing |
+| `speed` | number > 0 | `ramp`, `sweep`, `find_center`: target speed |
+| `accel` | number > 0 | `ramp`: acceleration limit for the trapezoidal profile |
+| `period_s` | number > 0 | `sine`: period |
+| `duration_s` | number | `dwell`: how long |
+| `kp`, `kd` | number ≥ 0 | Impedance gains sent with the move |
+| `ff_torque_nm` | number | Constant feed-forward torque sent as the effort command |
+| `gravity_nm` | number | m·g·r of a hanging load: torque when the load arm is horizontal |
+| `gravity_zero_deg` | number | Angle from center at which the load hangs straight down |
+| `completion` | enum | `timed` or `continuous` (see 3.3) |
+| `timeout_s` | number > 0 | `timed`: time allowed; `continuous`: run time |
+| `tolerance` | number > 0 | `timed`: how close counts as arrived |
+| `notes` | string | Free text |
+
+Unknown fields are ignored on load; missing fields take the defaults shown above.
+
+### 3.2 Kinds
+
+| Kind | Motion | Needs center | Completes |
+|---|---|---|---|
+| `hold` | Closes the loop at the current position with `kp`/`kd`. No motion. | no | immediately |
+| `step` | Target jumps by `amplitude` from the current position (clamped to the limits). | no* | timed: within `tolerance` |
+| `ramp` | Trapezoidal profile from the current position to `target` (relative to center) at `speed`, `accel`. The velocity setpoint is sent along with the position. | yes | timed: within `tolerance` of `target` |
+| `sine` | Target = start + `amplitude`·sin(2πt/`period_s`), clamped to the limits. | no* | runs for `timeout_s` |
+| `sweep` | Target ramps at `speed` between the ± limits, reversing at each; a continuous back-and-forth. | yes | runs for `timeout_s` |
+| `find_center` | Ramps slowly toward each stop until the master's stall detector fires (≥1 A, no motion for 0.25 s); records both stops and center in `nodes.json`; returns to center. | no (creates it) | when both stops are found; fails if none within 120 s |
+| `dwell` | Nothing, for `duration_s`. | no | after `duration_s` |
+
+\* `step` and `sine` use the center if known, otherwise the current position, as the origin for
+their limit clamps.
+
+### 3.3 Completion
+
+* `timed` — the move **passes** when the measured position is within `tolerance` of the goal before
+  `timeout_s` elapses, and **fails** otherwise, with the final position and error in the detail.
+  Applies to `step` and `ramp`. A Kp 150 spring working against about 3 N·m of friction settles
+  roughly 1° short, so tolerances below 1.5° fail on friction, not on the move.
+* `continuous` — the move has no goal; it runs for `timeout_s` and then holds, and passes unless
+  aborted or faulted. `sine` and `sweep` always behave this way; the completion field is kept for
+  symmetry.
+
+A move also fails immediately if the drive is not enabled, if a stopping fault appears
+(`fault_flags` non-empty), or if the test is aborted.
+
+### 3.4 Feed-forward
+
+Every cycle of a move the engine sends `tau_ff = ff_torque_nm + gravity_nm · sin(angle_from_center
+− gravity_zero_deg)` as the effort command, so the spring supplies only the dynamic torque. The
+AxonDrive effort clamp (Limits page, `max_effort_nm`, default 5 N·m) bounds it. To measure
+`gravity_nm` on the bench: hold at several angles, read `effort_des` on the Move page's SEEN line,
+and fit a sine.
+
+### 3.5 Checks
+
+The Move page's **Check** (and the calculator) evaluates a move against the AxonDrive limits
+before it is saved or tested. The same checks are not run by the engine at test time; a hand-written
+move that would fail them still runs, with the master clamping what it can. Write to the limits:
+
+| Check | Fails when |
+|---|---|
+| C-1 | peak motor current (J·α + friction + feed-forward, through Kt·N·η) > current clamp |
+| C-2 | spring torque (peak minus feed-forward) > spring clamp |
+| C-3 | peak velocity > velocity clamp |
+| C-4 | back-EMF headroom < 2 V on the bus |
+| C-5 | bus current > supply limit |
+| C-6 | profile time > `timeout_s` (timed ramp/step) |
+| C-7 | feed-forward torque > effort clamp |
+| C-8 | `target` or `amplitude` outside the ± limits |
+| C-9 / C-10 | `kp` / `kd` above the Kp / Kd limit |
+| C-11 | `speed` above the velocity clamp |
+| C-12 | larger of the ± limits does not fit the position window |
+| C-13 | constant feed-forward above the effort clamp |
+
+## 4. Test file
+
+```json
+{
+  "test_id": "t001",
+  "name": "Bench smoke",
+  "description": "First run on a fresh mounting: connect, enable, find center, ramps, sweep.",
+  "type": "sequential",
+  "dut": {"name": "Axon rotary actuator", "part_number": "RB430-02", "require_serial": true},
+  "steps": [
+    {"op": "connect", "node": 1},
+    {"op": "select",  "node": 1},
+    {"op": "limits",  "node": 1, "params": {"position_window_rad": 6.5}},
+    {"op": "enable",  "node": 1},
+    {"op": "move",    "node": 1, "move_id": "m001"},
+    {"op": "dwell",   "node": 1, "duration_s": 2.0},
+    {"op": "move",    "node": 1, "move_id": "m004"},
+    {"op": "move",    "node": 1, "move_id": "m005"},
+    {"op": "move",    "node": 1, "move_id": "m006"},
+    {"op": "hold",    "node": 1},
+    {"op": "disable", "node": 1}
+  ]
+}
+```
+
+### 4.1 Fields
+
+| Field | Meaning |
+|---|---|
+| `test_id` | Unique id; equals the file name stem |
+| `name` | Short name shown in the list |
+| `description` | Longer text: purpose, preconditions, what a pass means |
+| `type` | `sequential`, `parallel` or `timed` (see 4.3) |
+| `dut` | What is under test (see 4.2a); optional |
+| `steps` | Ordered list of step objects |
+
+### 4.2a DUT block
+
+```json
+"dut": {"name": "Axon rotary actuator", "part_number": "RB430-02", "require_serial": true}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | The device, subsystem or component under test, as it should read on the report |
+| `part_number` | Its part number; shown on the serial-number dialog so the operator can confirm the right part |
+| `require_serial` | `true`: pressing **Run** opens a modal dialog showing the DUT name and part number and asking for the serial number, typed or scanned (a barcode scanner types it and sends Enter, which also runs). **Cancel** abandons the run. `false`: the test runs without asking. |
+
+The serial number is written into every report (CSV header rows `dut_name`, `dut_part_number`,
+`dut_serial`; the JSON `dut` object; the text rendering) and appended to the report file name as
+`-SN<serial>`, so results for one unit can be found by name. Tests for a bench rig or a fixture
+rather than a tracked unit leave `require_serial` false.
+
+### 4.2 Step object
+
+| Field | Type | Meaning |
+|---|---|---|
+| `op` | enum | one of the primitives below |
+| `node` | int | ECAT node number (default 1) |
+| `move_id` | string | `move` only: id of a move in `moves/` |
+| `duration_s` | number | `dwell` only |
+| `start_s` | number | `timed` tests only: when the step starts, seconds from test start |
+| `params` | object | op-specific extras (see table) |
+
+| op | What it does | `params` |
+|---|---|---|
+| `connect` | Opens the EtherCAT interface and scans the bus. Passes if at least one Axon is found. | — |
+| `select` | Reads the node's object dictionary, PDO layout and scales; takes it to OP; starts the 400 Hz exchange. | — |
+| `limits` | Sets AxonDrive's limits (the Limits page values). Keys are the `Limits` fields: `max_velocity_radps`, `max_effort_nm`, `max_kp`, `max_kd`, `position_window_rad`, `max_motor_current_a`, `max_spring_nm`. Omitted keys keep their current value. | any of the above |
+| `enable` | CiA 402 enable: shutdown, switch on, enable operation, in floating impedance. Waits for the encoder alignment to finish (first enable after power-up). Fails if the E-stop input is asserted or the drive does not report enabled within 4 s. | — |
+| `find_center` | Same as the `find_center` move kind without needing a move file: fast travel, slow approach near a known stop, return to center, dwell 2 s. | `fast` (deg/s, default 50), `slow` (deg/s, default 12; `speed` is accepted as `slow`), `slow_zone` (deg, default 6), `accel`, `kp`, `kd`, `timeout_s` |
+| `home` | Ramps to the node's center (0 deg) with acceleration and deceleration, settles within `tolerance`, holds there. The usual last motion step so every test ends at center. | `speed` (deg/s, default 45), `accel`, `tolerance` (deg, default 1.0), `timeout_s` (default 20), `kp`, `kd` |
+| `move` | Runs the move `move_id`. | — |
+| `dwell` | Waits `duration_s`. The deadman keeps being fed; the joint stays wherever the last step left it. | — |
+| `hold` | Locks the joint at its current position. | `kp`, `kd` (default: last used, or 150 / 1.25) |
+| `halt` | Stops any running generator and holds. | — |
+| `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
+| `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
+
+Steps run against whichever master is current: a test that starts with `connect` and `select` is
+self-contained; one that omits them assumes the GUI has already connected. For User mode write
+self-contained tests.
+
+### 4.3 Test types
+
+* **sequential** — steps run in order; each must complete before the next starts. The first `fail`
+  stops the test and the remaining steps are marked `skipped`.
+* **parallel** — the steps are grouped by `node`; each node's steps run in order as their own
+  sequential list, and the lists run at the same time. The test ends when every list has completed.
+  A failure stops that node's list only. In the editor a parallel test shows one tab per actuator.
+* **timed** — every step has `start_s`; the engine launches each at its offset and the test ends when
+  all have completed. Steps may overlap. `start_s` is relative to the start of the test, not of the
+  previous step.
+
+With one actuator on the bus, `sequential` is the type to use. `node` is carried on every step so
+tests do not need rewriting when a second node is added.
+
+### 4.4 Abort and safety
+
+**Stop** on the Test page, or **E-STOP** anywhere, sets the abort flag: the running step returns
+`aborted`, pending steps are marked `aborted`/`skipped`, and the engine quick-stops the drive. The
+master's own protections — deadman, working-counter watchdog, spring-torque clamp, position window,
+velocity and current clamps — remain in force throughout a test. Nothing in a test file can raise
+them; the `limits` primitive can only set what the Limits page allows.
+
+## 5. Node calibration file
+
+Written by `find_center`; read before any ramp or sweep.
+
+```json
+{
+  "1": {
+    "node": 1,
+    "serial": "Apptronik",
+    "motor_type": "rotary",
+    "gear_ratio": 80.0,
+    "center_rad": -1.289,
+    "stop_pos_rad": 0.459,
+    "stop_neg_rad": -3.037
+  }
+}
+```
+
+Values are **radians**, absolute in the actuator's frame. They change if the actuator is remounted
+or the output is re-indexed; delete the entry or run `find_center` again.
+
+## 6. Result file
+
+One per run in `axddata/`, named `<YYYYMMDD_HHMMSS>-<test_id>-<name>[-SN<serial>]`: a `.csv` report (auto-saved; header block then one row per step), the `.json` below, and a `.txt` rendering
+of the same content beside it (the text shown in the Results dialog).
+
+```json
+{
+  "test_id": "t001",
+  "name": "Bench smoke",
+  "description": "...",
+  "type": "sequential",
+  "outcome": "FAIL",
+  "dut": {"name": "Axon rotary actuator", "part_number": "RB430-02", "serial": "A2-0117"},
+  "started": "2026-10-23 10:09:10",
+  "duration_s": 97.5,
+  "steps": [
+    {"index": 0, "label": "connect (node 1)", "status": "pass", "detail": "1 slave(s), 1 Axon", "t_start_s": 0.0, "t_end_s": 0.4},
+    {"index": 6, "label": "move m004 (node 1)", "status": "fail", "detail": "did not reach -0.765 rad in 30.0 s (at -0.779, error 0.014)", "t_start_s": 55.1, "t_end_s": 85.1}
+  ]
+}
+```
+
+`outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`.
+Step `status` is one of `pass`, `fail`, `skipped`, `aborted`. Details for moves report positions in
+radians (the master's unit); the degree equivalent is radians × 57.3.
+
+## 7. Writing a test: checklist
+
+1. Give every move a name that says what it does and a `description` on the test that says what a
+   pass means.
+2. Start with `connect`, `select`, `limits`, `enable` unless the test is only ever run from a
+   connected GUI.
+3. Run `find_center` (m001 or the primitive) once per mounting before any `ramp` or `sweep`.
+4. Keep `tolerance` at or above 1.5° unless Kp is raised; keep `timeout_s` above the calculator's
+   total time with margin.
+5. Put a `dwell` of a second or two between moves so the joint settles and the telemetry shows it.
+6. End with `home` so every test leaves the joint at center, then `hold` (joint stays put under power), `disable` (joint goes limp) or `deenergize` (limp, and confirmed) — choose deliberately.
+7. Validate before committing: in the GUI, Check each move and open the test in the builder (Save
+   runs the validator); or from Python:
+
+```python
+from axondrive.motion import Move
+from axondrive.testplan import Test
+moves = Move.load_all()
+t = Test.load("tests/t003.json")
+print(t.validate(moves) or "ok")
+for m in moves.values():
+    print(m.move_id, m.validate() or "ok")
+```
+
+## 8. Import and export
+
+**Export …** on the Test page writes the selected test and every move it references into a folder
+of your choice. **Import …** reads a test file; if its id is already in use the test is saved under
+the next free id, and any referenced move file found beside the imported file is copied into
+`moves/` (existing moves are not overwritten). Missing moves are reported.

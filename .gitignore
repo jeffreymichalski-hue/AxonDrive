@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Runtime output
+monitor_data/
+status_logs/
+
+# Per-user settings (mode toggle, etc.)
+*.local.json
+.axondrive_settings.json
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Generated / per-user files (from original gitignore)
+axddata/
+nodes.json
+axondrive_settings.json
+axondrive_od_dump.txt
+
+# Bench output
+test_results/
