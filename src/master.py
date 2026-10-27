@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.3.12"
+__version__ = "0.4.15"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -50,6 +50,7 @@ class SlaveInfo:
     actuator_type: str = ""   # services 0x8002:02 actuator_type (ACTUATOR_NAME_STRING)
     fw_version: str = ""      # services 0x8002:05 firmware_version
     git_revision: str = ""    # services 0x8002:06 git_revision
+    identity: dict = field(default_factory=dict)   # the other identity services, by name
 
     @property
     def node_type(self) -> str:
@@ -136,6 +137,24 @@ class PysoemBackend(Backend):
                 info.hw_version = self.read_string(i, D.IDX_SERVICES, D.SUB_SERVICE_HARDWARE_VERSION)
                 info.fw_version = self.read_string(i, D.IDX_SERVICES, D.SUB_SERVICE_FIRMWARE_VERSION)
                 info.git_revision = self.read_string(i, D.IDX_SERVICES, D.SUB_SERVICE_GIT_REVISION)
+                # every identity string the firmware offers, by name: what it believes it is, and what the
+                # hardware carries (part/serial, unique id). A mismatch between them is worth seeing.
+                ident = {}
+                try:
+                    for obj in self.master.slaves[i].od:
+                        if obj.index == D.IDX_SERVICES:
+                            for ent in obj.entries:
+                                nm = self._s(ent.name).lstrip("*") if ent.name else ""
+                                if nm in ("name", "part_and_serial_number", "actuator_serial_number", "unique_id", "firmware_project", "semantic_firmware_version", "processor_name", "bootloader_version"):
+                                    sub = obj.entries.index(ent) + 1
+                                    try:
+                                        ident[nm] = self.read_string(i, D.IDX_SERVICES, sub)
+                                    except Exception as e:
+                                        ident[nm] = "(read failed: %s)" % e
+                            break
+                except Exception as e:
+                    ident["_"] = "(identity list failed: %s)" % e
+                info.identity = ident
                 info.motor_type = self.motor_type(i, info.actuator_type)
             out.append(info)
         return out
@@ -153,24 +172,41 @@ class PysoemBackend(Backend):
         self.sdo_errors.append("0x%04X:%02X %s" % (index, sub, last))
         return ""
 
-    def motor_type(self, pos, actuator_type="") -> str:
-        """Rotary or linear. First from the actuator_type service (the build's ACTUATOR_NAME_STRING),
-        then from the TxPDO field names (rotary publishes *__fxp_rad, linear *__fxp_m)."""
-        t = (actuator_type or "").lower()
-        if "rot" in t or t.startswith(("rb", "rd")):
-            return "Rotary"
-        if "lin" in t or t.startswith(("lb", "la", "ld")):
+    @staticmethod
+    def type_from_names(names) -> str:
+        """Rotary or linear from the generated field names. Only the actuator-side fields decide
+        (actuator__*, cmd__actuator__*, gain__actuator_*): a linear actuator also publishes
+        rotary-named js__joint__* fields for the joint it drives, and motor__* fields are angular on both."""
+        act = [n for n in names if n.startswith(("actuator__", "cmd__actuator__", "gain__actuator", "aps__"))]
+        toks = set()
+        for n in (act if act else names):
+            toks.update(n.split("__"))
+        LIN = {"m", "mps", "n", "npm", "nspm", "fxp_m", "fxp_mps", "fxp_n", "fxp_npm", "fxp_nspm", "m_fxp", "mps_fxp", "n_fxp"}
+        ROT = {"rad", "radps", "nm", "nmprad", "nmsprad", "fxp_rad", "fxp_radps", "fxp_nm", "fxp_nmprad", "fxp_nmsprad"}
+        lin, rot = len(toks & LIN), len(toks & ROT)
+        if lin > rot:
             return "Linear"
+        if rot > lin:
+            return "Rotary"
+        return "Other"
+
+    def motor_type(self, pos, actuator_type="") -> str:
+        """Rotary or linear, from the TxPDO field names (joint-side names carry the unit); the
+        actuator_type string is only a fallback."""
         try:
             for obj in self.master.slaves[pos].od:
                 if obj.index == D.IDX_MISO:
-                    names = " ".join(self._s(e.name).lstrip("*") for e in obj.entries if e.name)
-                    if "__fxp_rad" in names:
-                        return "Rotary"
-                    if "__fxp_m" in names:
-                        return "Linear"
+                    joint = [self._s(e.name).lstrip("*") for e in obj.entries if e.name and "motor__" not in self._s(e.name) and not self._s(e.name).lstrip("*").startswith("js__")]
+                    t = self.type_from_names(joint)
+                    if t != "Other":
+                        return t
         except Exception:
             pass
+        t = (actuator_type or "").lower()
+        if "rot" in t or t.startswith(("rb", "rd")):
+            return "Rotary"
+        if "lin" in t or t.startswith(("lb", "la", "ld", "pb")):
+            return "Linear"
         return "Other"
 
     def prepare(self, pos: int):
@@ -191,7 +227,15 @@ class PysoemBackend(Backend):
         pysoem hands back names as bytes; Apptronik's SOES prefixes '*' to entries that carry
         metadata (esc_coe.cpp:778) - both are stripped here."""
         names = {}
-        wanted = (D.IDX_MISO, D.IDX_MOSI, D.IDX_PARAMS, D.IDX_SERVICES)
+        wanted = set((D.IDX_MISO, D.IDX_MOSI, D.IDX_PARAMS, D.IDX_SERVICES))
+        # whatever objects the PDO mappings point at (a flavour may put control fields in another object)
+        for map_index in (D.IDX_TXPDO_MAP, D.IDX_RXPDO_MAP):
+            try:
+                for ent in self.pdo_mapping(pos, map_index):
+                    wanted.add((ent >> 16) & 0xFFFF)
+            except Exception as e:
+                self.sdo_errors.append("PDO mapping 0x%04X read failed: %s" % (map_index, e))
+        wanted.discard(0)
         objs = None
         for attempt in range(3):
             try:
@@ -330,6 +374,23 @@ class PysoemBackend(Backend):
 
 
 # ---------------------------------------------------------------------------
+def _linear_layout(entries):
+    """Rename a rotary layout table into the linear firmware's names (bench 3.0 style)."""
+    ren = {"cmd__actuator__position__rad": ("cmd__actuator__position__m__fxp", 16, "fxp"), "cmd__actuator__velocity__fxp_radps": ("cmd__actuator__velocity__mps__fxp", 16, "fxp"),
+           "cmd__actuator__effort__fxp_nm": ("cmd__actuator__effort__n__fxp", 16, "fxp"), "gain__actuator_impedance_kp__fxp_nmprad": ("gain__actuator_impedance_kp__npm__fxp", 16, "fxp"),
+           "gain__actuator_impedance_kd__fxp_nmsprad": ("gain__actuator_impedance_kd__nspm__fxp", 16, "fxp"),
+           "actuator__position__fxp_rad": ("actuator__position__m__fxp", 16, "fxp"), "actuator__velocity__fxp_radps": ("actuator__velocity__mps__fxp", 16, "fxp"),
+           "actuator__effort__fxp_nm": ("actuator__effort__n__fxp", 16, "fxp"), "aps__position__fxp_rad": ("aps__position__m__fxp", 16, "fxp")}
+    out = []
+    for e in entries:
+        name = e[0]
+        if name in ren:
+            out.append((ren[name][0],) + tuple(e[1:]))
+        else:
+            out.append(e)
+    return out
+
+
 class SimBackend(Backend):
     """A one-joint Axon stand-in: CiA 402 state machine plus a mass-spring-damper joint."""
     KT_N = 0.046 * 100.0       # Nm per A at the joint (Kt x N)
@@ -337,9 +398,23 @@ class SimBackend(Backend):
     J = 0.05                   # kg m^2 reflected
     B = 0.6                    # viscous friction Nm s/rad
 
-    def __init__(self, debug_build=True):
-        self.layout_in = PdoLayout.from_entries(D.MISO_LAYOUT_DEBUG if debug_build else D.MISO_LAYOUT_PROD)
-        self.layout_out = PdoLayout.from_entries(D.MOSI_LAYOUT_DEBUG if debug_build else D.MOSI_LAYOUT_PROD)
+    def __init__(self, debug_build=True, linear=False, legacy=False):
+        self.linear = linear
+        self.legacy = legacy            # 1.7-style control: 'mode' service instead of a control word
+        self.svc_mode = 0
+        self.svc_mode_pending = 0
+        self.svc_clear_pending = False
+        self.fsm17 = 3                  # the bench unit powers up latched faulted (JOINT_ENCODER)
+        self.svc_faults = 0x0402
+        mi = D.MISO_LAYOUT_DEBUG if debug_build else D.MISO_LAYOUT_PROD
+        mo = D.MOSI_LAYOUT_DEBUG if debug_build else D.MOSI_LAYOUT_PROD
+        if linear:
+            mi, mo = _linear_layout(mi), _linear_layout(mo)
+        if legacy:
+            mo = [e for e in mo if e[0] not in ("control_word", "control_mode")]
+            mi = [e for e in mi if e[0] not in ("diag__status_0__x", "diag__faults_0__x")] + [("fsm_state", 16, "u"), ("diag__faults__x", 16, "u"), ("diag__warnings__x", 16, "u")]
+        self.layout_in = PdoLayout.from_entries(mi)
+        self.layout_out = PdoLayout.from_entries(mo)
         self.scales = {"fxp_rad": FxpScale(0.0, 7.85 / 65536), "fxp_radps": FxpScale(0.0, 25.0 / 65536),
                        "fxp_nm": FxpScale(0.0, 500.0 / 65536), "fxp_nmprad": FxpScale(8192.0, 20480.0 / 65536),
                        "fxp_nmsprad": FxpScale(256.0, 640.0 / 65536), "fxp_v": FxpScale(45.0, 112.5 / 65536),
@@ -349,7 +424,19 @@ class SimBackend(Backend):
                        "diag__ref1p5__v__fxp": FxpScale(1.5, 3.75 / 65536), "vbus_current__a__fxp": FxpScale(0.0, 100.0 / 65536),
                        "cmd__motor__effort__a__fxp": FxpScale(0.0, 86.5 / 65536), "cmd__motor__position__rad__fxp": FxpScale(0.0, 785.0 / 65536),
                        "cmd__motor__velocity__radps__fxp": FxpScale(0.0, 2500.0 / 65536)}
-        self.pos = 0.3
+        if linear:
+            # linear fields carry their own whole-name groups: a 100 mm stroke, 0.5 m/s, 2 kN, 50 kN/m, 1 kN s/m
+            self.scales.update({"cmd__actuator__position__m__fxp": FxpScale(0.0, 0.25 / 65536), "actuator__position__m__fxp": FxpScale(0.0, 0.25 / 65536),
+                                "aps__position__m__fxp": FxpScale(0.0, 0.25 / 65536),
+                                "cmd__actuator__velocity__mps__fxp": FxpScale(0.0, 1.0 / 65536), "actuator__velocity__mps__fxp": FxpScale(0.0, 1.0 / 65536),
+                                "cmd__actuator__effort__n__fxp": FxpScale(0.0, 4000.0 / 65536), "actuator__effort__n__fxp": FxpScale(0.0, 4000.0 / 65536),
+                                "gain__actuator_impedance_kp__npm__fxp": FxpScale(40000.0, 100000.0 / 65536),
+                                "gain__actuator_impedance_kd__nspm__fxp": FxpScale(1000.0, 2500.0 / 65536)})
+            self.pos, self.STOP_POS, self.STOP_NEG = 0.010, 0.050, -0.050     # metres: +/-50 mm stroke
+            self.KT_N = 0.046 * 4000.0      # N per A at the output (Kt x lead ratio, rad/m)
+            self.J, self.B = 2.0, 50.0      # kg, N s/m
+        else:
+            self.pos = 0.3
         self.vel = 0.0
         self.cur = 0.0
         self.sw = D.SW_SWITCH_ON_DISABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
@@ -361,17 +448,49 @@ class SimBackend(Backend):
     def open(self): pass
 
     def scan(self):
+        if self.linear:
+            return [SlaveInfo(0, "Apptronik", D.APPTRONIK_VENDOR_ID, 0x92530001, 0, True, "Linear", "6.2.0", "axon_linear (sim)")]
         return [SlaveInfo(0, "Apptronik", D.APPTRONIK_VENDOR_ID, 0x92530000, 0, True, "Rotary", "6.2.0", "axon_rotary (sim)")]
 
     def prepare(self, pos): pass
 
     def sdo_read(self, pos, index, sub, size):
+        if index == D.IDX_PARAMS and sub == 1 and size == 4:       # Actuator__Speed_ratio
+            return struct.pack("<f", 4000.0 if self.linear else 80.0)
+        if self.legacy and index == D.IDX_SERVICES and sub == 0x82:
+            return struct.pack("<H", self.svc_mode)[:size]
         return b"\x00" * size
 
-    def sdo_write(self, pos, index, sub, data): pass
+    def sdo_write(self, pos, index, sub, data):
+        if self.legacy and index == D.IDX_SERVICES and sub == 0x82:
+            self.svc_mode_pending = int.from_bytes(bytes(data[:2]), "little")
+        if self.legacy and index == D.IDX_SERVICES and sub == 0x7F:
+            self.svc_clear_pending = True
+        if self.legacy and index == D.IDX_SERVICES and sub == 0x84:      # parameters_updated applies the pending writes
+            if self.svc_clear_pending:
+                self.svc_clear_pending = False
+                self.svc_faults &= ~0x0400
+                if self.fsm17 == 3:
+                    self.fsm17 = 1
+            if self.fsm17 != 3:
+                self.svc_mode = self.svc_mode_pending
+                self.fsm17 = 2 if self.svc_mode != 0 else 1
+            else:
+                self.svc_mode = 0
 
     def od_names(self, pos):
-        return {}
+        """Names of the simulated layouts, so the master's type detection and aliasing see them."""
+        names = {}
+        for i, f in enumerate(self.layout_in.fields, start=1):
+            names[(D.IDX_MISO, i)] = (f.name, 8)
+        for i, f in enumerate(self.layout_out.fields, start=1):
+            names[(D.IDX_MOSI, i)] = (f.name, 8)
+        names[(D.IDX_PARAMS, 1)] = ("Actuator__Speed_ratio", 8)
+        if self.legacy:
+            names[(D.IDX_SERVICES, 0x82)] = ("mode", 6)
+            names[(D.IDX_SERVICES, 0x7F)] = ("clear_faults", 6)
+            names[(D.IDX_SERVICES, 0x84)] = ("parameters_updated", 6)
+        return names
 
     def pdo_mapping(self, pos, map_index):
         return []
@@ -401,7 +520,21 @@ class SimBackend(Backend):
 
     def exchange(self, pos, outputs: bytes):
         cmd = decode_pdo(self.layout_out, outputs, self.scales)
-        self._step_fsm(int(cmd.get("control_word", 0)))
+        if self.legacy:
+            cmd["control_mode"] = self.svc_mode if self.fsm17 == 2 else 0
+            cmd["control_word"] = 0x000F if self.fsm17 == 2 else 0x0000
+            if self.fsm17 == 2:
+                self.sw = D.SW_READY_TO_SWITCH_ON | D.SW_SWITCHED_ON | D.SW_OPERATION_ENABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
+            else:
+                self.sw = D.SW_SWITCH_ON_DISABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
+        if self.linear:   # fold the linear names back onto the canonical keys the physics below uses
+            for a, b in (("cmd__actuator__position__m__fxp", "cmd__actuator__position__rad"), ("cmd__actuator__velocity__mps__fxp", "cmd__actuator__velocity__fxp_radps"),
+                         ("cmd__actuator__effort__n__fxp", "cmd__actuator__effort__fxp_nm"), ("gain__actuator_impedance_kp__npm__fxp", "gain__actuator_impedance_kp__fxp_nmprad"),
+                         ("gain__actuator_impedance_kd__nspm__fxp", "gain__actuator_impedance_kd__fxp_nmsprad")):
+                if a in cmd:
+                    cmd[b] = cmd[a]
+        if not self.legacy:
+            self._step_fsm(int(cmd.get("control_word", 0)))
         dt = D.CYCLE_PERIOD_S
         mode = int(cmd.get("control_mode", 0))
         tau = 0.0
@@ -444,7 +577,17 @@ class SimBackend(Backend):
                 "A1339_temp_c": 33.0, "driver_fet_temp_A_c": 36.0, "driver_fet_temp_B_c": 36.5, "driver_fet_temp_C_c": 35.8,
                 "motor__phase_current_A_a": self.cur * 0.8, "motor__phase_current_B_a": -self.cur * 0.4,
                 "motor__phase_current_C_a": -self.cur * 0.4, "vbus_current__a__fxp": abs(self.cur) * 0.2}
-        vals["status_word_sim"] = self.sw
+        if self.legacy:
+            vals["fsm_state"] = self.fsm17
+            vals["diag__faults__x"] = (self.svc_faults | (0x0002 if self.fsm17 != 2 else 0)) & 0xFFFF   # idle over-current reading, as on the bench
+            vals["diag__warnings__x"] = 0x0800
+        else:
+            vals["status_word_sim"] = self.sw
+        if self.linear:
+            ratio = 4000.0
+            vals.update({"actuator__position__m__fxp": self.pos, "actuator__velocity__mps__fxp": self.vel, "actuator__effort__n__fxp": tau,
+                         "aps__position__m__fxp": self.pos, "motor__position__rad__fxp": self.pos * ratio, "motor__velocity__radps__fxp": self.vel * ratio,
+                         "motor__position__rad": self.pos * ratio})
         data = bytearray(encode_pdo(self.layout_in, vals, self.scales))
         return bytes(data), True
 
@@ -482,7 +625,11 @@ class AxonMaster:
         self.hist_n = int(self.HIST_S / D.CYCLE_PERIOD_S)
         self.hist_t = deque(maxlen=self.hist_n)               # monotonic time of each sample
         self.hist: Dict[str, deque] = {}                      # field -> values, same length as hist_t
-        self.gear_ratio = 80.0
+        self.gear_ratio = 80.0          # rotary: motor rad per output rad; linear: motor rad per output metre
+        self.motor_type = "rotary"      # "rotary" | "linear" - set at select from the field names
+        self.ctrl_profile = "cia402_pdo"   # "cia402_pdo" (3.0) | "sdo_mode" (1.7)
+        self.sdo_mode_rb = None            # last read-back of the mode service (sdo_mode profile)
+        self.sdo_mode_want = 0             # mode last written to the service
         self.pos_offset = None
         self.slow_values: Dict[str, float] = {}
         self.alias_out: Dict[str, str] = {}
@@ -521,6 +668,9 @@ class AxonMaster:
             self.log("  node %d: %s %s hw=%s type=%s man=0x%08X id=0x%08X rev=0x%08X name=%s" % (s.pos + 1, s.node_type, s.motor_type, s.hw_version or "-", s.actuator_type or "-", s.man, s.id, s.rev, s.name))
             if s.is_axon:
                 self.log("  node %d: firmware_version=%s git_revision=%s" % (s.pos + 1, s.fw_version or "-", s.git_revision or "-"))
+                for k in ("name", "part_and_serial_number", "actuator_serial_number", "unique_id", "firmware_project", "semantic_firmware_version", "processor_name", "bootloader_version"):
+                    if k in getattr(s, "identity", {}):
+                        self.log("  node %d: %s = %s" % (s.pos + 1, k, s.identity[k]))
             if s.man == 0 and s.id == 0:
                 self.log("  [%d] identity is all zeros: the SII is served by the MCU (EEPROM emulation). "
                          "If the F28375D is halted in the debugger, resume it and rescan." % s.pos)
@@ -532,6 +682,13 @@ class AxonMaster:
             self.pos = pos
             self.b.prepare(pos)
             self.od = self.b.od_names(pos)
+            joint_names = [n for (i, s), (n, _) in self.od.items() if i in (D.IDX_MISO, D.IDX_MOSI) and "motor__" not in n and not n.startswith("js__")]
+            t = PysoemBackend.type_from_names(joint_names)
+            if t == "Other" and self.slaves and 0 <= pos < len(self.slaves):
+                t = self.slaves[pos].motor_type or "Rotary"
+            self.motor_type = "linear" if t == "Linear" else "rotary"
+            self.stall_pos_tol_rad = 0.0005 if self.motor_type == "linear" else 0.004     # 0.5 mm vs 0.23 deg
+            self.log("actuator type: %s (from the published field names)" % self.motor_type)
             self.services_by_name = {n: s for (i, s), (n, _) in self.od.items() if i == D.IDX_SERVICES}
             self.services_subs = {}
             for (i, s), (n, _) in self.od.items():
@@ -552,11 +709,13 @@ class AxonMaster:
                 self.layout_in = PdoLayout.from_entries(parse_pdo_mapping(tx, self.od))
                 self.layout_out = PdoLayout.from_entries(parse_pdo_mapping(rx, self.od))
                 self.log("PDO layout read from the slave: %d in / %d out bytes" % (self.layout_in.size, self.layout_out.size))
+            elif isinstance(self.b, SimBackend):
+                self.layout_in, self.layout_out = self.b.layout_in, self.b.layout_out
+                self.log("PDO layout: simulator (%s)" % ("linear" if self.b.linear else "rotary"))
             else:
-                debug = isinstance(self.b, SimBackend) and self.b.layout_in.size > 20
-                self.layout_in = PdoLayout.from_entries(D.MISO_LAYOUT_DEBUG if debug else D.MISO_LAYOUT_PROD)
-                self.layout_out = PdoLayout.from_entries(D.MOSI_LAYOUT_DEBUG if debug else D.MOSI_LAYOUT_PROD)
-                self.log("PDO layout: using built-in %s table" % ("debug" if debug else "production"))
+                self.layout_in = PdoLayout.from_entries(D.MISO_LAYOUT_DEBUG)
+                self.layout_out = PdoLayout.from_entries(D.MOSI_LAYOUT_DEBUG)
+                self.log("PDO layout: using built-in debug table")
             self._dump_od()
             self._resolve_names()
             self._read_scales()
@@ -567,13 +726,37 @@ class AxonMaster:
                 self.log("gear ratio (Actuator__Speed_ratio): %.1f" % self.gear_ratio)
             except Exception as e:
                 self.log("gear ratio: using default %.0f (%s)" % (self.gear_ratio, e))
-            if "control_word" not in self.alias_out or "control_mode" not in self.alias_out:
-                raise RuntimeError("could not find control_word / control_mode in the MOSI layout.\n\nMOSI fields (%d): %s\n\nservices read: %d, params read: %d" % (
+            # control profile: 3.0 carries control_word/control_mode in the RxPDO (CiA 402 over PDO);
+            # 1.7 has neither and is driven by writing the 'mode' service over SDO (a non-OFF mode
+            # starts the motor, OFF stops it, 'clear_faults' resets), reporting 'fsm_state' in the TxPDO.
+            if "control_word" in self.alias_out and "control_mode" in self.alias_out:
+                self.ctrl_profile = "cia402_pdo"
+            elif "mode" in self.services_by_name:
+                self.ctrl_profile = "sdo_mode"
+                self.log("control profile: SDO mode (no control word in the PDO; 'mode' service 0x%02X, 'clear_faults' 0x%02X, status from fsm_state)" % (
+                    self.services_by_name["mode"], self.services_by_name.get("clear_faults", 0)))
+                try:
+                    self.log("  mode service reads %s, fsm_state %s" % (self.read_service("mode"), "in TxPDO" if any(f.name == "fsm_state" for f in self.layout_in.fields) else "absent"))
+                except Exception as e:
+                    self.log("  mode service read failed: %s" % e)
+            else:
+                raise RuntimeError("could not find control_word / control_mode in the MOSI layout, nor a 'mode' service.\n\nMOSI fields (%d): %s\n\nservices read: %d, params read: %d" % (
                     len(self.layout_out.fields), ", ".join(f.name for f in self.layout_out.fields), len(self.services_by_name), len(self.params_by_name)))
             if not self.scales:
                 self.log("WARNING: no fixed-point scales read; fixed-point fields will not be usable")
+            unusable = [f.name for f in self.layout_out.fields if f.fxp_group and f.fxp_group not in self.scales]
+            if unusable:
+                self.log("WARNING: command fields without a usable scale are sent as ZERO: %s" % ", ".join(unusable))
 
-    # canonical name -> substrings that identify the field in this firmware's PDO
+    # canonical name -> substrings that identify the field in this firmware's PDO (rotary names are
+    # the canon; the linear firmware publishes the same quantities with m / mps / n / npm / nspm)
+    CANON_OUT_LINEAR = {
+        "control_word": ["control_word", "controlword", "control__word", "ctrl_word"], "control_mode": ["control_mode", "controlmode", "control__mode", "ctrl_mode"],
+        "cmd__actuator__position__rad": ["cmd__actuator__position"], "cmd__actuator__velocity__fxp_radps": ["cmd__actuator__velocity"],
+        "cmd__actuator__effort__fxp_nm": ["cmd__actuator__effort"],
+        "gain__actuator_impedance_kp__fxp_nmprad": ["impedance_kp", "__kp"], "gain__actuator_impedance_kd__fxp_nmsprad": ["impedance_kd", "__kd"],
+        "cmd__motor__effort__a__fxp": ["cmd__motor__effort"], "cmd__motor__position__rad__fxp": ["cmd__motor__position"], "cmd__motor__velocity__radps__fxp": ["cmd__motor__velocity"],
+    }
     CANON_OUT = {
         "control_word": ["control_word", "controlword", "control__word", "ctrl_word", "cmd__word"], "control_mode": ["control_mode", "controlmode", "control__mode", "ctrl_mode", "cmd__mode", "__mode"],
         "cmd__actuator__position__rad": ["cmd__actuator__position"],
@@ -607,12 +790,20 @@ class AxonMaster:
                     break
         return out
 
+    @property
+    def pos_unit(self):
+        return "m" if self.motor_type == "linear" else "rad"
+
+    @property
+    def effort_unit(self):
+        return "N" if self.motor_type == "linear" else "N m"
+
     def _resolve_names(self):
         """Map the names AxonDrive uses to the names this firmware publishes, by substring."""
         for f in self.layout_in.fields + self.layout_out.fields:
             if len(f.name) >= self.NAME_MAX - 1:
                 self.log("note: field name '%s' is at SOEM's 40-char limit and may be truncated" % f.name)
-        self.alias_out = self._match(self.CANON_OUT, [f.name for f in self.layout_out.fields])
+        self.alias_out = self._match(self.CANON_OUT_LINEAR if self.motor_type == "linear" else self.CANON_OUT, [f.name for f in self.layout_out.fields])
         self.alias_in = self._match(self.CANON_IN, [f.name for f in self.layout_in.fields])
         for canon, real in sorted(self.alias_out.items()):
             if canon != real:
@@ -639,7 +830,22 @@ class AxonMaster:
                 fh.write("services (0x8002)\n")
                 for n, s in sorted(self.services_by_name.items(), key=lambda kv: kv[1]):
                     fh.write("  %02X %s\n" % (s, n))
-                fh.write("params (0x8001): %d entries\n" % len(self.params_by_name))
+                fh.write("params (0x8001): %d entries (name = current value)\n" % len(self.params_by_name))
+                for n, s in sorted(self.params_by_name.items(), key=lambda kv: kv[1]):
+                    try:
+                        raw = self.b.sdo_read(self.pos, D.IDX_PARAMS, s, 4)
+                        dt = self.od.get((D.IDX_PARAMS, s), ("", 8))[1]
+                        val = struct.unpack("<f", bytes(raw[:4]))[0] if int(dt) == 8 else int.from_bytes(bytes(raw[:4]), "little")
+                        fh.write("  %02X %-48s = %s\n" % (s, n, ("%g" % val) if isinstance(val, float) else str(val)))
+                    except Exception as e:
+                        fh.write("  %02X %-48s = (read failed: %s)\n" % (s, n, e))
+                # a few services worth knowing the value of on an unfamiliar interface generation
+                for n in ("mode", "actuator_type", "firmware_version", "semantic_firmware_version", "name", "Motor_drive__Sys_id_mode"):
+                    if n in self.services_by_name:
+                        try:
+                            fh.write("service %-40s = %s\n" % (n, self.read_service(n) if n in ("mode", "Motor_drive__Sys_id_mode") else self.b.sdo_read(self.pos, D.IDX_SERVICES, self.services_by_name[n], 64).split(b"\0", 1)[0].decode(errors="replace")))
+                        except Exception as e:
+                            fh.write("service %-40s = (read failed: %s)\n" % (n, e))
             self.log("object dictionary written to %s" % path)
         except Exception as e:
             self.log("OD dump failed: %s" % e)
@@ -648,17 +854,26 @@ class AxonMaster:
 
     def _find_service_sub(self, expected, which):
         """Subindex of a fixed_point service, tolerating SOEM's 40-character truncation.
-        When '…__shift' and '…__step' both truncate to the same name, the generated list is
-        alphabetical, so the lower subindex is shift and the higher is step."""
+        Several full names can collapse onto one truncated name (kp/kd pairs, shift/step pairs);
+        the generated list is alphabetical, so the expected full names that share a truncated name
+        are sorted and matched to the subindexes in order."""
         subs = self.services_subs.get(expected)
         if subs:
             return subs[0]
         for n, subs in self.services_subs.items():
             if len(n) >= self.NAME_MAX - 1 and expected.startswith(n):
+                siblings = sorted(e for e in self._expected_service_names() if e.startswith(n))
+                if expected in siblings and len(siblings) <= len(subs):
+                    return subs[siblings.index(expected)]
                 if len(subs) >= 2:
                     return subs[0] if which == "shift" else subs[1]
                 return subs[0]
         return None
+
+    def _expected_service_names(self):
+        """Every fixed_point__<group>__shift/step name the current layouts imply."""
+        groups = set(self.layout_in.fxp_groups()) | set(self.layout_out.fxp_groups())
+        return ["fixed_point__%s__%s" % (g, w) for g in groups for w in ("shift", "step")]
 
     def _scale_service(self, group, which, truncated=False):
         """Return (service name, subindex) for a fixed-point group, or None."""
@@ -690,9 +905,35 @@ class AxonMaster:
             try:
                 shift = struct.unpack("<f", self.b.sdo_read(self.pos, D.IDX_SERVICES, sh[1], 4))[0]
                 step = struct.unpack("<f", self.b.sdo_read(self.pos, D.IDX_SERVICES, st[1], 4))[0]
-                if step <= 0.0 or shift == step:
-                    self.log("scale %-40s LOOKS WRONG shift=%g step=%g (sub %02X/%02X) - not used" % (g, shift, step, sh[1], st[1]))
-                    continue
+                bad = not (step == step and shift == shift) or step <= 0.0 or shift == step
+                # a truncated name shared by more than one shift/step pair is ambiguous even when the first
+                # pair reads fine (kp took kd's pair on the bench): always resolve through the candidates
+                trunc0 = next((n for n, subs in self.services_subs.items() if len(n) >= self.NAME_MAX - 1 and ("fixed_point__%s__shift" % g).startswith(n) and len(subs) > 2), None)
+                if bad or trunc0:
+                    # the names collapsed under SOEM's 40-char limit: read every subindex that shares the
+                    # truncated name and take the first consecutive pair that looks like (shift, step)
+                    trunc = next((n for n, subs in self.services_subs.items() if len(n) >= self.NAME_MAX - 1 and ("fixed_point__%s__shift" % g).startswith(n)), None)
+                    subs = self.services_subs.get(trunc, []) if trunc else []
+                    vals = []
+                    for s_ in subs:
+                        try:
+                            vals.append((s_, struct.unpack("<f", self.b.sdo_read(self.pos, D.IDX_SERVICES, s_, 4))[0]))
+                        except Exception:
+                            vals.append((s_, float("nan")))
+                    if vals:
+                        self.log("scale %-40s candidates under '%s': %s" % (g, trunc, ", ".join("%02X=%g" % (s_, v) for s_, v in vals)))
+                    # usable (shift, step) pairs under this name, in subindex order; the groups that
+                    # share the name are alphabetical, so the n-th group among ours takes the n-th pair
+                    pairs = [(s1, v1, s2, v2) for (s1, v1), (s2, v2) in zip(vals, vals[1:])
+                             if s2 == s1 + 1 and s1 % 2 == subs[0] % 2 and v1 == v1 and v2 == v2 and v2 > 0 and v1 != v2]
+                    ours = sorted(gg for gg in groups if trunc and ("fixed_point__%s__shift" % gg).startswith(trunc))
+                    k = ours.index(g) if g in ours else 0
+                    chosen = pairs[k] if k < len(pairs) else (pairs[0] if pairs else None)
+                    if chosen is None:
+                        self.log("scale %-40s UNRESOLVED (shift=%g step=%g at %02X/%02X) - field not usable" % (g, shift, step, sh[1], st[1]))
+                        continue
+                    sh, st, shift, step = (sh[0], chosen[0]), (st[0], chosen[2]), chosen[1], chosen[3]
+                    self.log("scale %-40s chose sub %02X/%02X" % (g, chosen[0], chosen[2]))
                 self.scales[g] = FxpScale(shift, step)
                 self.log("scale %-40s shift=%10.4f step=%.6g  (sub %02X/%02X)" % (g, shift, step, sh[1], st[1]))
             except Exception as e:
@@ -741,13 +982,58 @@ class AxonMaster:
             self.log("mode %s refused: %s" % (D.MODE_NAMES.get(mode, mode), why))
             return False
         self.targets.mode = mode
+        if self.ctrl_profile == "sdo_mode" and self.enable_requested:
+            threading.Thread(target=self._sdo_set_mode, args=(mode, "mode change"), daemon=True).start()
         return True
 
     def set_targets(self, **kw):
         for k, v in kw.items():
             setattr(self.targets, k, float(v))
 
+    FSM17 = {0: "init", 1: "idle", 2: "running", 3: "faulted"}      # fsm_state on the 1.7 interface, from the bench
+
+    def _sdo_apply(self):
+        """Service writes on this generation take effect when parameters_updated is pulsed."""
+        if "parameters_updated" in self.services_by_name:
+            self.write_service("parameters_updated", 1)
+
+    def _sdo_wait(self, pred, timeout_s: float) -> bool:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if pred():
+                return True
+            time.sleep(0.02)
+        return pred()
+
+    def _sdo_set_mode(self, mode: int, why: str):
+        """sdo_mode profile: the mode service is the control path. Written from whichever thread asks;
+        the mailbox is used under the master lock, between cycles."""
+        self.sdo_mode_want = int(mode)
+        try:
+            self.write_service("mode", int(mode))
+            self._sdo_apply()
+            want_fsm = 1 if int(mode) == 0 else 2
+            self._sdo_wait(lambda: int(self.telemetry.get("fsm_state", -1)) == want_fsm, 0.6)
+            self.sdo_mode_rb = self.read_service("mode")
+            self.log("mode service <- %s, applied (%s): reads back %s, fsm_state %s, faults 0x%04X" % (
+                D.MODE_NAMES.get(int(mode), mode), why, D.MODE_NAMES.get(self.sdo_mode_rb, self.sdo_mode_rb),
+                self.FSM17.get(int(self.telemetry.get("fsm_state", -1)), int(self.telemetry.get("fsm_state", -1))), int(self.telemetry.get("diag__faults__x", 0))))
+        except Exception as e:
+            self.log("mode service write failed (%s): %s" % (why, e))
+
     def enable(self):
+        if self.ctrl_profile == "sdo_mode":
+            if self.enable_phase == "sdo":
+                return                                   # a sequence is already running
+            self.enable_requested = True
+            self.enable_phase = "sdo"
+            self.enable_phase_t = time.monotonic()
+            self.enable_position = None
+            self.targets.mode = D.MODES["ACTUATOR_IMPEDANCE"]
+            self.targets.kp = 0.0; self.targets.kd = 0.0; self.targets.effort_nm = 0.0
+            self.targets.position_rad = self.position() or 0.0
+            threading.Thread(target=self._sdo_enable_sequence, daemon=True).start()
+            return
         if int(self.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_HARDWARE_STO_BIT:
             self.log("enable refused: E-stop input is asserted (HARDWARE_STO). Clear it and try again")
             return
@@ -756,12 +1042,46 @@ class AxonMaster:
         self.enable_phase_t = time.monotonic()
         self.enable_position = None
 
+    def _sdo_enable_sequence(self):
+        """1.7 enable, as found on the bench: clear faults (applied) until the FSM leaves 'faulted',
+        acknowledge with an explicit OFF (applied), then the mode (applied), and wait for 'running'."""
+        try:
+            fsm = lambda: int(self.telemetry.get("fsm_state", -1))
+            if fsm() == 3 or int(self.telemetry.get("diag__faults__x", 0)) & D.FAULT0_STOPPING_MASK:
+                self.write_service("clear_faults", 1); self._sdo_apply()
+                if not self._sdo_wait(lambda: fsm() != 3, 1.0):
+                    self.log("enable: faults did not clear (fsm_state %s, faults 0x%04X) - check the joint encoder and the fault list" % (
+                        self.FSM17.get(fsm(), fsm()), int(self.telemetry.get("diag__faults__x", 0))))
+                    self.enable_requested = False; self.enable_phase = ""
+                    return
+                self.log("enable: faults cleared (fsm_state %s, faults 0x%04X)" % (self.FSM17.get(fsm(), fsm()), int(self.telemetry.get("diag__faults__x", 0))))
+            self.write_service("mode", 0); self._sdo_apply()          # the legacy acknowledgement
+            self._sdo_wait(lambda: fsm() == 1, 0.5)
+            self._sdo_set_mode(self.targets.mode, "enable: floating impedance")
+        except Exception as e:
+            self.log("enable sequence failed: %s" % e)
+            self.enable_requested = False; self.enable_phase = ""
+
     def disable(self):
         self.enable_requested = False
         self.enable_phase = ""
         self.cw = D.CW_DISABLE_VOLTAGE
+        if self.ctrl_profile == "sdo_mode":
+            self.targets.mode = D.MODES["OFF"]
+            threading.Thread(target=self._sdo_set_mode, args=(D.MODES["OFF"], "disable"), daemon=True).start()
 
     def fault_reset(self):
+        if self.ctrl_profile == "sdo_mode":
+            def work():
+                try:
+                    self.write_service("clear_faults", 1); self._sdo_apply()
+                    self._sdo_wait(lambda: int(self.telemetry.get("fsm_state", -1)) != 3, 1.0)
+                    self.log("clear_faults applied: fsm_state %s, faults 0x%04X" % (
+                        self.FSM17.get(int(self.telemetry.get("fsm_state", -1)), "?"), int(self.telemetry.get("diag__faults__x", 0))))
+                except Exception as e:
+                    self.log("clear_faults failed: %s" % e)
+            threading.Thread(target=work, daemon=True).start()
+            return
         self.fault_reset_pending = True
 
     def estop(self, reason=""):
@@ -772,8 +1092,97 @@ class AxonMaster:
         self.targets = Targets()
         self.cw = D.CW_QUICK_STOP
         self.log("E-STOP: quick stop, mode OFF, targets zeroed")
+        if self.ctrl_profile == "sdo_mode":
+            threading.Thread(target=self._sdo_set_mode, args=(D.MODES["OFF"], "E-STOP"), daemon=True).start()
 
     # ---- SDO helpers ---------------------------------------------------------
+    _DT = {0x0002: ("<b", 1), 0x0003: ("<h", 2), 0x0004: ("<i", 4), 0x0005: ("<B", 1), 0x0006: ("<H", 2), 0x0007: ("<I", 4), 0x0008: ("<f", 4), 0x0001: ("<B", 1)}
+
+    def _service_fmt(self, name):
+        sub = self.services_by_name[name]
+        dt = self.od.get((D.IDX_SERVICES, sub), ("", 0x0006))[1]
+        return sub, self._DT.get(int(dt), ("<H", 2))
+
+    def read_service(self, name: str):
+        sub, (fmt, n) = self._service_fmt(name)
+        with self.lock:
+            raw = self.b.sdo_read(self.pos, D.IDX_SERVICES, sub, n)
+        return struct.unpack(fmt, bytes(raw[:n]))[0]
+
+    def write_service(self, name: str, value):
+        sub, (fmt, n) = self._service_fmt(name)
+        data = struct.pack(fmt, int(value) if fmt != "<f" else float(value))
+        with self.lock:
+            self.b.sdo_write(self.pos, D.IDX_SERVICES, sub, data)
+
+    def probe_legacy_enable(self, log=None):
+        """SDO-mode diagnostics, run in a worker: watch the fault word respond to clear_faults, then try
+        the legacy acknowledgement sequence (OFF, then the mode), sampling mode/fsm_state/faults."""
+        log = log or self.log
+        if self.ctrl_profile != "sdo_mode":
+            log("probe: not an SDO-mode node"); return
+        def snap():
+            return "mode=%s fsm=%s faults=0x%04X warn=0x%04X i=%.2fA" % (
+                D.MODE_NAMES.get(self.sdo_mode_rb, self.sdo_mode_rb), int(self.telemetry.get("fsm_state", -1)),
+                int(self.telemetry.get("diag__faults__x", 0)), int(self.telemetry.get("diag__warnings__x", 0)), float(self.telemetry.get("motor__effort__a__fxp", 0.0)))
+        def samples(n, dt):
+            out = []
+            for _ in range(n):
+                time.sleep(dt)
+                try:
+                    self.sdo_mode_rb = self.read_service("mode")
+                except Exception:
+                    pass
+                out.append(int(self.telemetry.get("diag__faults__x", 0)))
+            return out
+        log("probe 1: before anything: " + snap())
+        try:
+            self.write_service("clear_faults", 1)
+            f = samples(20, 0.05)
+            log("probe 2: clear_faults -> fault word over 1 s: %s" % ["0x%04X" % v for v in f[::4]])
+            if "parameters_updated" in self.services_by_name:
+                self.write_service("parameters_updated", 1)
+                f = samples(10, 0.05)
+                log("probe 3: + parameters_updated -> fault word: %s" % ["0x%04X" % v for v in f[::3]])
+            # legacy acknowledgement: an explicit OFF, applied, then the mode
+            self.write_service("mode", 0)
+            if "parameters_updated" in self.services_by_name:
+                self.write_service("parameters_updated", 1)
+            samples(6, 0.05)
+            log("probe 4: mode OFF written and applied: " + snap())
+            self.write_service("mode", D.MODES["ACTUATOR_IMPEDANCE"])
+            if "parameters_updated" in self.services_by_name:
+                self.write_service("parameters_updated", 1)
+            seen = []
+            for _ in range(10):
+                samples(2, 0.05)
+                seen.append(snap())
+            log("probe 5: mode ACTUATOR_IMPEDANCE written and applied, 1 s of samples:")
+            for s in seen[::3]:
+                log("         " + s)
+            # the dump showed Sys_id_mode = 0; see whether the firmware mirrors the mode anywhere else
+            for name in ("Motor_drive__Sys_id_mode", "parameters_updated", "param_checksum_cached"):
+                if name in self.services_by_name:
+                    try:
+                        log("probe 6: service %s = %s" % (name, self.read_service(name)))
+                    except Exception as e:
+                        log("probe 6: service %s read failed: %s" % (name, e))
+        finally:
+            try:
+                self.write_service("mode", 0)
+                if "parameters_updated" in self.services_by_name:
+                    self.write_service("parameters_updated", 1)
+            except Exception:
+                pass
+            log("probe done: mode set back to OFF: " + snap())
+
+    def motor_confirmed_off(self) -> bool:
+        """True when the firmware itself reports the motor de-energized: MOTOR_DISABLED on 3.0,
+        mode service OFF plus no operation-enabled inference on 1.7."""
+        if self.ctrl_profile == "sdo_mode":
+            return int(self.telemetry.get("fsm_state", -1)) in (0, 1) or (self.sdo_mode_rb == 0 and not (self.status_word & D.SW_OPERATION_ENABLED))
+        return bool(int(self.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_MOTOR_DISABLED_BIT)
+
     def read_param(self, name: str) -> Optional[float]:
         sub = self.params_by_name.get(name)
         idx = D.IDX_PARAMS
@@ -860,6 +1269,28 @@ class AxonMaster:
         }
 
     def _sequence_enable(self, sw: int):
+        if self.ctrl_profile == "sdo_mode":
+            if self.enable_phase == "sdo":
+                if sw & D.SW_OPERATION_ENABLED:
+                    self.enable_phase = "enabled"
+                    self.stop_reason = ""
+                    self.enable_position = self.position() or 0.0
+                    self.targets.position_rad = self.enable_position
+                    self.log("operation enabled (SDO mode) at %.3f %s" % (self.enable_position, self.pos_unit))
+                    self.log("joint is floating (impedance, Kp = Kd = 0); apply targets or Hold here to close the loop")
+                elif time.monotonic() - self.enable_phase_t > 5.0:
+                    self.enable_requested = False
+                    self.enable_phase = ""
+                    self.last_error = "enable timed out (SDO mode): mode reads %s, fsm_state %s, faults [%s]" % (
+                        D.MODE_NAMES.get(self.sdo_mode_rb, self.sdo_mode_rb), self.FSM17.get(int(self.telemetry.get("fsm_state", -1)), "?"), self.telemetry.get("fault_flags", ""))
+                    self.log(self.last_error)
+            elif self.enable_phase == "enabled" and not (sw & D.SW_OPERATION_ENABLED):
+                self.log("drive left operation-enabled (SDO mode): %s faults [%s]" % (self.telemetry.get("status_flags", ""), self.telemetry.get("fault_flags", "")))
+                if not self.stop_reason:
+                    self.stop_reason = "drive left operation-enabled: faults [%s]" % self.telemetry.get("fault_flags", "")
+                self.enable_requested = False
+                self.enable_phase = ""
+            return
         """One step of the CiA 402 power-on sequence.
 
         6.x gives no status word back, so each command is held for HOLD_S and the result is
@@ -950,7 +1381,7 @@ class AxonMaster:
                         self.log("link restored after %d bad cycles" % self.wkc_misses)
                     self.wkc_misses = 0
                     self.link_lost_at = None
-                    tele = decode_pdo(self.layout_in, data, self.scales)
+                    tele = decode_pdo(self.layout_in, data, self.scales, mux_ids=({} if self.ctrl_profile == "sdo_mode" else None))
                     # the slow-comm mux carries one channel per cycle; keep the last value of every channel
                     for k, v in tele.items():
                         if k.startswith("slow:"):
@@ -979,6 +1410,14 @@ class AxonMaster:
                         if self.enable_requested:
                             self.estop()
                 self.cycles += 1
+                if self.ctrl_profile == "sdo_mode" and self.enable_requested and self.cycles % 200 == 0:
+                    try:
+                        sub, (fmt, n) = self._service_fmt("mode")
+                        with self.lock:
+                            raw = self.b.sdo_read(self.pos, D.IDX_SERVICES, sub, n)
+                        self.sdo_mode_rb = struct.unpack(fmt, bytes(raw[:n]))[0]
+                    except Exception:
+                        pass
             except Exception as e:  # keep the loop alive, report once per second
                 self.last_error = str(e)
                 if self.cycles % 400 == 0:
@@ -1125,6 +1564,30 @@ class AxonMaster:
         diagnostic words: faults_0 != 0 -> fault; status_0 MOTOR_DISABLED clear -> operation enabled
         with a non-OFF mode. The simulator passes a real status word through for testing."""
         out = {}
+        if self.ctrl_profile == "sdo_mode":
+            # the 1.7 words are decoded with the shared Fault0 / Status1 layouts (enums.csv is common to
+            # both generations); as on 3.0, only the motor-stopping Fault0 bits count as a fault
+            faults = int(tele.get("diag__faults__x", 0))
+            warns = int(tele.get("diag__warnings__x", 0))
+            fsm = int(tele.get("fsm_state", -1))
+            stopping = faults & D.FAULT0_STOPPING_MASK
+            if fsm == 3:
+                stopping = stopping or faults            # the FSM is latched faulted: whatever is set is what holds it
+            running = (fsm == 2)
+            if fsm == 3:
+                out["status_word"] = D.SW_FAULT | D.SW_VOLTAGE_ENABLED
+            elif running:
+                out["status_word"] = D.SW_READY_TO_SWITCH_ON | D.SW_SWITCHED_ON | D.SW_OPERATION_ENABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
+            else:
+                out["status_word"] = D.SW_SWITCH_ON_DISABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
+            out["status_flags"] = "fsm %s(%d) mode=%s%s" % (self.FSM17.get(fsm, "?"), fsm, D.MODE_NAMES.get(self.sdo_mode_rb, self.sdo_mode_rb),
+                                                             (" warnings=" + ",".join(D.bits_set(warns, D.STATUS1_BITS))) if warns else "")
+            out["fault_flags"] = ",".join(D.bits_set(stopping, D.FAULT0_BITS)) if stopping else ""
+            info = faults & ~D.FAULT0_STOPPING_MASK
+            if fsm in (0, 1):
+                info &= ~0x0002                          # the gate driver's idle over-current reading
+            out["info_flags"] = ",".join(D.bits_set(info, D.FAULT0_BITS))
+            return out
         st0 = int(tele.get("diag__status_0__x", 0))
         f0 = int(tele.get("diag__faults_0__x", 0))
         if "status_word_sim" in tele:

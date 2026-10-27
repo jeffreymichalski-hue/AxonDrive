@@ -22,12 +22,26 @@ class MotionRunner:
         self._ff_center = 0.0
 
     # ---- helpers ----
+    def _is_linear(self) -> bool:
+        m = self.get_master()
+        return bool(m is not None and getattr(m, "motor_type", "rotary") == "linear")
+
+    def _conv(self, v_units: float) -> float:
+        """Move/step units -> SI: degrees -> rad (rotary), mm -> m (linear)."""
+        return v_units / 1000.0 if self._is_linear() else math.radians(v_units)
+
+    def _unit(self) -> str:
+        return "mm" if self._is_linear() else "deg"
+
+    def _fmt(self, v_si: float) -> str:
+        return "%+.2f %s" % ((v_si * 1000.0) if self._is_linear() else math.degrees(v_si), self._unit())
+
     def _deg(self, pos_rad: float, node: int = 1) -> str:
-        """Report positions in degrees from the node's center (0 = center); absolute if no center."""
+        """Report positions in the node's units from its center (0 = center); absolute if no center."""
         c = self.nodes.get(node)
-        if c is not None and c.center_rad is not None:
-            return "%+.2f deg" % math.degrees(pos_rad - c.center_rad)
-        return "%+.2f deg (abs)" % math.degrees(pos_rad)
+        if self._cal_valid(node):
+            return self._fmt(pos_rad - c.center_rad)
+        return self._fmt(pos_rad) + " (abs)"
 
     def _m(self) -> AxonMaster:
         m = self.get_master()
@@ -41,9 +55,20 @@ class MotionRunner:
     def _cal(self, node: int) -> NodeCal:
         return self.nodes.setdefault(node, NodeCal(node=node))
 
+    def _cal_valid(self, node: int) -> bool:
+        """A stored calibration counts only if it was taken on the same kind of actuator."""
+        c = self.nodes.get(node)
+        if c is None or c.center_rad is None:
+            return False
+        want = "linear" if self._is_linear() else "rotary"
+        return (c.motor_type or want) == want
+
     def _center(self, node: int) -> float:
         c = self._cal(node)
-        if c.center_rad is None:
+        if not self._cal_valid(node):
+            want = "linear" if self._is_linear() else "rotary"
+            if c.center_rad is not None and (c.motor_type or want) != want:
+                raise RuntimeError("node %d's stored center is for a %s actuator; this node is %s - run find_center" % (node, c.motor_type, want))
             raise RuntimeError("node %d has no center: run find_center first" % node)
         return c.center_rad
 
@@ -112,17 +137,18 @@ class MotionRunner:
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout:
             self._kick(m)
-            if int(m.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_MOTOR_DISABLED_BIT:
-                return True, "motor de-energized (MOTOR_DISABLED confirmed in %.2f s)" % (time.monotonic() - t0)
+            if m.motor_confirmed_off():
+                return True, "motor de-energized (%s confirmed in %.2f s)" % ("mode OFF" if m.ctrl_profile == "sdo_mode" else "MOTOR_DISABLED", time.monotonic() - t0)
             time.sleep(TICK_S)
-        return False, "disable sent but MOTOR_DISABLED not reported within %.0f s" % timeout
+        return False, "disable sent but the firmware did not confirm within %.0f s" % timeout
 
     def hold(self, kp=None, kd=None) -> Tuple[bool, str]:
         m = self._m()
         p = m.position() or 0.0
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
         m.set_targets(position_rad=p, velocity_radps=0.0, effort_nm=0.0,
-                      kp=float(kp if kp is not None else m.targets.kp or 150.0), kd=float(kd if kd is not None else m.targets.kd or 1.25))
+                      kp=float(kp if kp is not None else m.targets.kp or dkp), kd=float(kd if kd is not None else m.targets.kd or dkd))
         return True, "holding at %s" % self._deg(p)
 
     def halt(self) -> Tuple[bool, str]:
@@ -154,6 +180,9 @@ class MotionRunner:
         errs = mv.validate()
         if errs:
             return False, "; ".join(errs)
+        want = "linear" if self._is_linear() else "rotary"
+        if mv.motor_type != want:
+            return False, "move %s is for a %s actuator; node %d is %s" % (mv.move_id, mv.motor_type, mv.node, want)
         if mv.kind == "dwell":
             return self._dwell(mv.duration_s, abort)
         if mv.kind == "find_center":
@@ -166,7 +195,10 @@ class MotionRunner:
             m.set_targets(position_rad=p0, effort_nm=self._ff(mv, p0, center))
             return True, "holding at %s" % self._deg(p0, mv.node)
         # limits in rad, absolute, from the node's center
-        center = self._center(mv.node) if mv.kind in ("ramp", "sweep") else (self._cal(mv.node).center_rad or p0)
+        try:
+            center = self._center(mv.node) if mv.kind in ("ramp", "sweep") else (self._cal(mv.node).center_rad if self._cal_valid(mv.node) else p0)
+        except RuntimeError as e:
+            return False, "%s (a %s move is defined from the center)" % (e, mv.kind)
         self._ff_center = center
         lo, hi = center - mv.to_rad(mv.minus_limit), center + mv.to_rad(mv.plus_limit)
         if mv.kind == "step":
@@ -225,8 +257,8 @@ class MotionRunner:
         if mv.completion == "continuous":
             return True, "held %.1f s" % mv.timeout_s
         p = m.position() or 0.0
-        return False, "did not reach %s in %.1f s (at %s, error %.2f deg, tolerance %.2f %s)" % (
-            self._deg(goal, mv.node), mv.timeout_s, self._deg(p, mv.node), math.degrees(abs(p - goal)), mv.tolerance, mv.units)
+        return False, "did not reach %s in %.1f s (at %s, error %s, tolerance %.2f %s)" % (
+            self._deg(goal, mv.node), mv.timeout_s, self._deg(p, mv.node), self._fmt(abs(p - goal)).lstrip("+"), mv.tolerance, mv.units)
 
     def _profile(self, mv: Move, p0: float, goal: float, abort: threading.Event) -> Tuple[bool, str]:
         """Trapezoidal target ramp at mv.speed with mv.accel, then timed completion at the goal."""
@@ -288,12 +320,13 @@ class MotionRunner:
         if not (m.status_word & D.SW_OPERATION_ENABLED):
             return False, "drive is not enabled"
         center = self._center(node)
-        v = min(math.radians(float(params.get("speed", 45.0))), 0.9 * m.limits.max_velocity_radps)
-        accel = math.radians(float(params.get("accel", 120.0)))
-        tol = math.radians(float(params.get("tolerance", 1.0)))
+        v = min(self._conv(float(params.get("speed", 45.0))), 0.9 * m.limits.max_velocity_radps)
+        accel = self._conv(float(params.get("accel", 120.0)))
+        tol = self._conv(float(params.get("tolerance", 1.0)))
         timeout = float(params.get("timeout_s", 20.0))
+        dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
-        m.set_targets(kp=float(params.get("kp", 150.0)), kd=float(params.get("kd", 1.25)), effort_nm=0.0)
+        m.set_targets(kp=float(params.get("kp", dkp)), kd=float(params.get("kd", dkd)), effort_nm=0.0)
         pos = m.position() or center
         sgn = 1.0 if center >= pos else -1.0
         t0 = time.monotonic(); last = t0; vc = 0.0
@@ -338,15 +371,17 @@ class MotionRunner:
         m = self._m()
         if not (m.status_word & D.SW_OPERATION_ENABLED):
             return False, "drive is not enabled"
-        rotary = (mv is None or mv.motor_type == "rotary")
-        conv = (lambda d: math.radians(d)) if rotary else (lambda d: d / 1000.0)
+        conv = self._conv
         # "speed" (from older steps and from a move file) is the SLOW approach speed; fast travel is 45 deg/s unless "fast" is given
         v_fast = min(conv(float(params.get("fast", 50.0))), 0.9 * m.limits.max_velocity_radps)
         v_slow = min(conv(float(params.get("slow", params.get("speed", 12.0)))), v_fast)
         zone = conv(float(params.get("slow_zone", 6.0)))
         accel = conv(float(params.get("accel", 120.0)))
-        kp, kd = float(params.get("kp", 150.0)), float(params.get("kd", 1.25))
-        prev = self.nodes.get(node)
+        dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
+        if mv is not None:
+            dkp, dkd = mv.kp, mv.kd
+        kp, kd = float(params.get("kp", dkp)), float(params.get("kd", dkd))
+        prev = self.nodes.get(node) if self._cal_valid(node) else None
         known = {+1.0: prev.stop_pos_rad, -1.0: prev.stop_neg_rad} if (prev and prev.stop_pos_rad is not None and prev.stop_neg_rad is not None) else {}
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
         m.set_targets(kp=kp, kd=kd, effort_nm=0.0)
@@ -370,7 +405,7 @@ class MotionRunner:
                     self._kick(m)
                     if m.stalled:
                         stops[sgn] = m.position() or pos
-                        self.log("find_center: stop at %.2f deg (abs) going %s, %.1f s" % (math.degrees(stops[sgn]), "+" if sgn > 0 else "-", time.monotonic() - t0))
+                        self.log("find_center: stop at %s (abs) going %s, %.1f s" % (self._fmt(stops[sgn]), "+" if sgn > 0 else "-", time.monotonic() - t0))
                         break
                     lost = self._drive_lost(m)
                     if lost:
@@ -380,7 +415,7 @@ class MotionRunner:
                     time.sleep(TICK_S)
                 if abort.is_set():
                     return False, "aborted"
-                m.set_targets(position_rad=stops[sgn] - sgn * 0.03, velocity_radps=0.0)   # back off the stop
+                m.set_targets(position_rad=stops[sgn] - sgn * self._conv(1.5 if self._is_linear() else 1.7), velocity_radps=0.0)   # back off the stop 1.5 mm / 1.7 deg
                 self._dwell(0.3, abort)
         finally:
             m.sweep_active = False
@@ -389,8 +424,7 @@ class MotionRunner:
         cal.stop_pos_rad, cal.stop_neg_rad = stops[1.0], stops[-1.0]
         cal.center_rad = 0.5 * (stops[1.0] + stops[-1.0])
         cal.gear_ratio = m.gear_ratio
-        if mv is not None:
-            cal.motor_type = mv.motor_type
+        cal.motor_type = "linear" if self._is_linear() else "rotary"
         self.nodes[node] = cal
         save_nodes(self.nodes)
         # ramp to the center at the search speed, settle, dwell 2 s there
@@ -412,5 +446,5 @@ class MotionRunner:
         m.set_targets(position_rad=cal.center_rad, velocity_radps=0.0)
         self._dwell(2.0, abort)
         here = m.position() or cal.center_rad
-        return True, "stops %+.1f / %+.1f deg from center, travel %.1f deg; at center (%.2f deg) and dwelt 2 s; %.1f s total" % (
-            math.degrees(cal.stop_neg_rad - cal.center_rad), math.degrees(cal.stop_pos_rad - cal.center_rad), math.degrees(cal.travel_rad), math.degrees(here - cal.center_rad), time.monotonic() - t_all)
+        return True, "stops %s / %s from center, travel %s; at center (%s) and dwelt 2 s; %.1f s total" % (
+            self._fmt(cal.stop_neg_rad - cal.center_rad), self._fmt(cal.stop_pos_rad - cal.center_rad), self._fmt(cal.travel_rad).lstrip("+"), self._fmt(here - cal.center_rad), time.monotonic() - t_all)
