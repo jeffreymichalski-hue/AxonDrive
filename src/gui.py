@@ -31,6 +31,65 @@ CONNECT_TIMEOUT_S = 20.0
 BG_DARK, BG_PANEL, ACCENT, OK, BAD, WARN = "#1b1f23", "#f1f3f5", "#0b7285", "#2b8a3e", "#c92a2a", "#e8590c"
 
 
+class ActuatorView(tk.Canvas):
+    """A drawn Axon, animated from the live telemetry: a rotary (the RB430 housing, output flange and a
+    pointer on the output) or a linear stage (the PB body, rod and rod end), with the commanded target
+    as a hollow marker, the found stops as red ticks and the center as a green tick."""
+    def __init__(self, parent, **kw):
+        super().__init__(parent, width=420, height=190, bg="#f4f4f4", highlightthickness=1, highlightbackground="#bbb", **kw)
+
+    def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a):
+        self.delete("all")
+        W, H = int(self.winfo_width() or 420), int(self.winfo_height() or 190)
+        col_body, col_face, col_tgt = "#2b2b2b", "#c9c9c9", "#1a7f9a"
+        if pos is None or pos != pos:
+            self.create_text(W / 2, H / 2, text="no telemetry", fill="#888"); return
+        if kind == "rotary":
+            cx, cy, R = W * 0.34, H / 2 + 6, min(H / 2 - 18, 70)
+            # housing: the squared-off RB body behind the round output flange
+            self.create_rectangle(cx - R * 1.15, cy - R * 0.95, cx + R * 1.3, cy + R * 0.95, fill=col_body, outline="")
+            self.create_oval(cx - R, cy - R, cx + R, cy + R, fill=col_face, outline="#777", width=2)
+            self.create_oval(cx - R * 0.55, cy - R * 0.55, cx + R * 0.55, cy + R * 0.55, fill="#e2e2e2", outline="#888")
+            for i in range(12):                                       # the bolt circle
+                a = i * math.pi / 6
+                self.create_oval(cx + R * 0.8 * math.cos(a) - 3, cy + R * 0.8 * math.sin(a) - 3, cx + R * 0.8 * math.cos(a) + 3, cy + R * 0.8 * math.sin(a) + 3, fill="#555", outline="")
+            def ray(rad, r0, r1, colr, w=3):
+                self.create_line(cx + r0 * math.cos(-rad), cy + r0 * math.sin(-rad), cx + r1 * math.cos(-rad), cy + r1 * math.sin(-rad), fill=colr, width=w)
+            if stop_neg is not None: ray(stop_neg, R * 0.9, R * 1.08, "#d33", 4)
+            if stop_pos is not None: ray(stop_pos, R * 0.9, R * 1.08, "#d33", 4)
+            if center is not None: ray(center, R * 0.9, R * 1.08, "#2a9d4b", 4)
+            if target is not None: ray(target, 0, R * 0.95, col_tgt, 2)
+            ray(pos, 0, R * 0.6, "#111", 6)
+            self.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, fill="#111", outline="")
+            info_x = W * 0.70
+        else:
+            # linear: body on the left, rod extending to the right; stroke scaled to the drawing
+            x0, yc = W * 0.06, H / 2 + 6
+            body_w, body_h = W * 0.30, 46
+            self.create_rectangle(x0, yc - body_h / 2, x0 + body_w, yc + body_h / 2, fill=col_body, outline="")
+            self.create_rectangle(x0 + body_w, yc - 16, x0 + body_w + 18, yc + 16, fill="#444", outline="")   # knurled collar
+            lo = stop_neg if stop_neg is not None else (center - 0.05 if center is not None else pos - 0.05)
+            hi = stop_pos if stop_pos is not None else (center + 0.05 if center is not None else pos + 0.05)
+            span = max(hi - lo, 1e-6)
+            travel_px = W * 0.52
+            sx = lambda v: x0 + body_w + 18 + (v - lo) / span * travel_px
+            self.create_rectangle(x0 + body_w + 18, yc - 7, sx(pos), yc + 7, fill="#bfbfbf", outline="#777")  # rod
+            self.create_oval(sx(pos) - 14, yc - 14, sx(pos) + 14, yc + 14, fill="#d0d0d0", outline="#666", width=2)  # rod end
+            self.create_oval(sx(pos) - 6, yc - 6, sx(pos) + 6, yc + 6, fill="#f4f4f4", outline="#666")
+            if stop_neg is not None: self.create_line(sx(stop_neg), yc - 30, sx(stop_neg), yc + 30, fill="#d33", width=3)
+            if stop_pos is not None: self.create_line(sx(stop_pos), yc - 30, sx(stop_pos), yc + 30, fill="#d33", width=3)
+            if center is not None: self.create_line(sx(center), yc - 30, sx(center), yc + 30, fill="#2a9d4b", width=3)
+            if target is not None:
+                self.create_polygon(sx(target), yc - 34, sx(target) - 6, yc - 44, sx(target) + 6, yc - 44, fill=col_tgt, outline="")
+            info_x = W * 0.72
+        rel = (pos - center) if center is not None else pos
+        self.create_text(info_x, 16, anchor="n", text="%s %s%s" % (("%+.2f" % (rel * k)), unit_name, "" if center is not None else " (abs)"), font=("TkFixedFont", 12, "bold"), fill="#111")
+        self.create_text(info_x, 40, anchor="n", text=("target %+.2f %s" % ((target - (center or 0.0)) * k, unit_name)) if target is not None else "", font=("TkFixedFont", 9), fill=col_tgt)
+        self.create_text(info_x, H - 40, anchor="n", text="%.2f A" % current_a, font=("TkFixedFont", 10), fill="#333")
+        self.create_text(info_x, H - 22, anchor="n", text="ENABLED" if enabled else "off", font=("TkDefaultFont", 9, "bold"), fill="#2a9d4b" if enabled else "#999")
+        self.create_text(8, 6, anchor="nw", text="simulated %s actuator" % kind, font=("TkDefaultFont", 8), fill="#666")
+
+
 class TimeChart(tk.Canvas):
     """Plots named signals against time from the master's 400 Hz history. One band per signal,
     auto-scaled; min/max decimation so single-cycle spikes still show."""
@@ -168,6 +227,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Label(top, text="AxonDrive", style="Big.TLabel").pack(side="left")
         self.btn_mode = ttk.Button(top, text="Mode: Developer", width=16, command=self._toggle_mode); self.btn_mode.pack(side="left", padx=10)
         self.btn_units = ttk.Button(top, text="Units: deg", width=11, command=self._toggle_units); self.btn_units.pack(side="left", padx=2)
+        self.btn_simwin = ttk.Button(top, text="Simulator view", width=14, command=self._open_sim_window)   # packed only with the simulator
+        self.sim_win = None
         self.lbl_state = ttk.Label(top, text="no bus", foreground=WARN)
         self.lbl_state.pack(side="left", padx=20)
         ttk.Button(top, text="E-STOP", style="Estop.TButton", command=self.estop, width=10).pack(side="right")
@@ -390,6 +451,25 @@ class AxonGui(TestPagesMixin, tk.Tk):
         lbl = ttk.Label(parent, text=fmt % {"u": self.unit_name, "v": self.unit_name + "/s", "a": self.unit_name + "/s\u00b2"}, **kw)
         self.unit_labels.append((lbl, fmt))
         return lbl
+
+    # ---- simulator window
+    def _open_sim_window(self):
+        """A separate, always-on-top window with the drawn actuator; opened when a simulated node is
+        selected, re-openable from the header button, closed with the bus."""
+        if self.sim_win is not None and self.sim_win.winfo_exists():
+            self.sim_win.deiconify(); self.sim_win.lift(); return
+        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True)
+        w.geometry("+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 460, self.winfo_rooty() + 150))
+        w.attributes("-topmost", True)
+        self.sim_view = ActuatorView(w); self.sim_view.pack(fill="both", expand=True)
+        ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground="#666").pack(anchor="w", padx=6, pady=(0, 4))
+        w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
+        self.sim_win = w
+
+    def _close_sim_window(self):
+        if self.sim_win is not None and self.sim_win.winfo_exists():
+            self.sim_win.destroy()
+        self.sim_win = None
 
     def _toggle_log_collapse(self):
         """Hide: the log text disappears and the page gets the whole height; the bar stays so the log
@@ -937,6 +1017,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
             for fld in lay.fields:
                 self.tree_layout.insert("", "end", values=(d, "0x%02X" % fld.offset, fld.name, fld.bits, fld.kind, fld.fxp_group or ""))
         self.lbl_state.configure(text="node %d in OP, cyclic running (%s)" % (pos + 1, self.master_.motor_type), foreground=OK)
+        from .master import SimBackend
+        if isinstance(self.master_.b, SimBackend):
+            if not self.btn_simwin.winfo_ismapped():
+                self.btn_simwin.pack(side="left", padx=2, after=self.btn_units)
+            self._open_sim_window()
+        else:
+            self.btn_simwin.pack_forget(); self._close_sim_window()
         self._apply_units()
         # the manual-targets gains follow the actuator type: 150 N m/rad, 1.25 N m s/rad on rotary; 20 kN/m, 300 N s/m on linear
         if hasattr(self, "tv"):
@@ -945,7 +1032,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.var_jog.set(5.0 if lin else 10.0); self.var_amp.set(5.0); self.var_goto_v.set(10.0 if lin else 15.0)
             self.var_sweep_v.set(10.0 if lin else 4.5); self.var_margin.set(3.0 if lin else 5.0)
         if hasattr(self, "mv_vars"):
-            self.mv_vars["motor_type"].set(self.master_.motor_type)
+            self._lock_move_type()
         self._apply_limits()
         # stay on this page so the interface tables can be read
 
@@ -1228,6 +1315,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
             else:
                 st = "holding"
             self.var_mode_show.set("%s  -  %s" % (cmd_mode, st))
+        # simulator window: drawn actuator following the live position, in its own window so it stays
+        # visible while the Move or Test page is in use (simulator only)
+        if self.sim_win is not None and self.sim_win.winfo_exists() and m.cycles % 4 == 0:
+            c = self.runner.nodes.get(1) if (hasattr(self, "runner") and self.runner._cal_valid(1)) else None
+            self.sim_view.draw(m.motor_type, m.position(), m.targets.position_rad if (sw & D.SW_OPERATION_ENABLED) else None,
+                               c.center_rad if c else None, c.stop_neg_rad if c else None, c.stop_pos_rad if c else None,
+                               self.unit_name, self._k(), bool(sw & D.SW_OPERATION_ENABLED), float(t.get("motor__effort__a__fxp", 0.0)))
         # motion generator at the GUI rate (jog / sine / step / ramp / sweep from the Move page)
         if self.move_gen and sw & D.SW_OPERATION_ENABLED:
             kind, t0, a, p0 = self.move_gen
@@ -1291,6 +1385,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _on_close(self):
         self.closing = True
+        self._close_sim_window()
         self.deenergize("application closing")
         try:
             self.destroy()

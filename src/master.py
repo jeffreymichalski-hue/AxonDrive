@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.4.15"
+__version__ = "0.4.18"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -1434,17 +1434,26 @@ class AxonMaster:
     def _detect_stall(self, tele: Dict[str, float]):
         """Stall = a non-zero velocity command, at least stall_current_a flowing, and the output
         position not moving by more than stall_pos_tol_rad for stall_hold_s. Sets self.stalled."""
+        w = lambda canon, d=0.0: float(self.last_wire.get(self.alias_out.get(canon, canon), d))
+        pos0 = tele.get("position_rad", tele.get("actuator__position__fxp_rad", 0.0))
         if self.targets.mode == D.MODES["MOTOR_VELOCITY"]:
-            cmd = abs(self.last_wire.get("cmd__motor__velocity__radps__fxp", 0.0))
+            cmd = abs(w("cmd__motor__velocity__radps__fxp"))
         elif self.targets.mode == D.MODES["ACTUATOR_IMPEDANCE"] and self.sweep_active:
-            cmd = 1.0 if abs(self.last_wire.get("cmd__actuator__position__rad", 0.0) - tele.get("position_rad", tele.get("actuator__position__fxp_rad", 0.0))) > 0.02 else 0.0
+            cmd = 1.0 if abs(w("cmd__actuator__position__rad") - pos0) > (0.002 if self.motor_type == "linear" else 0.02) else 0.0
         else:
             cmd = 0.0
         i = abs(tele.get("motor__effort__a__fxp", 0.0))
         pos = tele.get("position_rad", tele.get("actuator__position__fxp_rad"))
         tol = self.stall_pos_tol_rad * (5 if tele.get("position_saturated") else 1)   # motor-derived position is coarser
         now = time.monotonic()
-        if cmd < 1.0 or i < self.stall_current_a or pos is None or pos != pos:
+        # pushing = the current threshold is met, OR the commanded position leads the joint by most of the
+        # spring-clamp reach (the clamp caps the force, so a stage with a weak force constant never reaches
+        # stall_current_a even hard against its stop - the linear unit extended to its end and sat there)
+        lead = abs(w("cmd__actuator__position__rad") - (pos if pos is not None else 0.0))
+        kp = max(w("gain__actuator_impedance_kp__fxp_nmprad"), 1e-6)
+        reach = self.limits.max_spring_nm / kp
+        pushing = (i >= self.stall_current_a) or (lead >= 0.75 * reach)
+        if cmd < 1.0 or not pushing or pos is None or pos != pos:
             self._stall_since, self._stall_pos_ref, self.stalled = None, None, False
             return
         if self._stall_since is None or abs(pos - self._stall_pos_ref) > tol:
