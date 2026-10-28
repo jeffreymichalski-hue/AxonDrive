@@ -574,7 +574,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _p_interface(self):
         f = self._panel("1  Connect")
-        ttk.Label(f, text="Host PC (EtherCAT master) interfaces - one EtherCAT bus per ticked NIC; each bus gets its own master and cyclic exchange.", wraplength=900).pack(anchor="w", pady=(4, 2))
+        ttk.Label(f, text="Host PC (EtherCAT master) Ethernet interfaces - one EtherCAT bus per ticked NIC; each bus gets its own master and cyclic exchange.", wraplength=900).pack(anchor="w", pady=(4, 2))
         self.var_sim = tk.BooleanVar(value=self.simulate)
         srow = ttk.Frame(f); srow.pack(anchor="w", pady=2)
         ttk.Checkbutton(srow, text="Use the built-in simulator (no hardware): the list below then offers simulated motors instead of NICs", variable=self.var_sim, command=self._refresh_adapters).pack(side="left")
@@ -625,10 +625,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
             entries = [(n, d, True) for n, d in self.SIM_BUSES]
         else:
             self.adapters = PysoemBackend.adapters()
+            # wired Ethernet only: kernel names en* / eth*, never loopback, Wi-Fi, bridges, docker or virtual links
             skip = ("lo", "wl", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "vbox")
-            entries = [(n, d, not n.startswith(skip) and n.startswith(("en", "eth"))) for n, d in self.adapters]
+            entries = [(n, d, True) for n, d in self.adapters if n.startswith(("en", "eth")) and not n.startswith(skip)]
             if not entries:
-                ttk.Label(self.if_frame, text="(no network adapters found - pysoem installed?)", foreground=BAD).pack(anchor="w")
+                ttk.Label(self.if_frame, text="(no wired Ethernet adapter found - pysoem installed?)", foreground=BAD).pack(anchor="w")
         for n, d, on in entries:
             v = tk.BooleanVar(value=on); self.if_vars[n] = v
             ttk.Checkbutton(self.if_frame, text="%-14s %s" % (n, d or ""), variable=v).pack(anchor="w")
@@ -1110,7 +1111,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.tree_slaves.insert("", "end", values=(b["ifname"], 0, "Master", "", "", "", "", "", "AxonDrive master on %s" % b["ifname"]))
             for s in b["slaves"]:
                 man = "Apptronik" if s.man == D.APPTRONIK_VENDOR_ID else "0x%08X" % s.man
-                self.tree_slaves.insert("", "end", values=(b["ifname"], s.pos + 1, getattr(s, "node_type", "Axon" if s.is_axon else "Other"),
+                self.tree_slaves.insert("", "end", values=("", s.pos + 1, getattr(s, "node_type", "Axon" if s.is_axon else "Other"),
                                                            getattr(s, "motor_type", ""), getattr(s, "hw_version", ""), man,
                                                            "0x%08X" % s.id, "0x%08X" % s.rev, s.name))
         # the Select page: every Axon on every bus, ticked by default
@@ -1129,9 +1130,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if objs and not any(s.is_axon for s in objs) and all(s.man == 0 for s in objs):
             self.log("no Apptronik identity read; a halted target reads as zeros. Resume the CPU and rescan, or select node 1 anyway")
         n_bus = len(self.buses); n_ax = sum(1 for s in objs if s.is_axon)
-        self.lbl_state.configure(text="%d bus%s, %d slave(s), %d Axon" % (n_bus, "es" if n_bus != 1 else "", len(objs), n_ax), foreground=OK)
-        self.lbl_state.configure(text="%d slave(s), %d Axon" % (len(slaves), len(axons)), foreground=OK if axons else WARN)
-        self.lbl_connect.configure(text="connected: %d slave(s), %d Axon" % (len(slaves), len(axons)), foreground=OK if axons else WARN)
+        self.lbl_state.configure(text="%d bus%s, %d slave(s), %d Axon" % (n_bus, "es" if n_bus != 1 else "", len(objs), n_ax), foreground=OK if n_ax else WARN)
+        empty = [b["ifname"] for b in self.buses if not b["slaves"]]
+        self.lbl_connect.configure(text="connected: %d Axon on %d bus%s%s" % (n_ax, n_bus, "es" if n_bus != 1 else "", (" - nothing found on " + ", ".join(empty)) if empty else ""),
+                                   foreground=OK if n_ax and not empty else WARN)
+        for name in empty:
+            self.log("%s: no slave answered - check the cable, the motor's power and the link LED on that port, then Rescan" % name)
 
     def _select(self):
         """Read and start every ticked motor; one tab per motor, numbered across the buses."""
@@ -1303,8 +1307,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if m.link_lost_at is not None:
                 state = "LINK LOST"
             p = m.position()
-            if p is None or p != p:
-                ps = "---"
+            if not (sw & D.SW_OPERATION_ENABLED) or m.link_lost_at is not None or p is None or p != p:
+                ps = "N/A"                           # the position is reported only while the drive is enabled
             else:
                 ps = ("%+.2f mm" % (p * 1000.0)) if m.motor_type == "linear" else ("%+.2f deg" % math.degrees(p))
             self.tree_motors.item(str(i), values=(mo["node"], mo["bus"]["ifname"], m.motor_type, getattr(m.spec, "part", ""), state, ps, t.get("fault_flags", "") or ""))
