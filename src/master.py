@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.4.23"
+__version__ = "0.5.0"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -432,7 +432,7 @@ class SimBackend(Backend):
                                 "cmd__actuator__effort__n__fxp": FxpScale(0.0, 4000.0 / 65536), "actuator__effort__n__fxp": FxpScale(0.0, 4000.0 / 65536),
                                 "gain__actuator_impedance_kp__npm__fxp": FxpScale(40000.0, 100000.0 / 65536),
                                 "gain__actuator_impedance_kd__nspm__fxp": FxpScale(1000.0, 2500.0 / 65536)})
-            self.pos, self.STOP_POS, self.STOP_NEG = 0.010, 0.050, -0.050     # metres: +/-50 mm stroke
+            self.pos, self.STOP_POS, self.STOP_NEG = 0.010, 0.0345, -0.0345   # metres: the PB320's 69 mm working stroke about 0
             self.KT_N = 0.046 * 4000.0      # N per A at the output (Kt x lead ratio, rad/m)
             self.J, self.B = 2.0, 50.0      # kg, N s/m
         else:
@@ -627,6 +627,9 @@ class AxonMaster:
         self.hist: Dict[str, deque] = {}                      # field -> values, same length as hist_t
         self.gear_ratio = 80.0          # rotary: motor rad per output rad; linear: motor rad per output metre
         self.motor_type = "rotary"      # "rotary" | "linear" - set at select from the field names
+        self.multi_bus = False          # set by the GUI when this master is one of several (one per NIC)
+        self.bus_name = ""              # the NIC (or simulator flavour) this master runs on
+        self.spec = None                # ActuatorSpec for the connected part (motion.spec_for)
         self.ctrl_profile = "cia402_pdo"   # "cia402_pdo" (3.0) | "sdo_mode" (1.7)
         self.sdo_mode_rb = None            # last read-back of the mode service (sdo_mode profile)
         self.sdo_mode_want = 0             # mode last written to the service
@@ -689,6 +692,13 @@ class AxonMaster:
             self.motor_type = "linear" if t == "Linear" else "rotary"
             self.stall_pos_tol_rad = 0.0005 if self.motor_type == "linear" else 0.004     # 0.5 mm vs 0.23 deg
             self.log("actuator type: %s (from the published field names)" % self.motor_type)
+            from .motion import spec_for
+            at = self.slaves[pos].actuator_type if (self.slaves and 0 <= pos < len(self.slaves)) else ""
+            self.spec = spec_for(at, self.motor_type)
+            self.log("specification: %s (%s) - %s, ratio %g, Kt %.3f N m/A, no-load %g %s, peak %g %s, peak current %g A, %s %s" % (
+                self.spec.part, at or "by type", self.spec.drivetrain, self.spec.ratio, self.spec.kt_nm_per_a, self.spec.no_load_speed,
+                "rad/s" if self.spec.kind == "rotary" else "m/s", self.spec.peak_effort, "N m" if self.spec.kind == "rotary" else "N", self.spec.peak_current_a,
+                ("range %.0f deg" % math.degrees(self.spec.travel)) if self.spec.kind == "rotary" else ("stroke %.1f mm" % (self.spec.travel * 1000)), ""))
             self.services_by_name = {n: s for (i, s), (n, _) in self.od.items() if i == D.IDX_SERVICES}
             self.services_subs = {}
             for (i, s), (n, _) in self.od.items():

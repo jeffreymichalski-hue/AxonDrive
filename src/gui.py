@@ -174,6 +174,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.step = 0
         self.closing = False
         self.move_gen = None       # motion generator state
+        self.buses = []                 # one entry per opened NIC: {"ifname", "master", "slaves"}
+        self.motors = []                # one entry per selected motor: {"node", "bus", "pos", "master", "layout", "frame"}
+        self.active_node = 1
         self._init_test_support()
         from .motion import load_settings
         self.units = load_settings().get("units", "deg")
@@ -571,21 +574,19 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _p_interface(self):
         f = self._panel("1  Connect")
-        row = ttk.Frame(f); row.pack(anchor="w", pady=8)
-        ttk.Label(row, text="Host PC (EtherCAT Master) Interface:").pack(side="left")
-        self.lbl_if = ttk.Label(row, text="-", font=("TkFixedFont", 10)); self.lbl_if.pack(side="left", padx=6)
+        ttk.Label(f, text="Host PC (EtherCAT master) interfaces - one EtherCAT bus per ticked NIC; each bus gets its own master and cyclic exchange.", wraplength=900).pack(anchor="w", pady=(4, 2))
         self.var_sim = tk.BooleanVar(value=self.simulate)
-        srow = ttk.Frame(f); srow.pack(anchor="w", pady=4)
-        ttk.Checkbutton(srow, text="Use the built-in simulator (no hardware)", variable=self.var_sim).pack(side="left")
-        self.var_sim_type = tk.StringVar(value="rotary")
-        for t_, txt in (("rotary", "simulated rotary (3.0)"), ("linear", "simulated linear (3.0 interface)"), ("linear17", "simulated linear (1.7 interface, SDO mode)")):
-            ttk.Radiobutton(srow, text=txt, value=t_, variable=self.var_sim_type).pack(side="left", padx=8)
+        srow = ttk.Frame(f); srow.pack(anchor="w", pady=2)
+        ttk.Checkbutton(srow, text="Use the built-in simulator (no hardware): the list below then offers simulated motors instead of NICs", variable=self.var_sim, command=self._refresh_adapters).pack(side="left")
+        self.var_sim_type = tk.StringVar(value="rotary")             # kept for the single-motor code paths
+        self.if_frame = ttk.LabelFrame(f, text="Interfaces", padding=6); self.if_frame.pack(anchor="w", fill="x", pady=4)
+        self.if_vars = {}                                              # ifname -> BooleanVar
         brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
         self.btn_connect = ttk.Button(brow, text="Connect", style="BigGreen.TButton", command=self._open); self.btn_connect.pack(side="left")
         self.btn_rescan = ttk.Button(brow, text="Rescan", command=self._open, state="disabled"); self.btn_rescan.pack(side="left", padx=6)
         self.lbl_connect = ttk.Label(brow, text=""); self.lbl_connect.pack(side="left", padx=10)
         ttk.Label(f, text="Slaves found on the bus", style="Big.TLabel").pack(anchor="w", pady=(10, 4))
-        cols = (("pos", "ECAT NODE #", 90), ("node", "NODE TYPE", 90), ("motor", "MOTOR TYPE", 100), ("hw", "HW VER", 80),
+        cols = (("bus", "BUS (NIC)", 110), ("pos", "ECAT NODE #", 90), ("node", "NODE TYPE", 90), ("motor", "MOTOR TYPE", 100), ("hw", "HW VER", 80),
                 ("man", "MANUFACTURER", 110), ("id", "NODE ID", 100), ("rev", "NODE REV", 100), ("name", "NAME DATA", 230))
         self.tree_slaves = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=8)
         for key, head, w in cols:
@@ -611,27 +612,104 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 return n
         return wired[0] if wired else None
 
+    SIM_BUSES = (("sim-rotary", "simulated rotary actuator (3.0 interface)"), ("sim-linear", "simulated linear actuator (3.0 interface)"),
+                 ("sim-linear17", "simulated linear actuator (1.7 interface, SDO mode)"))
+
     def _refresh_adapters(self):
-        self.adapters = PysoemBackend.adapters()
-        self.ifname = self._native_ethernet(self.adapters)
-        self.lbl_if.configure(text=self.ifname or "(no wired adapter found - pysoem installed?)")
+        """Rebuild the interface checklist: real NICs, or the three simulated motors in simulator mode.
+        Wired ports are ticked by default; Wi-Fi, loopback and virtual links are listed unticked."""
+        for w in self.if_frame.winfo_children():
+            w.destroy()
+        self.if_vars = {}
+        if self.var_sim.get():
+            entries = [(n, d, True) for n, d in self.SIM_BUSES]
+        else:
+            self.adapters = PysoemBackend.adapters()
+            skip = ("lo", "wl", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "vbox")
+            entries = [(n, d, not n.startswith(skip) and n.startswith(("en", "eth"))) for n, d in self.adapters]
+            if not entries:
+                ttk.Label(self.if_frame, text="(no network adapters found - pysoem installed?)", foreground=BAD).pack(anchor="w")
+        for n, d, on in entries:
+            v = tk.BooleanVar(value=on); self.if_vars[n] = v
+            ttk.Checkbutton(self.if_frame, text="%-14s %s" % (n, d or ""), variable=v).pack(anchor="w")
+        self.ifname = next((n for n, v in self.if_vars.items() if v.get()), None)   # first ticked: the single-bus paths still use it
 
     def _p_select(self):
-        f = self._panel("2  Select the EtherCAT Device Node")
-        ttk.Label(f, text="Click a device in the list, then press the button to read its interface (object dictionary, PDO layout, fixed-point scales) and start the cyclic exchange.", wraplength=900).pack(anchor="w")
-        cols = (("node", "ECAT NODE #", 110), ("dev", "ETHERCAT DEVICE", 520))
-        self.tree_nodes = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=6, selectmode="browse")
+        f = self._panel("2  Select the EtherCAT Device Nodes")
+        ttk.Label(f, text="Tick the motors to use (click the first column), then press the button: each ticked motor is read (object dictionary, PDO layout, fixed-point scales), its cyclic exchange started, and it gets a tab below. "
+                          "Motors are numbered node 1, 2, 3 ... in list order across the buses; the tab that is showing is the one the Limits, Move and Monitor pages act on.", wraplength=1000).pack(anchor="w")
+        cols = (("on", "SELECT", 70), ("bus", "BUS (NIC)", 120), ("node", "ECAT NODE #", 100), ("dev", "ETHERCAT DEVICE", 520))
+        self.tree_nodes = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=5, selectmode="browse")
         for key, head, w in cols:
             self.tree_nodes.heading(key, text=head, anchor="center")
             self.tree_nodes.column(key, width=w, anchor="center")
         self.tree_nodes.pack(anchor="w", pady=6)
-        ttk.Button(f, text="Select and Read Node Information", style="BigSel.TButton", command=self._select).pack(anchor="w", pady=(2, 10))
+        self.tree_nodes.bind("<Button-1>", self._toggle_select_row)
+        self.select_rows = []
+        ttk.Button(f, text="Select and Read Node Information", style="BigSel.TButton", command=self._select).pack(anchor="w", pady=(2, 8))
         self.cmb_slave = None
-        self.tree_layout = ttk.Treeview(f, columns=("dir", "off", "name", "bits", "kind", "group"), show="headings", height=14)
-        for c, w in zip(("dir", "off", "name", "bits", "kind", "group"), (60, 60, 340, 60, 60, 260)):
-            self.tree_layout.heading(c, text=c.upper(), anchor="center"); self.tree_layout.column(c, width=w, anchor="center")
-        self.tree_layout.pack(fill="both", expand=True, pady=6)
+        self.node_tabs = ttk.Notebook(f); self.node_tabs.pack(fill="both", expand=True, pady=4)
+        self.node_tabs.bind("<<NotebookTabChanged>>", self._on_node_tab)
+        self.tree_layout = None            # the active tab's layout table (kept for the single-motor code paths)
         return f
+
+    def _toggle_select_row(self, e):
+        if self.tree_nodes.identify_region(e.x, e.y) != "cell":
+            return
+        iid = self.tree_nodes.identify_row(e.y)
+        if not iid:
+            return
+        r = self.select_rows[int(iid)]
+        r["on"] = not r["on"]
+        vals = list(self.tree_nodes.item(iid, "values")); vals[0] = "\u2611" if r["on"] else "\u2610"
+        self.tree_nodes.item(iid, values=vals)
+
+    def _on_node_tab(self, e=None):
+        """The showing tab's motor becomes the active one for every single-motor page."""
+        if not self.motors:
+            return
+        try:
+            idx = self.node_tabs.index(self.node_tabs.select())
+        except Exception:
+            return
+        if 0 <= idx < len(self.motors):
+            self._activate_motor(self.motors[idx])
+
+    def _activate_motor(self, mo):
+        self.master_ = mo["master"]
+        self.active_node = mo["node"]
+        self.tree_layout = mo["layout"]
+        m = self.master_
+        self.lbl_state.configure(text="node %d on %s in OP, cyclic running (%s)   [%d motor(s) on %d bus(es)]" % (
+            mo["node"], mo["bus"]["ifname"], m.motor_type, len(self.motors), len(self.buses)), foreground=OK)
+        from .master import SimBackend
+        if isinstance(m.b, SimBackend):
+            if not self.btn_simwin.winfo_ismapped():
+                self.btn_simwin.pack(side="left", padx=2, after=self.btn_units)
+            self._open_sim_window()
+        else:
+            self.btn_simwin.pack_forget(); self._close_sim_window()
+        self._apply_units()
+        if hasattr(self, "tv"):
+            lin = m.motor_type == "linear"
+            self.tv["kp"].set(20000.0 if lin else 150.0); self.tv["kd"].set(300.0 if lin else 1.25)
+            self.var_jog.set(5.0 if lin else 10.0); self.var_amp.set(5.0); self.var_goto_v.set(10.0 if lin else 15.0)
+            self.var_sweep_v.set(10.0 if lin else 4.5); self.var_margin.set(3.0 if lin else 5.0)
+        if hasattr(self, "mv_vars"):
+            self._lock_move_type()
+        if hasattr(self, "_refresh_moves"):
+            self._refresh_moves(); self._update_home_buttons()
+
+    def get_master(self, node=None):
+        """The master that owns a node (node numbers run across the buses); None -> the active one."""
+        if node is None:
+            return self.master_
+        for mo in self.motors:
+            if mo["node"] == int(node):
+                return mo["master"]
+        if not self.motors and self.master_ is not None and int(node) == 1:
+            return self.master_
+        return None
 
     def _p_limits(self):
         f = self._panel("3  Software limits (enforced in the master every cycle)")
@@ -657,12 +735,24 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return f
 
     def _p_enable(self):
-        f = self._panel("4  Enable the drive (CiA 402)")
+        f = self._panel("4  Enable the drives (CiA 402)")
+        ttk.Label(f, text="Every selected motor is listed. Click a row to make it the active motor, then Enable / Disable act on it; the 'all' buttons act on every motor.", wraplength=900).pack(anchor="w")
+        cols = (("node", "NODE", 60), ("bus", "BUS (NIC)", 120), ("type", "TYPE", 80), ("part", "PART", 90), ("state", "STATE", 190), ("pos", "POSITION", 130), ("faults", "FAULTS", 320))
+        self.tree_motors = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=4, selectmode="browse")
+        for key, head, w in cols:
+            self.tree_motors.heading(key, text=head, anchor="center"); self.tree_motors.column(key, width=w, anchor="w" if key == "faults" else "center")
+        self.tree_motors.pack(anchor="w", fill="x", pady=6)
+        self.tree_motors.bind("<<TreeviewSelect>>", self._on_motor_row)
         row = ttk.Frame(f); row.pack(anchor="w")
         ttk.Button(row, text="Enable", style="BigGreen.TButton", width=12, command=self._enable).pack(side="left")
         ttk.Button(row, text="Disable", style="Red.TButton", width=12, command=self._disable).pack(side="left", padx=6)
         self.btn_fault = ttk.Button(row, text="Fault reset", style="Orange.TButton", width=12, command=self._fault_reset, state="disabled"); self.btn_fault.pack(side="left", padx=6)
+        ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=14)
+        ttk.Button(row, text="Enable all", style="BigGreen.TButton", width=12, command=lambda: self._for_all("enable")).pack(side="left")
+        ttk.Button(row, text="Disable all", style="Red.TButton", width=12, command=lambda: self._for_all("disable")).pack(side="left", padx=6)
+        ttk.Button(row, text="Fault reset all", style="Orange.TButton", width=14, command=lambda: self._for_all("fault_reset")).pack(side="left", padx=6)
         self.btn_probe = ttk.Button(row, text="Probe (SDO mode)", width=16, command=self._probe_legacy); self.btn_probe.pack(side="left", padx=(24, 0))
+        ttk.Label(f, text="Active motor", style="Big.TLabel").pack(anchor="w", pady=(10, 0))
         self.lbl_cia = ttk.Label(f, text="state: -", font=("TkDefaultFont", 12, "bold")); self.lbl_cia.pack(anchor="w", pady=8)
         self.lbl_flags = ttk.Label(f, text="", wraplength=760); self.lbl_flags.pack(anchor="w")
         self.lbl_faults = ttk.Label(f, text="", foreground=BAD, wraplength=760); self.lbl_faults.pack(anchor="w")
@@ -935,36 +1025,56 @@ class AxonGui(TestPagesMixin, tk.Tk):
             threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------- actions
+    def _backend_for(self, name):
+        if name.startswith("sim-"):
+            return SimBackend(linear=name != "sim-rotary", legacy=(name == "sim-linear17"))
+        return PysoemBackend(name)
+
     def _open(self):
-        if self.master_:
-            self.master_.stop()
-        if self.var_sim.get():
-            backend = SimBackend(linear=self.var_sim_type.get().startswith("linear"), legacy=(self.var_sim_type.get() == "linear17"))
-        else:
-            self._refresh_adapters()
-            if not self.ifname:
-                self._error("No adapter", "No wired Ethernet adapter found (is pysoem installed?)"); return
+        """Open one master per ticked interface and scan each bus."""
+        self.deenergize("reconnect") if self.master_ else None
+        for b in self.buses:
             try:
-                backend = PysoemBackend(self.ifname)
+                b["master"].stop()
+            except Exception:
+                pass
+        self.buses, self.motors, self.master_ = [], [], None
+        chosen = [n for n, v in self.if_vars.items() if v.get()]
+        if not chosen:
+            self._error("No interface", "Tick at least one interface (or simulated motor) in the list"); return
+        for n in chosen:
+            try:
+                m = AxonMaster(self._backend_for(n), log=self.log)
             except Exception as e:
-                self._error("pysoem", str(e)); return
-        self.master_ = AxonMaster(backend, log=self.log)
+                self._error("pysoem", "%s: %s" % (n, e)); return
+            m.bus_name = n
+            self.buses.append({"ifname": n, "master": m, "slaves": []})
+        self.master_ = self.buses[0]["master"]
+        self.ifname = chosen[0]
         self._connect_async()
 
     def _connect_async(self):
-        """Open the bus and scan in a worker so the window stays responsive; spinner cursor
+        """Open every bus and scan it, in a worker so the window stays responsive; spinner cursor
         until it finishes or CONNECT_TIMEOUT_S passes."""
-        self.log("connecting on %s ..." % ("simulator" if self.var_sim.get() else self.ifname))
+        self.log("connecting on %s ..." % ", ".join(b["ifname"] for b in self.buses))
         self.btn_connect.state(["disabled"]); self.btn_rescan.state(["disabled"])
         self.lbl_connect.configure(text="connecting ...", foreground=WARN)
         self.configure(cursor="watch"); self.update_idletasks()
         result = {}
 
         def work():
-            try:
-                result["slaves"] = self.master_.open_and_scan()
-            except Exception as e:
-                result["error"] = str(e)
+            errs = []
+            for b in self.buses:
+                try:
+                    b["slaves"] = b["master"].open_and_scan()
+                except Exception as e:
+                    b["slaves"] = []; errs.append("%s: %s" % (b["ifname"], e))
+            if errs and not any(b["slaves"] for b in self.buses):
+                result["error"] = "; ".join(errs)
+            else:
+                for e in errs:
+                    self.log("bus error: " + e)
+                result["slaves"] = [(b["ifname"], s) for b in self.buses for s in b["slaves"]]
         th = threading.Thread(target=work, daemon=True); th.start()
         self._poll_connect(th, result, time.monotonic())
 
@@ -989,73 +1099,90 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._show_slaves(result["slaves"])
 
     def _show_slaves(self, slaves):
+        """slaves: list of (bus ifname, SlaveInfo) across every bus."""
         self.tree_slaves.delete(*self.tree_slaves.get_children())
-        # hide the columns nothing on the bus could fill
-        have_hw = any(getattr(s, "hw_version", "") for s in slaves)
-        have_mt = any(getattr(s, "motor_type", "") in ("Rotary", "Linear") for s in slaves)
-        shown = [c for c in ("pos", "node", "motor", "hw", "man", "id", "rev", "name") if (c != "hw" or have_hw) and (c != "motor" or have_mt)]
+        objs = [s for _, s in slaves]
+        have_hw = any(getattr(s, "hw_version", "") for s in objs)
+        have_mt = any(getattr(s, "motor_type", "") in ("Rotary", "Linear") for s in objs)
+        shown = [c for c in ("bus", "pos", "node", "motor", "hw", "man", "id", "rev", "name") if (c != "hw" or have_hw) and (c != "motor" or have_mt)]
         self.tree_slaves["displaycolumns"] = shown
-        self.tree_slaves.insert("", "end", values=(0, "Master", "", "", "", "", "", "AxonDrive on %s" % ("simulator" if self.var_sim.get() else self.ifname)))
-        for s in slaves:
-            man = "Apptronik" if s.man == D.APPTRONIK_VENDOR_ID else "0x%08X" % s.man
-            self.tree_slaves.insert("", "end", values=(s.pos + 1, getattr(s, "node_type", "Axon" if s.is_axon else "Other"),
-                                                       getattr(s, "motor_type", ""), getattr(s, "hw_version", ""), man,
-                                                       "0x%08X" % s.id, "0x%08X" % s.rev, s.name))
+        for b in self.buses:
+            self.tree_slaves.insert("", "end", values=(b["ifname"], 0, "Master", "", "", "", "", "", "AxonDrive master on %s" % b["ifname"]))
+            for s in b["slaves"]:
+                man = "Apptronik" if s.man == D.APPTRONIK_VENDOR_ID else "0x%08X" % s.man
+                self.tree_slaves.insert("", "end", values=(b["ifname"], s.pos + 1, getattr(s, "node_type", "Axon" if s.is_axon else "Other"),
+                                                           getattr(s, "motor_type", ""), getattr(s, "hw_version", ""), man,
+                                                           "0x%08X" % s.id, "0x%08X" % s.rev, s.name))
+        # the Select page: every Axon on every bus, ticked by default
         self.tree_nodes.delete(*self.tree_nodes.get_children())
-        for i, s in enumerate(slaves):
-            if s.is_axon:
-                desc = "Apptronik Axon %s actuator, HW %s%s" % (getattr(s, "motor_type", "") or "", getattr(s, "hw_version", "") or "?",
-                                                               (", " + s.actuator_type) if getattr(s, "actuator_type", "") else "")
-            else:
-                desc = "%s  (manufacturer 0x%08X, id 0x%08X)" % (s.name or "unknown device", s.man, s.id)
-            self.tree_nodes.insert("", "end", iid=str(i), values=(s.pos + 1, desc))
-        axons = [i for i, s in enumerate(slaves) if s.is_axon]
-        first = str(axons[0]) if axons else (str(0) if slaves else None)
-        if first is not None:
-            self.tree_nodes.selection_set(first); self.tree_nodes.focus(first)
-        if slaves and not axons and all(s.man == 0 for s in slaves):
+        self.select_rows = []
+        for b in self.buses:
+            for s in b["slaves"]:
+                if s.is_axon:
+                    desc = "Apptronik Axon %s actuator, HW %s%s" % (getattr(s, "motor_type", "") or "", getattr(s, "hw_version", "") or "?",
+                                                                   (", " + s.actuator_type) if getattr(s, "actuator_type", "") else "")
+                else:
+                    desc = "%s  (manufacturer 0x%08X, id 0x%08X)" % (s.name or "unknown device", s.man, s.id)
+                iid = str(len(self.select_rows))
+                self.select_rows.append({"bus": b, "slave": s, "on": bool(s.is_axon)})
+                self.tree_nodes.insert("", "end", iid=iid, values=("\u2611" if s.is_axon else "\u2610", b["ifname"], s.pos + 1, desc))
+        if objs and not any(s.is_axon for s in objs) and all(s.man == 0 for s in objs):
             self.log("no Apptronik identity read; a halted target reads as zeros. Resume the CPU and rescan, or select node 1 anyway")
+        n_bus = len(self.buses); n_ax = sum(1 for s in objs if s.is_axon)
+        self.lbl_state.configure(text="%d bus%s, %d slave(s), %d Axon" % (n_bus, "es" if n_bus != 1 else "", len(objs), n_ax), foreground=OK)
         self.lbl_state.configure(text="%d slave(s), %d Axon" % (len(slaves), len(axons)), foreground=OK if axons else WARN)
         self.lbl_connect.configure(text="connected: %d slave(s), %d Axon" % (len(slaves), len(axons)), foreground=OK if axons else WARN)
 
     def _select(self):
-        if not self.master_ or not self.master_.slaves:
+        """Read and start every ticked motor; one tab per motor, numbered across the buses."""
+        if not self.buses:
             return
-        chosen = self.tree_nodes.selection()
-        if not chosen:
-            self._error("Select a node", "Click a device in the list first"); return
-        sel = self.master_.slaves[int(chosen[0])]
-        pos = sel.pos
-        if not sel.is_axon and not messagebox.askyesno("Unidentified slave", "Node %d did not report an Apptronik identity.\nContinue and treat it as an Axon?" % (pos + 1)):
-            return
-        try:
-            self.master_.select(pos)
-            if not self.master_.start():
-                self._error("OP", self.master_.last_error); return
-        except Exception as e:
-            self._error("Select failed", str(e)); self.log("select failed: %s" % e); return
-        self.tree_layout.delete(*self.tree_layout.get_children())
-        for d, lay in (("IN", self.master_.layout_in), ("OUT", self.master_.layout_out)):
-            for fld in lay.fields:
-                self.tree_layout.insert("", "end", values=(d, "0x%02X" % fld.offset, fld.name, fld.bits, fld.kind, fld.fxp_group or ""))
-        self.lbl_state.configure(text="node %d in OP, cyclic running (%s)" % (pos + 1, self.master_.motor_type), foreground=OK)
-        from .master import SimBackend
-        if isinstance(self.master_.b, SimBackend):
-            if not self.btn_simwin.winfo_ismapped():
-                self.btn_simwin.pack(side="left", padx=2, after=self.btn_units)
-            self._open_sim_window()
-        else:
-            self.btn_simwin.pack_forget(); self._close_sim_window()
-        self._apply_units()
-        # the manual-targets gains follow the actuator type: 150 N m/rad, 1.25 N m s/rad on rotary; 20 kN/m, 300 N s/m on linear
-        if hasattr(self, "tv"):
-            lin = self.master_.motor_type == "linear"
-            self.tv["kp"].set(20000.0 if lin else 150.0); self.tv["kd"].set(300.0 if lin else 1.25)
-            self.var_jog.set(5.0 if lin else 10.0); self.var_amp.set(5.0); self.var_goto_v.set(10.0 if lin else 15.0)
-            self.var_sweep_v.set(10.0 if lin else 4.5); self.var_margin.set(3.0 if lin else 5.0)
-        if hasattr(self, "mv_vars"):
-            self._lock_move_type()
+        rows = [r for r in self.select_rows if r["on"]]
+        if not rows:
+            self._error("Select a node", "Tick at least one motor in the list first"); return
+        for r in rows:
+            s = r["slave"]
+            if not s.is_axon and not messagebox.askyesno("Unidentified slave", "Node %d on %s did not report an Apptronik identity.\nContinue and treat it as an Axon?" % (s.pos + 1, r["bus"]["ifname"])):
+                return
+        # a bus can carry one selected motor per master; a second ticked slave on the same bus gets its own master
+        for tab in self.node_tabs.tabs():
+            self.node_tabs.forget(tab)
+        self.motors = []
+        used = set()
+        for r in rows:
+            b, s = r["bus"], r["slave"]
+            m = b["master"]
+            if id(m) in used:
+                try:
+                    m2 = AxonMaster(self._backend_for(b["ifname"]), log=self.log); m2.bus_name = b["ifname"]; m2.open_and_scan(); m = m2
+                except Exception as e:
+                    self._error("Select failed", "%s node %d: %s" % (b["ifname"], s.pos + 1, e)); return
+            used.add(id(m))
+            m.multi_bus = len(self.buses) > 1 or len(rows) > 1
+            try:
+                if not m.running:
+                    m.select(s.pos)
+                    if not m.start():
+                        self._error("OP", "%s node %d: %s" % (b["ifname"], s.pos + 1, m.last_error)); return
+            except Exception as e:
+                self._error("Select failed", "%s node %d: %s" % (b["ifname"], s.pos + 1, e)); self.log("select failed: %s" % e); return
+            node = len(self.motors) + 1
+            fr = ttk.Frame(self.node_tabs)
+            lay = ttk.Treeview(fr, columns=("dir", "off", "name", "bits", "kind", "group"), show="headings", height=12)
+            for c, w in zip(("dir", "off", "name", "bits", "kind", "group"), (60, 60, 340, 60, 60, 260)):
+                lay.heading(c, text=c.upper(), anchor="center"); lay.column(c, width=w, anchor="center")
+            sb = ttk.Scrollbar(fr, orient="vertical", command=lay.yview); lay.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y"); lay.pack(fill="both", expand=True)
+            for d, l in (("IN", m.layout_in), ("OUT", m.layout_out)):
+                for fld in l.fields:
+                    lay.insert("", "end", values=(d, "0x%02X" % fld.offset, fld.name, fld.bits, fld.kind, fld.fxp_group or ""))
+            self.node_tabs.add(fr, text="node %d  %s  %s" % (node, b["ifname"], m.motor_type))
+            self.motors.append({"node": node, "bus": b, "pos": s.pos, "master": m, "layout": lay, "frame": fr})
+            self.log("node %d = %s slave %d (%s, %s)" % (node, b["ifname"], s.pos + 1, m.motor_type, getattr(m.spec, "part", "?")))
+        self.node_tabs.select(0)
+        self._activate_motor(self.motors[0])
         self._apply_limits()
+        self._refresh_enable_table()
         # stay on this page so the interface tables can be read
 
     def _limits_si(self) -> dict:
@@ -1073,12 +1200,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
         for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
             self.lim_labels[key].configure(text=(lab_l if lin else lab_r) % {"u": u, "v": vu})
         want = "linear" if lin else "rotary"
-        if want != self.lim_type_applied:
+        if want != self.lim_type_applied or getattr(self, "_lim_spec_applied", None) is not getattr(self.master_, "spec", None):
+            sd = self._spec_defaults_si()
             for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
-                d = d_l if lin else d_r
+                d = sd[key] if sd else (d_l if lin else d_r)
                 self.lim_vars[key].set(round(d * self._k(), 4) if conv else d)
             self.lim_type_applied = want
-            self.log("limits page loaded the %s defaults" % want)
+            self._lim_spec_applied = getattr(self.master_, "spec", None)
+            self.log("limits page loaded the %s defaults%s" % (want, (" from the %s specification" % self.master_.spec.part) if sd else ""))
         else:
             prev = getattr(self, "_lim_unit_applied", self.unit_name)
             if prev != self.unit_name and prev in self.UNIT_K:
@@ -1087,23 +1216,101 @@ class AxonGui(TestPagesMixin, tk.Tk):
                         self.lim_vars[key].set(round(float(self.lim_vars[key].get()) * self.UNIT_K[self.unit_name] / self.UNIT_K[prev], 4))
         self._lim_unit_applied = self.unit_name
 
+    def _spec_bounds(self):
+        """Upper bounds the Limits page may not exceed, from the connected actuator's specification (SI)."""
+        sp = getattr(self.master_, "spec", None) if self.master_ else None
+        if sp is None:
+            return {}
+        return {"max_velocity_radps": (sp.no_load_speed, "no-load speed"), "max_effort_nm": (sp.peak_effort, "peak effort"),
+                "max_spring_nm": (sp.peak_effort, "peak effort"), "max_motor_current_a": (sp.peak_current_a, "peak current"),
+                "position_window_rad": (sp.travel_abs or sp.travel, "absolute travel")}
+
+    def _spec_defaults_si(self):
+        """Limits page defaults from the specification: a quarter of the no-load speed, continuous effort
+        for the feed-forward ceiling, the working travel as the window, 3 A for a bench supply."""
+        sp = getattr(self.master_, "spec", None) if self.master_ else None
+        if sp is None:
+            return None
+        lin = sp.kind == "linear"
+        return {"max_velocity_radps": round(0.25 * sp.no_load_speed, 4) if lin else min(1.0, 0.25 * sp.no_load_speed),
+                "max_effort_nm": 100.0 if lin else 5.0, "max_kp": 50000.0 if lin else 200.0, "max_kd": 1000.0 if lin else 5.0,
+                "position_window_rad": sp.travel, "max_motor_current_a": 3.0, "max_spring_nm": 200.0 if lin else 8.0}
+
     def _apply_limits(self):
         if not self.master_:
             return
-        self.master_.limits = Limits(**self._limits_si())
+        vals = self._limits_si()
+        bad = []
+        for key, (bound, what) in self._spec_bounds().items():
+            if vals.get(key, 0.0) > bound * 1.0001:
+                conv = self._k() if key in ("max_velocity_radps", "position_window_rad") else 1.0
+                bad.append("%s = %g exceeds the %s specification %s (%g)" % (key, vals[key] * conv, self.master_.spec.part, what, bound * conv))
+        if bad:
+            self._error("Limits", "Not applied - above the actuator specification:\n\n" + "\n".join(bad) + "\n\nLower the value(s) and apply again.")
+            return
+        self.master_.limits = Limits(**vals)
         self.log("limits: %s" % self.master_.limits)
 
     def _enable(self):
         if not self.master_ or not self.master_.running:
             messagebox.showwarning("Not ready", "Open the bus and select an Axon first"); return
         self.master_.enable()
-        self.log("enable requested")
+        self.log("enable requested (node %s)" % getattr(self, "active_node", 1))
 
     def _disable(self):
         if self.master_:
             self.master_.targets.mode = D.MODES["OFF"]
             self.master_.disable()
-            self.log("disable")
+            self.log("disable (node %s)" % getattr(self, "active_node", 1))
+
+    def _on_motor_row(self, e=None):
+        sel = self.tree_motors.selection()
+        if not sel or not self.motors:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.motors) and self.motors[idx]["master"] is not self.master_:
+            self.node_tabs.select(idx)                       # the tab change activates the motor
+
+    def _for_all(self, what):
+        """Enable / disable / fault-reset every selected motor."""
+        if not self.motors:
+            if self.master_:
+                getattr(self.master_, what)()
+            return
+        for mo in self.motors:
+            m = mo["master"]
+            if not m.running:
+                continue
+            if what == "disable":
+                m.targets.mode = D.MODES["OFF"]
+            getattr(m, what)()
+        self.log("%s: all %d motor(s)" % (what.replace("_", " "), len(self.motors)))
+
+    def _refresh_enable_table(self):
+        """Rows for every selected motor: state, position in its own units, faults."""
+        if not hasattr(self, "tree_motors"):
+            return
+        want = len(self.motors)
+        have = self.tree_motors.get_children()
+        if len(have) != want:
+            self.tree_motors.delete(*have)
+            for i, mo in enumerate(self.motors):
+                self.tree_motors.insert("", "end", iid=str(i), values=(mo["node"], mo["bus"]["ifname"], mo["master"].motor_type, getattr(mo["master"].spec, "part", ""), "", "", ""))
+        for i, mo in enumerate(self.motors):
+            m = mo["master"]; t = m.telemetry
+            sw = int(t.get("status_word", 0))
+            state = D.cia402_state_name(sw)
+            if m.link_lost_at is not None:
+                state = "LINK LOST"
+            p = m.position()
+            if p is None or p != p:
+                ps = "---"
+            else:
+                ps = ("%+.2f mm" % (p * 1000.0)) if m.motor_type == "linear" else ("%+.2f deg" % math.degrees(p))
+            self.tree_motors.item(str(i), values=(mo["node"], mo["bus"]["ifname"], m.motor_type, getattr(m.spec, "part", ""), state, ps, t.get("fault_flags", "") or ""))
+            tag = "active" if m is self.master_ else ""
+            self.tree_motors.item(str(i), tags=(tag,))
+        self.tree_motors.tag_configure("active", background="#dfeef2")
 
     def _probe_legacy(self):
         """Developer diagnostic for the SDO-mode profile: see master.probe_legacy_enable."""
@@ -1128,7 +1335,16 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if not self.master_:
             return
         self._mode_changed()
-        vals = {k: v.get() for k, v in self.tv.items()}
+        vals = {}
+        for k, v in self.tv.items():
+            try:
+                vals[k] = float(v.get())
+            except (tk.TclError, ValueError):            # blank or half-typed entry: keep the current target
+                cur = getattr(self.master_.targets, k, 0.0)
+                vals[k] = float(cur if cur is not None else 0.0)
+                if k in ("position_rad", "velocity_radps"):
+                    vals[k] = self.u_pos(cur) if k == "position_rad" else self.u_ang(cur)
+                self.log("targets: '%s' is blank - keeping %.3f" % (k, vals[k]))
         vals["position_rad"] = self.u_pos_in(vals["position_rad"])          # entries are in the display units, from center
         vals["velocity_radps"] = self.u_ang_in(vals["velocity_radps"])
         self.master_.set_targets(**vals)
@@ -1271,13 +1487,23 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.closing:
             return
         try:
+            for b in self.buses:              # every bus's deadman is fed before anything that can fail
+                bm = b["master"]
+                if bm.running:
+                    bm.kick()
+            for mo in self.motors:
+                if mo["master"].running and mo["master"] is not mo["bus"]["master"]:
+                    mo["master"].kick()
             m = self.master_
-            if m and m.running:
-                m.kick()                      # the deadman is fed before anything that can fail
+            if m and m.running and not self.buses:
+                m.kick()
             self._drain_log()
             self._refresh_test_progress()
             if m and m.running:
                 self._refresh(m)
+            self._tick_n = getattr(self, "_tick_n", 0) + 1
+            if self.motors and self._tick_n % 5 == 0:
+                self._refresh_enable_table()
         except Exception as e:
             self.log("display error: %s" % e)
         finally:
@@ -1424,13 +1650,25 @@ class AxonGui(TestPagesMixin, tk.Tk):
             pass
 
     def deenergize(self, why="exit"):
-        """Bring the motor to a de-energized state before the master goes away: abort any test,
-        cancel motion, send the CiA 402 disable (voltage off, mode OFF), wait for the firmware to
-        report MOTOR_DISABLED, then stop the cyclic exchange and close the bus. Safe to call twice."""
-        m = self.master_
+        """Bring every motor to a de-energized state before the masters go away: abort any test,
+        cancel motion, send the CiA 402 disable (voltage off, mode OFF) on each bus, wait for the
+        firmware to confirm, then stop the cyclic exchanges and close the buses. Safe to call twice."""
+        masters = []
+        for mo in getattr(self, "motors", []):
+            if mo["master"] not in masters:
+                masters.append(mo["master"])
+        for b in getattr(self, "buses", []):
+            if b["master"] not in masters:
+                masters.append(b["master"])
+        if self.master_ is not None and self.master_ not in masters:
+            masters.append(self.master_)
+        self.master_ = None; self.motors = []; self.buses = []
+        for m in masters:
+            self._deenergize_one(m, why)
+
+    def _deenergize_one(self, m, why):
         if m is None:
             return
-        self.master_ = None
         try:
             if hasattr(self, "engine") and self.engine.running:
                 self.engine.stop()
@@ -1445,7 +1683,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     break
                 time.sleep(0.02)
             disabled = m.motor_confirmed_off()
-            print("axondrive: %s - motor %s" % (why, "de-energized (MOTOR_DISABLED confirmed)" if disabled else "disable sent, not confirmed"))
+            print("axondrive: %s - %s motor %s" % (why, getattr(m, "bus_name", "") or "", "de-energized (confirmed)" if disabled else "disable sent, not confirmed"))
             time.sleep(0.1)                          # a few more cycles carrying the disable
         except Exception as e:
             print("axondrive: de-energize on %s failed: %s" % (why, e))
