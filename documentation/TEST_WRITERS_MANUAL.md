@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.5.0.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.6.4.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -65,6 +65,20 @@ in list order across the buses, and each gets a tab. A move's or step's `node` i
 test can mix motors on different NICs (and different types) freely; a `parallel` test runs each
 node's list on its own bus at the same time. The Enable page lists every selected motor with
 per-motor and all-motor Enable, Disable and Fault reset.
+
+**Motor numbers, names and the system configuration.** At Connect every Axon found gets a motor
+number in bus order: `ML_###` for a linear, `MR_###` for a rotary, with ### counting across both
+types (three motors are 001, 002, 003). The number is the default name; a name can be typed on the
+Connect page (Apply names) and then appears on every tab, table and dropdown in place of the NIC.
+A configuration file stores the names, each motor's Limits page values and its
+Move page settings per move kind. The application starts blank every time - the discovery ids and
+the specification defaults - and loads a file only when one is picked from the Connect page's
+dropdown of `systems/`; a file is accepted only when its motors match the discovery (count, order,
+type), else an error says what differs and the discovery numbers and names stand. Save system
+config writes back to the loaded file, or asks for a name under `systems/` for a new one.
+`templates/systemcfg.json` is the blank, read-only template and is never written to. The Limits and Move pages have one tab per motor; the showing tab
+is the motor the values belong to. Any change enables Save System Config, which checks the Move page
+values first and lists what fails rather than storing a bad setting.
 
 **Positions in a move are relative to the node's center**, the midpoint between the two mechanical
 end stops. The center is found by a `find_center` move (or primitive) and stored in `nodes.json`;

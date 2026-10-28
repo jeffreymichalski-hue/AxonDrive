@@ -24,7 +24,20 @@ class MotionRunner:
         self.log = log
         self.nodes: Dict[int, NodeCal] = load_nodes()
         self._ff_center = 0.0
-        self.node: Optional[int] = None
+        self._ctx = threading.local()            # the node a primitive is working on, per thread (parallel tests, Home All)
+        self.progress_map: Dict[int, str] = {}   # node -> one line about what the runner is doing there ("" when idle)
+
+    @property
+    def node(self) -> Optional[int]:
+        return getattr(self._ctx, "node", None)
+
+    @property
+    def progress(self) -> str:
+        return self.progress_map.get(self.node or 0, "") or next((p for p in self.progress_map.values() if p), "")
+
+    @progress.setter
+    def progress(self, text: str):
+        self.progress_map[self.node or 0] = text
 
     def get_master(self, node=None):
         try:
@@ -33,7 +46,7 @@ class MotionRunner:
             return self._get_master()
 
     def set_node(self, node):
-        self.node = int(node) if node is not None else None
+        self._ctx.node = int(node) if node is not None else None
 
     # ---- helpers ----
     def _is_linear(self) -> bool:
@@ -69,10 +82,10 @@ class MotionRunner:
     def _cal(self, node: int) -> NodeCal:
         return self.nodes.setdefault(node, NodeCal(node=node))
 
-    def _unit_id(self) -> str:
+    def _unit_id(self, node=None) -> str:
         """What identifies the connected unit for calibration purposes: the simulator is its own unit,
         hardware is the slave's name (serial when the firmware publishes one)."""
-        m = self.get_master()
+        m = self.get_master(node)
         try:
             from .master import SimBackend
             if m is not None and isinstance(m.b, SimBackend):
@@ -87,10 +100,11 @@ class MotionRunner:
         c = self.nodes.get(node)
         if c is None or c.center_rad is None:
             return False
-        want = "linear" if self._is_linear() else "rotary"
+        m = self.get_master(node)
+        want = "linear" if (m is not None and m.motor_type == "linear") else "rotary"
         if (c.motor_type or want) != want:
             return False
-        uid = self._unit_id()
+        uid = self._unit_id(node)
         if uid and c.serial and c.serial != uid:
             return False
         return True
@@ -390,8 +404,10 @@ class MotionRunner:
                 pos = center
             m.set_targets(position_rad=pos, velocity_radps=sgn * vc)
             self._kick(m)
+            self.progress = "Go Home: ramping to the center at %s/s, position %s, %s to go" % (self._fmt(vc).lstrip("+"), self._fmt(m.position() or pos), self._fmt(abs(center - pos)).lstrip("+"))
             lost = self._drive_lost(m)
             if lost:
+                self.progress = ""
                 return False, lost
             if time.monotonic() - t0 > timeout:
                 break
@@ -399,6 +415,7 @@ class MotionRunner:
                 return False, "aborted"
             time.sleep(TICK_S)
         m.set_targets(position_rad=center, velocity_radps=0.0)
+        self.progress = "Go Home: at the center, settling"
         while time.monotonic() - t0 < timeout:
             if abort.is_set():
                 return False, "aborted"
@@ -428,10 +445,17 @@ class MotionRunner:
             return False, "drive is not enabled"
         conv = self._conv
         # "speed" (from older steps and from a move file) is the SLOW approach speed; fast travel is 45 deg/s unless "fast" is given
-        v_fast = min(conv(float(params.get("fast", 50.0))), 0.9 * m.limits.max_velocity_radps)
+        cap = 0.9 * m.limits.max_velocity_radps
+        want_fast = conv(float(params.get("fast", 50.0)))
+        want_center = conv(float(params.get("center", 1.5 * float(params.get("fast", 50.0)))))
+        v_fast = min(want_fast, cap)
         v_slow = min(conv(float(params.get("slow", params.get("speed", 12.0)))), v_fast)
+        v_center = min(want_center, cap)
         zone = conv(float(params.get("slow_zone", 6.0)))
         accel = conv(float(params.get("accel", 120.0)))
+        if want_fast > cap or want_center > cap:
+            self.log("find_center: speeds capped at %s/s by the velocity limit (%s/s) - raise it on the Limits page for a faster search" % (
+                self._fmt(cap).lstrip("+"), self._fmt(m.limits.max_velocity_radps).lstrip("+")))
         dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
         if mv is not None:
             dkp, dkd = mv.kp, mv.kd
@@ -466,6 +490,9 @@ class MotionRunner:
                     pos += sgn * v * dt
                     m.set_targets(position_rad=pos, velocity_radps=sgn * v)
                     self._kick(m)
+                    self.progress = "Find Home: seeking the %s stop at %s/s (%s), position %s, %.1f s%s" % (
+                        "+" if sgn > 0 else "-", self._fmt(v).lstrip("+"), "slow" if v_cmd == v_slow else "fast", self._fmt(m.position() or pos), time.monotonic() - t0,
+                        ("   (- stop found at %s)" % self._fmt(stops[1.0])) if sgn < 0 else "")
                     if m.stalled:
                         stops[sgn] = m.position() or pos
                         self.log("find_center: stop at %s (abs) going %s, %.1f s" % (self._fmt(stops[sgn]), "+" if sgn > 0 else "-", time.monotonic() - t0))
@@ -482,16 +509,19 @@ class MotionRunner:
                     time.sleep(TICK_S)
                 if abort.is_set():
                     return fail("aborted")
+                self.progress = "Find Home: %s stop found at %s, backing off" % ("+" if sgn > 0 else "-", self._fmt(stops[sgn]))
                 m.set_targets(position_rad=stops[sgn] - sgn * self._conv(1.5 if self._is_linear() else 1.7), velocity_radps=0.0)   # back off the stop 1.5 mm / 1.7 deg
                 self._dwell(0.3, abort)
         finally:
             m.sweep_active = False
+            self.progress = ""
         v = v_fast
         sp = getattr(m, "spec", None)
         if sp is not None and (stops[1.0] - stops[-1.0]) > (sp.travel_abs or sp.travel) * 1.1:
             return fail("found travel %s exceeds the %s specification (%s)" % (self._fmt(stops[1.0] - stops[-1.0]).lstrip("+"), sp.part, self._fmt(sp.travel_abs or sp.travel).lstrip("+")))
         cal = self._cal(node)
         cal.serial = self._unit_id() or cal.serial
+        self.progress = "Find Home: both stops found, ramping to the center %s at %s/s" % (self._fmt(0.5 * (stops[1.0] + stops[-1.0])), self._fmt(v_center).lstrip("+"))
         cal.stop_pos_rad, cal.stop_neg_rad = stops[1.0], stops[-1.0]
         cal.center_rad = 0.5 * (stops[1.0] + stops[-1.0])
         cal.gear_ratio = m.gear_ratio
@@ -509,13 +539,15 @@ class MotionRunner:
                 return fail("did not reach the center within the time allowed")
             now = time.monotonic(); dt = now - last; last = now
             remaining = abs(cal.center_rad - pos)
-            vc = min(v_fast, vc + accel * dt, max(math.sqrt(2 * accel * remaining), 0.05 * v_fast))   # decelerate into the center
+            vc = min(v_center, vc + 1.5 * accel * dt, max(math.sqrt(2 * accel * remaining), 0.05 * v_center))   # decelerate into the center
             pos += sgn * vc * dt
             pos = cal.center_rad if (sgn > 0 and pos > cal.center_rad) or (sgn < 0 and pos < cal.center_rad) else pos
             m.set_targets(position_rad=pos, velocity_radps=sgn * vc)
             self._kick(m); time.sleep(TICK_S)
         m.set_targets(position_rad=cal.center_rad, velocity_radps=0.0)
+        self.progress = "Find Home: at the center, dwelling 2 s"
         self._dwell(2.0, abort)
+        self.progress = ""
         here = m.position() or cal.center_rad
         return True, "stops %s / %s from center, travel %s; at center (%s) and dwelt 2 s; %.1f s total" % (
             self._fmt(cal.stop_neg_rad - cal.center_rad), self._fmt(cal.stop_pos_rad - cal.center_rad), self._fmt(cal.travel_rad).lstrip("+"), self._fmt(here - cal.center_rad), time.monotonic() - t_all)

@@ -551,6 +551,8 @@ class TestPagesMixin:
         ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
         ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
         lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=7, padx=12)
+        self.lbl_node_map = ttk.Label(fld, text="", foreground="#666"); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
+        self._refresh_node_choices()
         def apply_fields():
             tv = current_tree(); i = selected_index(tv)
             if i is None:
@@ -717,6 +719,7 @@ class TestPagesMixin:
         return f
 
     def _build_move_library(self, parent):
+        self.mv_strip = self._motor_strip(parent); self.mv_strip.pack(anchor="w", fill="x", pady=(0, 4))
         box = ttk.LabelFrame(parent, text="Move definition (saved as JSON in moves/; limits are +/- from the node center, degrees for rotary)", padding=6)
         box.pack(anchor="w", fill="x", pady=(0, 6))
         self.move_library_box = box
@@ -735,16 +738,39 @@ class TestPagesMixin:
             self.move_buttons[icon] = fr.winfo_children()[0]
         self.btn_find_home = ttk.Button(row0, text="Find Home", style="BigSel.TButton", command=self._find_center_now); self.btn_find_home.pack(side="left", padx=(16, 3))
         self.btn_go_home = ttk.Button(row0, text="Go Home", style="BigGreen.TButton", command=self._go_home_now, state="disabled"); self.btn_go_home.pack(side="left", padx=3)
+        self.btn_find_home_all = ttk.Button(row0, text="Find Home All", style="BigSel.TButton", command=lambda: self._home_all("find")); self.btn_find_home_all.pack(side="left", padx=(12, 3))
+        self.btn_go_home_all = ttk.Button(row0, text="Go Home All", style="BigGreen.TButton", command=lambda: self._home_all("go"), state="disabled"); self.btn_go_home_all.pack(side="left", padx=3)
         self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
         self.btn_move_delete.pack(side="left", padx=8)
+        self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.btn_save_cfg_move.pack(side="left", padx=(16, 3))
+        self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_move.pack(side="left", padx=4)
+        # Find Home speeds for the active motor (stored per motor in the system configuration)
+        hrow = ttk.Frame(box); hrow.pack(anchor="w", fill="x", pady=(6, 0))
+        ttk.Label(hrow, text="Find Home speeds:").pack(side="left")
+        self.home_vars = {}
+        self.home_unit_labels = []
+        for key, label in (("fast", "fast"), ("slow", "slow approach"), ("slow_zone", "slow zone"), ("center", "return to center")):
+            ttk.Label(hrow, text=label).pack(side="left", padx=(10, 2))
+            v = tk.StringVar(); self.home_vars[key] = v
+            ttk.Entry(hrow, textvariable=v, width=7).pack(side="left")
+            ul = ttk.Label(hrow, text="", foreground="#777"); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
+            v.trace_add("write", lambda *a: self._home_fields_changed())
+        self._loading_home = False
         self._move_checked_ok = False
         grid = ttk.Frame(box); grid.pack(anchor="w", fill="x", pady=(6, 0))
         self.mv_vars = {}
         self.mv_unit_labels = {}
-        for i, (key, label, typ, width) in enumerate(self.MOVE_FIELDS):
+        shown = 0
+        for key, label, typ, width in self.MOVE_FIELDS:
+            v = tk.StringVar()
+            if key == "motor_type":                      # follows the motor tab; no widget
+                v.trace_add("write", lambda *a: self._move_fields_changed())
+                self.mv_vars[key] = v; self.mv_unit_labels[key] = ttk.Label(grid, text="")
+                continue
+            i = shown; shown += 1
             r, col = (i // self.FIELDS_PER_ROW) * 3, i % self.FIELDS_PER_ROW
             ttk.Label(grid, text=label).grid(row=r, column=col, sticky="w", padx=(0 if col == 0 else 6, 0), pady=(8 if r else 0, 0))
-            v = tk.StringVar()
             if isinstance(typ, tuple):
                 ttk.Combobox(grid, textvariable=v, values=typ, state="readonly", width=width).grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
             else:
@@ -755,7 +781,8 @@ class TestPagesMixin:
             v.trace_add("write", lambda *a: self._move_fields_changed())
             self.mv_vars[key] = v
         self.mv_vars["motor_type"].trace_add("write", lambda *a: self._update_move_units())
-        self.mv_type_widget = next((w for w in grid.winfo_children() if isinstance(w, ttk.Combobox) and str(w.cget("textvariable")) == str(self.mv_vars["motor_type"])), None)
+        self.mv_vars["kind"].trace_add("write", lambda *a: self._on_move_kind_changed())
+        self.mv_type_widget = None
         self._update_move_units()
         rb = ttk.LabelFrame(box, text="Check result", padding=4); rb.pack(anchor="w", fill="x", pady=(6, 2))
         self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg="#fbfbfb")
@@ -787,14 +814,15 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         vals = ["%s  %s  [%s]" % (m.move_id, m.name, m.kind) for m in self.moves.values()]
         self.cmb_moves["values"] = vals
-        c = self.runner.nodes.get(1) if hasattr(self, "runner") else None
-        if c and c.center_rad is not None and self.runner._cal_valid(1):
+        n = self._an()
+        c = self.runner.nodes.get(n) if hasattr(self, "runner") else None
+        if c and c.center_rad is not None and self.runner._cal_valid(n):
             k, u = (1000.0, "mm") if self._linear() else (180.0 / math.pi, "deg")
-            self.lbl_center.configure(text="node 1 center %.2f %s (abs), stops %.2f / %.2f %s, travel %.2f %s" % (c.center_rad * k, u, c.stop_neg_rad * k, c.stop_pos_rad * k, u, c.travel_rad * k, u))
+            self.lbl_center.configure(text="%s center %.2f %s (abs), stops %.2f / %.2f %s, travel %.2f %s" % (self._active_label(), c.center_rad * k, u, c.stop_neg_rad * k, c.stop_pos_rad * k, u, c.travel_rad * k, u))
         elif c and c.center_rad is not None:
             self.lbl_center.configure(text="stored center is for a %s actuator - press Find Home on this %s node" % (c.motor_type, getattr(self.master_, "motor_type", "?")))
         else:
-            self.lbl_center.configure(text="node 1 center not found yet - press Find Home before ramps, sweeps or Go Home")
+            self.lbl_center.configure(text="%s center not found yet - press Find Home before ramps, sweeps or Go Home" % self._active_label())
 
     def _selected_move(self):
         s = self.v_move_sel.get()
@@ -814,6 +842,7 @@ class TestPagesMixin:
             val = self.mv_vars[key].get()
             setattr(mv, key, float(val) if typ == "f" else val)
         mv.units = "deg" if mv.motor_type == "rotary" else "mm"
+        mv.node = int(getattr(self, "active_node", 1) or 1)
         k = self._file_k(mv.motor_type)
         for key in self.DIST_FIELDS:
             setattr(mv, key, getattr(mv, key) * k)
@@ -843,19 +872,16 @@ class TestPagesMixin:
         self._update_delete_state()
 
     def _lock_move_type(self):
-        """With a node selected, the move definition's motor type is the node's and cannot be changed;
-        a saved move of the other type is shown but will not check or run on this node."""
-        w = getattr(self, "mv_type_widget", None)
-        if w is None:
+        """The move definition's motor type is the active motor's (there is no control for it); a
+        saved move of the other type is shown, with a note, but will not check or run on this motor."""
+        if not hasattr(self, "mv_vars"):
             return
         if self.master_ and getattr(self.master_, "motor_type", None):
-            if self.mv_vars["motor_type"].get() != self.master_.motor_type and getattr(self, "_edit_move_id", None) is None:
-                self._fields_from_move(self._new_move_defaults())       # an unsaved move takes the node's defaults
+            if self.mv_vars["motor_type"].get() != self.master_.motor_type and not self._editing_saved():
+                self._fields_from_move(self._new_move_defaults())       # an unsaved move takes the motor's defaults
                 return
-            self.mv_vars["motor_type"].set(self.master_.motor_type)
-            w.state(["disabled"])
-        else:
-            w.state(["!disabled", "readonly"])
+            if not self._editing_saved():
+                self.mv_vars["motor_type"].set(self.master_.motor_type)
 
     def _update_delete_state(self):
         import os
@@ -868,9 +894,10 @@ class TestPagesMixin:
         if mv:
             self._fields_from_move(mv)
 
-    def _new_move_defaults(self) -> Move:
+    def _new_move_defaults(self, use_cfg=True) -> Move:
         """A fresh move for the connected actuator: limits at half the specified travel minus a margin
-        (10 deg rotary, 3 mm linear), gains and speeds suited to the type."""
+        (10 deg rotary, 3 mm linear), gains and speeds suited to the type; with use_cfg the motor's
+        stored settings for the kind (from the system configuration) replace those defaults."""
         mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
         sp = getattr(self.master_, "spec", None) if self.master_ else None
         if sp is None:
@@ -879,14 +906,102 @@ class TestPagesMixin:
         lin = mt == "linear"
         half = (sp.half_travel * 1000.0 - 3.0) if lin else (math.degrees(sp.half_travel) - 10.0)
         half = max(1.0, round(half, 1))
-        return Move(Move.next_id(self.moves), "new move", motor_type=mt, units="mm" if lin else "deg",
-                    plus_limit=half, minus_limit=half, speed=20.0 if lin else 4.5, accel=100.0 if lin else 10.0,
-                    kp=20000.0 if lin else 150.0, kd=300.0 if lin else 1.25)
+        mv = Move(Move.next_id(self.moves), "new move", motor_type=mt, units="mm" if lin else "deg",
+                  plus_limit=half, minus_limit=half, speed=20.0 if lin else 4.5, accel=100.0 if lin else 10.0,
+                  kp=20000.0 if lin else 150.0, kd=300.0 if lin else 1.25, node=int(getattr(self, "active_node", 1) or 1))
+        mc = self._active_cfg() if (use_cfg and hasattr(self, "_active_cfg")) else None
+        st = mc.moves.get(mv.kind) if (mc and mc.type == mt) else None
+        if st:
+            for key, val in st.items():
+                if hasattr(mv, key):
+                    setattr(mv, key, val)
+        return mv
+
+    def _editing_saved(self) -> bool:
+        """True while a move that exists on disk is loaded in the fields (a new, unsaved move is not)."""
+        mid = getattr(self, "_edit_move_id", None)
+        return mid is not None and mid in getattr(self, "moves", {})
+
+    def _an(self) -> int:
+        """The active motor's node number (1 when a single motor is selected the old way)."""
+        return int(getattr(self, "active_node", 1) or 1)
+
+    def _refresh_node_choices(self):
+        """The editor's node numbers, named: 1 = MR_001 shoulder, 2 = ML_002 ..."""
+        if not hasattr(self, "lbl_node_map"):
+            return
+        if self.motors:
+            txt = "nodes: " + "   ".join("%d = %s (%s)" % (mo["node"], mo["cfg"].label() if mo.get("cfg") else "?", mo["master"].motor_type) for mo in self.motors)
+        else:
+            txt = "nodes: 1 = the selected motor (select motors on page 2 to name them)"
+        self.lbl_node_map.configure(text=txt)
+
+    def _stash_active_move(self, check=False):
+        """Keep the Move page fields as the active motor's settings for the current kind (file units).
+        With check=True the values are validated first and the failures are returned (nothing stored)."""
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None or not hasattr(self, "mv_vars"):
+            return []
+        if not check and self._editing_saved():
+            return []                    # a saved move being edited is not the motor's default setting
+        try:
+            mv = self._move_from_fields()
+        except ValueError as e:
+            return ["bad number: %s" % e] if check else []
+        if mv.motor_type != mc.type:
+            # the form still shows another type's numbers (build-time defaults, or a move of the other type):
+            # never store them under this motor
+            return ["the move is for a %s actuator; %s is %s" % (mv.motor_type, mc.label(), mc.type)] if check else []
+        if check:
+            errs = list(mv.validate())
+            est = estimate(mv, self._actuator_model())
+            errs += ["%s %s: %s vs limit %s" % (c.cid, c.name, c.value, c.limit) for c in est.checks if not c.passed]
+            if errs:
+                return errs
+        from .syscfg import MOVE_SETTING_KEYS
+        st = {k: getattr(mv, k) for k in MOVE_SETTING_KEYS}
+        if mc.moves.get(mv.kind) != st:
+            mc.moves[mv.kind] = st; self._set_cfg_dirty()
+        return []
+
+    def _load_motor_move_settings(self):
+        """Move page fields <- the active motor's stored settings for the current kind (or its defaults),
+        unless a saved move is being edited."""
+        if not hasattr(self, "mv_vars"):
+            return
+        if self._editing_saved():
+            self._load_home_fields(); return
+        self._fields_from_move(self._new_move_defaults())
+        self.lbl_move_id.configure(text="id: %s (new)" % Move.next_id(self.moves))
+        self._load_home_fields()
+        self._set_cfg_dirty(self.syscfg.dirty)
+
+    def _on_move_kind_changed(self):
+        if getattr(self, "_loading_fields", False) or self._editing_saved():
+            return
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None:
+            return
+        kind = self.mv_vars["kind"].get()
+        st = mc.moves.get(kind)
+        if not st:
+            return
+        self._loading_fields = True
+        try:
+            k = self._file_k(mc.type)
+            for key, val in st.items():
+                if key in self.mv_vars:
+                    v = val / k if (key in self.DIST_FIELDS or (key == "gravity_zero_deg" and mc.type == "rotary")) and isinstance(val, (int, float)) else val
+                    self.mv_vars[key].set(("%g" % v) if isinstance(v, float) else str(v))
+        finally:
+            self._loading_fields = False
 
     def _clear_move_fields(self):
+        """Clear: the type's own defaults, not the stored settings (so a stored setting can be reset;
+        Save System Config then keeps the reset)."""
         self.v_move_sel.set("")
         self._edit_move_id = None
-        self._fields_from_move(self._new_move_defaults())
+        self._fields_from_move(self._new_move_defaults(use_cfg=False))
         self.lbl_move_id.configure(text="id: %s (new)" % Move.next_id(self.moves))
 
     def _set_check_text(self, lines):
@@ -907,6 +1022,8 @@ class TestPagesMixin:
         if hasattr(self, "move_buttons"):
             self._set_move_button("save", False); self._set_move_button("play", False)
             self._set_check_text([("fields changed - press Check before Test or Save", "info")])
+        if hasattr(self, "_set_cfg_dirty") and self.motors:
+            self._set_cfg_dirty()
 
     def _check_move_fields(self, quiet=False):
         try:
@@ -1010,12 +1127,20 @@ class TestPagesMixin:
             self._error("Find Home", "Enable the drive first"); return
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
+        self._homing = True
         self.btn_find_home.state(["disabled"]); self.btn_go_home.state(["disabled"])
-        self.log("Find Home: searching for both end stops ...")
+        self.log("Find Home (%s): searching for both end stops ..." % self._active_label())
+        self._set_check_text([("Find Home (%s): starting" % self._active_label(), "info")])
+        self._poll_runner_progress("Find Home")
         def work():
-            ok, detail = self.runner.find_center(1, ({"fast": 30.0, "slow": 5.0, "slow_zone": 3.0} if self._linear() else {}), ab)
+            if not self._wait_enabled(self.master_):
+                ok, detail = False, "drive is not enabled (enable sequence did not finish)"
+            else:
+                ok, detail = self.runner.find_center(self._an(), self._home_params(), ab)
             def done():
+                self._homing = False; self.runner.progress_map.clear()
                 self.log("Find Home %s: %s" % ("PASS" if ok else "FAIL", detail))
+                self._set_check_text([("Find Home (%s): %s - %s" % (self._active_label(), "PASS" if ok else "FAIL", detail), "pass" if ok else "fail")])
                 if not ok:
                     self.log("Find Home failed: the drive has been disabled; enable it again before the next move")
                     self._error("Find Home", detail + "\n\nThe drive has been disabled.")
@@ -1023,27 +1148,172 @@ class TestPagesMixin:
             self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
+    # ---- Find Home speeds, per motor ----
+    def _home_params(self):
+        """The active motor's Find Home speeds (deg/s or mm/s) from the fields, else its stored/default set."""
+        from .syscfg import home_params
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        p = home_params(mt, mc.home if mc else None)
+        if hasattr(self, "home_vars"):
+            for k, v in self.home_vars.items():
+                try:
+                    p[k] = float(v.get())
+                except ValueError:
+                    pass
+        return p
+
+    def _load_home_fields(self):
+        if not hasattr(self, "home_vars"):
+            return
+        from .syscfg import home_params
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        p = home_params(mt, mc.home if mc else None)
+        self._loading_home = True
+        try:
+            for k, v in self.home_vars.items():
+                v.set("%g" % p[k])
+            u = "mm" if mt == "linear" else "deg"
+            for k, ul in self.home_unit_labels:
+                ul.configure(text=(u if k == "slow_zone" else u + "/s"))
+        finally:
+            self._loading_home = False
+
+    def _home_fields_changed(self):
+        if getattr(self, "_loading_home", False):
+            return
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None:
+            return
+        vals = {}
+        for k, v in self.home_vars.items():
+            try:
+                vals[k] = float(v.get())
+            except ValueError:
+                return
+        if vals != mc.home:
+            mc.home = vals; self._set_cfg_dirty()
+
+    def _poll_runner_progress(self, what):
+        """While a Find Home or Go Home runs, the check box shows the runner's progress, one line per motor."""
+        if not getattr(self, "_homing", False):
+            return
+        lines = []
+        for mo in (self.motors or [{"node": self._an(), "cfg": None}]):
+            p = self.runner.progress_map.get(mo["node"], "")
+            if p:
+                lab = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                lines.append((p.replace(what, "%s (%s)" % (what, lab), 1), "info"))
+        if lines:
+            self._set_check_text(lines)
+        self.after(200, lambda: self._poll_runner_progress(what))
+
+    @staticmethod
+    def _wait_enabled(m, timeout_s=6.0):
+        """True once the drive is operation-enabled and its enable sequence has finished (a 1.7 unit
+        takes a few seconds after Enable; a Find Home started inside that window was skipped or
+        had its first targets overwritten by the end of the sequence)."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if (m.status_word & D.SW_OPERATION_ENABLED) and m.enable_phase != "sdo" and m.enable_position is not None:
+                return True
+            if not m.enable_requested and not (m.status_word & D.SW_OPERATION_ENABLED):
+                return False                                   # not enabled and nobody asked
+            time.sleep(0.05)
+        return bool(m.status_word & D.SW_OPERATION_ENABLED)
+
+    def _home_all(self, what):
+        """Find Home All / Go Home All: every selected motor at once, each on its own bus in its own thread.
+        A motor still finishing its enable sequence is waited for (up to 6 s) rather than skipped."""
+        if not self.motors:
+            (self._find_center_now if what == "find" else self._go_home_now)(); return
+        ready = [mo for mo in self.motors if mo["master"].running and ((mo["master"].status_word & D.SW_OPERATION_ENABLED) or mo["master"].enable_requested)]
+        if not ready:
+            self._error("Home All", "Enable the drives first (Enable page, Enable all)"); return
+        if what == "go":
+            ready = [mo for mo in ready if self.runner._cal_valid(mo["node"])]
+            if not ready:
+                self._error("Go Home All", "No motor has a center yet - run Find Home All first"); return
+        skipped = [mo for mo in self.motors if mo not in ready]
+        for mo in skipped:
+            self.log("%s: %s skipped (not enabled%s)" % ("Find Home All" if what == "find" else "Go Home All", mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], " or no center" if what == "go" else ""))
+        self._homing = True
+        for b in (self.btn_find_home, self.btn_go_home, self.btn_find_home_all, self.btn_go_home_all):
+            b.state(["disabled"])
+        ab = threading.Event(); self._move_abort = ab; self.move_gen = None
+        name = "Find Home" if what == "find" else "Go Home"
+        self.log("%s All: %d motor(s) together" % (name, len(ready)))
+        self._set_check_text([("%s All: starting %d motor(s)" % (name, len(ready)), "info")])
+        self._poll_runner_progress(name)
+        results = {}
+        from .syscfg import home_params
+        def work(mo):
+            if not self._wait_enabled(mo["master"]):
+                results[mo["node"]] = (False, "drive is not enabled (enable sequence did not finish)"); return
+            hp = home_params(mo["master"].motor_type, mo["cfg"].home if mo.get("cfg") else None)
+            if what == "find":
+                results[mo["node"]] = self.runner.find_center(mo["node"], hp, ab)
+            else:
+                results[mo["node"]] = self.runner.home(mo["node"], {"speed": hp["center"], "tolerance": 0.5 if mo["master"].motor_type == "linear" else 1.0}, ab)
+        threads = [threading.Thread(target=work, args=(mo,), daemon=True) for mo in ready]
+        for th in threads:
+            th.start()
+        def wait():
+            for th in threads:
+                th.join()
+            def done():
+                self._homing = False; self.runner.progress_map.clear()
+                lines = []
+                for mo in ready:
+                    ok, detail = results.get(mo["node"], (False, "no result"))
+                    lab = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                    self.log("%s %s: %s - %s" % (name, lab, "PASS" if ok else "FAIL", detail))
+                    lines.append(("%s (%s): %s - %s" % (name, lab, "PASS" if ok else "FAIL", detail), "pass" if ok else "fail"))
+                self._set_check_text(lines)
+                if any(not results.get(mo["node"], (False, ""))[0] for mo in ready):
+                    self._error(name + " All", "At least one motor failed; its drive has been disabled:\n\n" + "\n".join(
+                        "%s: %s" % (mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], results.get(mo["node"], (False, "no result"))[1]) for mo in ready if not results.get(mo["node"], (False, ""))[0]))
+                self._refresh_moves(); self._update_home_buttons()
+            self.after(0, done)
+        threading.Thread(target=wait, daemon=True).start()
+
     def _go_home_now(self):
         if not self.master_ or not self.master_.running or not (self.master_.status_word & D.SW_OPERATION_ENABLED):
             self._error("Go Home", "Connect and enable the drive first"); return
-        c = self.runner.nodes.get(1)
+        c = self.runner.nodes.get(self._an())
         if c is None or c.center_rad is None:
             self._error("Go Home", "Run Find Home first"); return
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
-        self.btn_go_home.state(["disabled"])
-        self.log("Go Home: ramping to center")
+        self._homing = True
+        self.btn_go_home.state(["disabled"]); self.btn_find_home.state(["disabled"])
+        self.log("Go Home (%s): ramping to center" % self._active_label())
+        self._set_check_text([("Go Home (%s): ramping to the center" % self._active_label(), "info")])
+        self._poll_runner_progress("Go Home")
         def work():
-            ok, detail = self.runner.home(1, ({"speed": 30.0, "tolerance": 0.5} if self._linear() else {}), ab)
-            self.after(0, lambda: (self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled")), self._update_home_buttons()))
+            ok, detail = self.runner.home(self._an(), {"speed": self._home_params()["center"], "tolerance": 0.5 if self._linear() else 1.0}, ab)
+            def done():
+                self._homing = False; self.runner.progress_map.clear()
+                self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled"))
+                self._set_check_text([("Go Home (%s): %s - %s" % (self._active_label(), "PASS" if ok else "FAIL", detail), "pass" if ok else "fail")])
+                self._update_home_buttons()
+            self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
     def _update_home_buttons(self):
         """Go Home is available only once a center has been found (this session or a stored one)."""
-        have = self.runner._cal_valid(1)
+        have = self.runner._cal_valid(self._an())
         if hasattr(self, "btn_go_home"):
+            if getattr(self, "_homing", False):          # a Find Home / Go Home in progress keeps every home button greyed
+                for b in (self.btn_go_home, self.btn_find_home, self.btn_find_home_all, self.btn_go_home_all):
+                    b.state(["disabled"])
+                return
             self.btn_go_home.state(["!disabled"] if have else ["disabled"])
             self.btn_find_home.state(["!disabled"])
+            self.btn_find_home_all.state(["!disabled"])
+            any_cal = any(self.runner._cal_valid(mo["node"]) for mo in self.motors) if self.motors else have
+            self.btn_go_home_all.state(["!disabled"] if any_cal else ["disabled"])
 
     def _delete_move(self):
         mv = self.moves.get(self._edit_move_id) if self._edit_move_id else None
