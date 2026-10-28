@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.3.9.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.4.17.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -35,6 +35,17 @@ hand are picked up without restarting. Ids must match file names: `moves/m004.js
 | Kd | N·m·s per rad | N·s per m |
 | torque, feed-forward | N·m at the output | N |
 | time | seconds | seconds |
+
+The **Units** button on the header shows deg or rad on a rotary node and mm or in on a linear node; it
+changes what the operator types and reads (Move page, Limits page, Monitor plots, header readout) and
+is remembered per type. Move files are always degrees (rotary) or mm (linear) and reports are always
+degrees or mm from center, whatever the display setting.
+
+AxonDrive detects the actuator type from the names the firmware publishes (rotary fields carry
+`rad`/`radps`/`nm`, linear fields `m`/`mps`/`n`), and a move written for one type is refused on
+the other (`move L02 is for a linear actuator; node 1 is rotary`). Linear moves use mm, mm/s, N,
+N/m; the find_center / home parameters (`fast`, `slow`, `speed`, `tolerance`) are in mm and mm/s on
+a linear node. Reports use the node's units from its center.
 
 **Positions in a move are relative to the node's center**, the midpoint between the two mechanical
 end stops. The center is found by a `find_center` move (or primitive) and stored in `nodes.json`;
@@ -230,8 +241,8 @@ rather than a tracked unit leave `require_serial` false.
 | `select` | Reads the node's object dictionary, PDO layout and scales; takes it to OP; starts the 400 Hz exchange. | — |
 | `limits` | Sets AxonDrive's limits (the Limits page values). Keys are the `Limits` fields: `max_velocity_radps`, `max_effort_nm`, `max_kp`, `max_kd`, `position_window_rad`, `max_motor_current_a`, `max_spring_nm`. Omitted keys keep their current value. | any of the above |
 | `enable` | CiA 402 enable: shutdown, switch on, enable operation, in floating impedance. Waits for the encoder alignment to finish (first enable after power-up). Fails if the E-stop input is asserted or the drive does not report enabled within 4 s. | — |
-| `find_center` | Same as the `find_center` move kind without needing a move file: fast travel, slow approach near a known stop, return to center, dwell 2 s. | `fast` (deg/s, default 50), `slow` (deg/s, default 12; `speed` is accepted as `slow`), `slow_zone` (deg, default 6), `accel`, `kp`, `kd`, `timeout_s` |
-| `home` | Ramps to the node's center (0 deg) with acceleration and deceleration, settles within `tolerance`, holds there. The usual last motion step so every test ends at center. | `speed` (deg/s, default 45), `accel`, `tolerance` (deg, default 1.0), `timeout_s` (default 20), `kp`, `kd` |
+| `find_center` | Same as the `find_center` move kind without needing a move file: fast travel, slow approach near a known stop, return to center, dwell 2 s. A stop is recognised by stall: the command leading the joint by most of the spring-clamp reach with no motion for 0.25 s (or the stall current). **If both stops are not found within `timeout_s` (default 60 s rotary, 30 s linear) the drive is disabled** and the step fails. | `fast` (deg/s, default 50), `slow` (deg/s, default 12; `speed` is accepted as `slow`), `slow_zone` (deg, default 6), `accel`, `kp`, `kd`, `timeout_s` |
+| `home` | Ramps to the node's center (0 deg) with acceleration and deceleration, settles within `tolerance`, holds there. The usual last motion step so every test ends at center. **If it does not arrive within `timeout_s` the drive is disabled** and the step fails. | `speed` (deg/s, default 45), `accel`, `tolerance` (deg, default 1.0), `timeout_s` (default 20), `kp`, `kd` |
 | `move` | Runs the move `move_id`. | — |
 | `dwell` | Waits `duration_s`. The deadman keeps being fed; the joint stays wherever the last step left it. | — |
 | `hold` | Locks the joint at its current position. | `kp`, `kd` (default: last used, or 150 / 1.25) |

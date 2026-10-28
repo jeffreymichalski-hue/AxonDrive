@@ -31,6 +31,87 @@ CONNECT_TIMEOUT_S = 20.0
 BG_DARK, BG_PANEL, ACCENT, OK, BAD, WARN = "#1b1f23", "#f1f3f5", "#0b7285", "#2b8a3e", "#c92a2a", "#e8590c"
 
 
+class ActuatorView(tk.Canvas):
+    """A drawn Axon, animated from the live telemetry: a rotary (the RB430 housing, output flange and a
+    pointer on the output) or a linear stage (the PB body, rod and rod end), with the commanded target
+    as a hollow marker, the found stops as red ticks and the center as a green tick."""
+    def __init__(self, parent, **kw):
+        super().__init__(parent, width=420, height=190, bg="#f4f4f4", highlightthickness=1, highlightbackground="#bbb", **kw)
+
+    def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a, lim_neg=None, lim_pos=None):
+        """lim_neg / lim_pos: the move definition's minus/plus limits, SI relative to the center (orange)."""
+        self.delete("all")
+        W, H = max(int(self.winfo_width()), 200), max(int(self.winfo_height()), 120)
+        S = min(W / 420.0, H / 190.0)                      # everything scales with the window
+        fs = lambda base: max(7, int(base * S))            # font sizes
+        col_body, col_face, col_tgt = "#2b2b2b", "#c9c9c9", "#1a7f9a"
+        if pos is None or pos != pos:
+            self.create_text(W / 2, H / 2, text="no telemetry", fill="#888", font=("TkDefaultFont", fs(10))); return
+        if kind == "rotary":
+            cx, cy, R = W * 0.30, H / 2 + 6 * S, min(H / 2 - 18 * S, W * 0.22)
+            # the output is drawn with its center mark at 0 deg (pointing right); angles are relative to the center
+            ref = center if center is not None else 0.0
+            ang = lambda a: (a - ref)
+            # housing: the squared-off RB body behind the round output flange
+            self.create_rectangle(cx - R * 1.15, cy - R * 0.95, cx + R * 1.3, cy + R * 0.95, fill=col_body, outline="")
+            self.create_oval(cx - R, cy - R, cx + R, cy + R, fill=col_face, outline="#777", width=2)
+            self.create_oval(cx - R * 0.55, cy - R * 0.55, cx + R * 0.55, cy + R * 0.55, fill="#e2e2e2", outline="#888")
+            b = max(2, R * 0.045)
+            for i in range(12):                                       # the bolt circle
+                a = i * math.pi / 6
+                self.create_oval(cx + R * 0.8 * math.cos(a) - b, cy + R * 0.8 * math.sin(a) - b, cx + R * 0.8 * math.cos(a) + b, cy + R * 0.8 * math.sin(a) + b, fill="#555", outline="")
+            def ray(rad, r0, r1, colr, w=3):
+                self.create_line(cx + r0 * math.cos(-rad), cy + r0 * math.sin(-rad), cx + r1 * math.cos(-rad), cy + r1 * math.sin(-rad), fill=colr, width=max(1, int(w * S)))
+            if lim_neg is not None: ray(lim_neg, R * 0.9, R * 1.14, "#f28c28", 3)             # move limits (orange)
+            if lim_pos is not None: ray(lim_pos, R * 0.9, R * 1.14, "#f28c28", 3)
+            if stop_neg is not None: ray(ang(stop_neg), R * 0.9, R * 1.08, "#d33", 4)           # hard stops (red)
+            if stop_pos is not None: ray(ang(stop_pos), R * 0.9, R * 1.08, "#d33", 4)
+            ray(0.0, R * 0.9, R * 1.08, "#2a9d4b" if center is not None else "#aaa", 4)        # the center mark, at 0 deg
+            if target is not None: ray(ang(target), 0, R * 0.95, col_tgt, 2)
+            ray(ang(pos), 0, R * 0.6, "#111", 6)
+            hub = max(3, R * 0.09)
+            self.create_oval(cx - hub, cy - hub, cx + hub, cy + hub, fill="#111", outline="")
+            info_x = W - 8
+        else:
+            # linear: body on the left, rod extending to the right; stroke scaled to the drawing
+            x0, yc = W * 0.04, H / 2 + 6 * S
+            body_w, body_h = W * 0.22, 46 * S
+            collar = 18 * S
+            self.create_rectangle(x0, yc - body_h / 2, x0 + body_w, yc + body_h / 2, fill=col_body, outline="")
+            self.create_rectangle(x0 + body_w, yc - 16 * S, x0 + body_w + collar, yc + 16 * S, fill="#444", outline="")   # knurled collar
+            if stop_neg is not None and stop_pos is not None:
+                lo, hi = stop_neg, stop_pos
+            else:
+                # no stops known: range follows the motion seen so far, at least +/-10 mm around it
+                self._seen_lo = min(getattr(self, "_seen_lo", pos), pos); self._seen_hi = max(getattr(self, "_seen_hi", pos), pos)
+                mid = (self._seen_lo + self._seen_hi) / 2.0
+                half = max((self._seen_hi - self._seen_lo) / 2.0 * 1.3, 0.010)
+                lo, hi = mid - half, mid + half
+            span = max(hi - lo, 1e-6)
+            travel_px = W * 0.46
+            sx = lambda v: x0 + body_w + collar + (v - lo) / span * travel_px
+            self.create_rectangle(x0 + body_w + collar, yc - 7 * S, sx(pos), yc + 7 * S, fill="#bfbfbf", outline="#777")  # rod
+            self.create_oval(sx(pos) - 14 * S, yc - 14 * S, sx(pos) + 14 * S, yc + 14 * S, fill="#d0d0d0", outline="#666", width=max(1, int(2 * S)))  # rod end
+            self.create_oval(sx(pos) - 6 * S, yc - 6 * S, sx(pos) + 6 * S, yc + 6 * S, fill="#f4f4f4", outline="#666")
+            tick = 30 * S
+            ref = center if center is not None else pos
+            for lim in (lim_neg, lim_pos):
+                if lim is not None and lo <= ref + lim <= hi:
+                    self.create_line(sx(ref + lim), yc - tick * 1.2, sx(ref + lim), yc + tick * 1.2, fill="#f28c28", width=max(1, int(3 * S)))
+            if stop_neg is not None: self.create_line(sx(stop_neg), yc - tick, sx(stop_neg), yc + tick, fill="#d33", width=max(1, int(3 * S)))
+            if stop_pos is not None: self.create_line(sx(stop_pos), yc - tick, sx(stop_pos), yc + tick, fill="#d33", width=max(1, int(3 * S)))
+            if center is not None: self.create_line(sx(center), yc - tick, sx(center), yc + tick, fill="#2a9d4b", width=max(1, int(3 * S)))
+            if target is not None:
+                self.create_polygon(sx(target), yc - 34 * S, sx(target) - 6 * S, yc - 44 * S, sx(target) + 6 * S, yc - 44 * S, fill=col_tgt, outline="")
+            info_x = W - 8
+        rel = (pos - center) if center is not None else pos
+        self.create_text(info_x, 16 * S, anchor="ne", text="%s %s%s" % (("%+.2f" % (rel * k)), unit_name, "" if center is not None else " (abs)"), font=("TkFixedFont", fs(12), "bold"), fill="#111")
+        self.create_text(info_x, 40 * S, anchor="ne", text=("target %+.2f %s" % ((target - (center or 0.0)) * k, unit_name)) if target is not None else "", font=("TkFixedFont", fs(9)), fill=col_tgt)
+        self.create_text(info_x, H - 40 * S, anchor="ne", text="%.2f A" % current_a, font=("TkFixedFont", fs(10)), fill="#333")
+        self.create_text(info_x, H - 22 * S, anchor="ne", text="ENABLED" if enabled else "off", font=("TkDefaultFont", fs(9), "bold"), fill="#2a9d4b" if enabled else "#999")
+        self.create_text(8, 6, anchor="nw", text="simulated %s actuator   red: hard stops   orange: move limits   green: center   teal: target" % kind, font=("TkDefaultFont", fs(8)), fill="#666")
+
+
 class TimeChart(tk.Canvas):
     """Plots named signals against time from the master's 400 Hz history. One band per signal,
     auto-scaled; min/max decimation so single-cycle spikes still show."""
@@ -96,6 +177,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._init_test_support()
         from .motion import load_settings
         self.units = load_settings().get("units", "deg")
+        self.units_linear = load_settings().get("units_linear", "mm")
         self.unit_labels, self.unit_vars = [], []
         self._build()
         self.btn_mode.configure(text="Mode: %s" % self.app_mode.capitalize())
@@ -167,6 +249,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Label(top, text="AxonDrive", style="Big.TLabel").pack(side="left")
         self.btn_mode = ttk.Button(top, text="Mode: Developer", width=16, command=self._toggle_mode); self.btn_mode.pack(side="left", padx=10)
         self.btn_units = ttk.Button(top, text="Units: deg", width=11, command=self._toggle_units); self.btn_units.pack(side="left", padx=2)
+        self.btn_simwin = ttk.Button(top, text="Simulator view", width=14, command=self._open_sim_window)   # packed only with the simulator
+        self.sim_win = None
         self.lbl_state = ttk.Label(top, text="no bus", foreground=WARN)
         self.lbl_state.pack(side="left", padx=20)
         ttk.Button(top, text="E-STOP", style="Estop.TButton", command=self.estop, width=10).pack(side="right")
@@ -285,54 +369,82 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     # ---- angular units: degrees or radians for everything the operator types or reads; positions are
     #      shown relative to the node's center (0 = center) when one has been found. Internals stay rad/abs.
+    # the stored setting is "deg" or "rad" (SI vs human); a linear actuator shows the same choice as mm vs m
+    def _linear(self):
+        return bool(self.master_ is not None and getattr(self.master_, "motor_type", "rotary") == "linear")
+
+    @property
+    def unit_name(self):
+        return self.units_linear if self._linear() else self.units
+
     def _toggle_units(self):
-        self.units = "rad" if self.units == "deg" else "deg"
+        """Rotary cycles deg <-> rad, linear cycles mm <-> in; each remembered separately."""
         from .motion import save_settings
-        save_settings({"units": self.units})
-        self.btn_units.configure(text="Units: %s" % self.units)
+        if self._linear():
+            self.units_linear = "in" if self.units_linear == "mm" else "mm"
+            save_settings({"units_linear": self.units_linear})
+        else:
+            self.units = "rad" if self.units == "deg" else "deg"
+            save_settings({"units": self.units})
+        self.btn_units.configure(text="Units: %s" % self.unit_name)
         self._apply_units()
 
     def _center_rad(self):
-        c = self.runner.nodes.get(1) if hasattr(self, "runner") else None
-        return c.center_rad if (c is not None and c.center_rad is not None) else 0.0
+        if hasattr(self, "runner") and self.runner._cal_valid(1):
+            return self.runner.nodes[1].center_rad
+        return 0.0
 
-    def u_pos(self, rad):            # absolute rad -> display (from center, in units)
-        v = rad - self._center_rad()
-        return math.degrees(v) if self.units == "deg" else v
+    UNIT_K = {"deg": 180.0 / math.pi, "rad": 1.0, "mm": 1000.0, "in": 1000.0 / 25.4, "m": 1.0}
 
-    def u_pos_in(self, val):         # display -> absolute rad
-        v = math.radians(val) if self.units == "deg" else val
-        return v + self._center_rad()
+    def _k(self):                     # SI (rad | m) -> display factor
+        return self.UNIT_K[self.unit_name]
 
-    def u_ang(self, rad):            # rate / amplitude: no center offset
-        return math.degrees(rad) if self.units == "deg" else rad
+    def u_pos(self, si):             # absolute SI (rad | m) -> display (from center, in units)
+        return (si - self._center_rad()) * self._k()
+
+    def u_pos_in(self, val):         # display -> absolute SI
+        return val / self._k() + self._center_rad()
+
+    def u_ang(self, si):             # rate / amplitude: no center offset
+        return si * self._k()
 
     def u_ang_in(self, val):
-        return math.radians(val) if self.units == "deg" else val
+        return val / self._k()
 
     def _apply_units(self):
         """Relabel every unit-bearing control and rescale its current value."""
-        u = self.units
+        u = self.unit_name
         for lbl, fmt in getattr(self, "unit_labels", []):
             lbl.configure(text=fmt % {"u": u, "v": u + "/s", "a": u + "/s\u00b2"})
         prev = getattr(self, "_units_applied", "deg")
+        same_family = ({prev, u} <= {"deg", "rad"}) or ({prev, u} <= {"mm", "in", "m"})
         if prev != u:
-            k = (math.pi / 180.0) if u == "rad" else (180.0 / math.pi)
+            # rescale the values already typed: factor from the previous display unit to the new one;
+            # across actuator types (deg -> mm) the numbers are not convertible, so leave them
+            k = (self.UNIT_K[u] / self.UNIT_K[prev]) if same_family else 1.0
             for var in getattr(self, "unit_vars", []):
                 try:
                     var.set(round(float(var.get()) * k, 4))
                 except (ValueError, tk.TclError):
                     pass
         self._units_applied = u
+        if hasattr(self, "btn_units"):
+            self.btn_units.configure(text="Units: %s" % u)
+        if hasattr(self, "lim_labels"):
+            self._relabel_limits()
+        if hasattr(self, "mv_unit_labels"):
+            self._update_move_units()
+            if getattr(self, "_edit_move_id", None) in getattr(self, "moves", {}):
+                self._fields_from_move(self.moves[self._edit_move_id])
 
     ANGULAR = (("position", "rad"), ("velocity", "radps"), ("accel", "radps2"), ("position_rad", ""), ("velocity_radps", ""))
 
     def disp_kind(self, name):
         """'pos' / 'vel' / 'acc' for angular telemetry fields (and their cmd: twins), else None."""
         n = name.split(":", 1)[-1]
-        if "position" in n and ("rad" in n or n == "position_rad"):
+        if "position" in n and ("rad" in n or n == "position_rad" or "__m__fxp" in n or n.endswith("__m")):
             return "pos"
-        if "velocity" in n and "radps" in n:
+        if "velocity" in n and ("radps" in n or "mps" in n):
             return "vel"
         if "accel" in n:
             return "acc"
@@ -343,10 +455,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         k = self.disp_kind(name)
         if k is None or not isinstance(v, (int, float)) or v != v:
             return v
+        if "motor__" in name:        # motor-side quantities are angular on both actuator types
+            return math.degrees(v) if self.units == "deg" else v
         if k == "pos":
-            # joint-side positions are center-referenced; motor-side ones are just rescaled
-            if "motor__" in name:
-                return self.u_ang(v)
             return self.u_pos(v)
         return self.u_ang(v)
 
@@ -354,13 +465,33 @@ class AxonGui(TestPagesMixin, tk.Tk):
         k = self.disp_kind(name)
         if k is None:
             return name
-        return "%s [%s%s]" % (name, self.units, {"pos": " from ctr" if "motor__" not in name else "", "vel": "/s", "acc": "/s\u00b2"}[k])
+        u = self.unit_name if "motor__" not in name else self.units      # motor-side fields stay angular
+        return "%s [%s%s]" % (name, u, {"pos": " from ctr" if "motor__" not in name else "", "vel": "/s", "acc": "/s\u00b2"}[k])
 
     def _ulabel(self, parent, fmt, **kw):
         """A label whose text carries %(u)s / %(v)s / %(a)s unit placeholders, relabelled on a units change."""
-        lbl = ttk.Label(parent, text=fmt % {"u": self.units, "v": self.units + "/s", "a": self.units + "/s\u00b2"}, **kw)
+        lbl = ttk.Label(parent, text=fmt % {"u": self.unit_name, "v": self.unit_name + "/s", "a": self.unit_name + "/s\u00b2"}, **kw)
         self.unit_labels.append((lbl, fmt))
         return lbl
+
+    # ---- simulator window
+    def _open_sim_window(self):
+        """A separate, always-on-top window with the drawn actuator; opened when a simulated node is
+        selected, re-openable from the header button, closed with the bus."""
+        if self.sim_win is not None and self.sim_win.winfo_exists():
+            self.sim_win.deiconify(); self.sim_win.lift(); return
+        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True); w.minsize(300, 170)
+        w.geometry("520x260+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 150))
+        w.attributes("-topmost", True)
+        self.sim_view = ActuatorView(w); self.sim_view.pack(fill="both", expand=True)
+        ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground="#666").pack(anchor="w", padx=6, pady=(0, 4))
+        w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
+        self.sim_win = w
+
+    def _close_sim_window(self):
+        if self.sim_win is not None and self.sim_win.winfo_exists():
+            self.sim_win.destroy()
+        self.sim_win = None
 
     def _toggle_log_collapse(self):
         """Hide: the log text disappears and the page gets the whole height; the bar stays so the log
@@ -444,7 +575,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Label(row, text="Host PC (EtherCAT Master) Interface:").pack(side="left")
         self.lbl_if = ttk.Label(row, text="-", font=("TkFixedFont", 10)); self.lbl_if.pack(side="left", padx=6)
         self.var_sim = tk.BooleanVar(value=self.simulate)
-        ttk.Checkbutton(f, text="Use the built-in simulator (no hardware)", variable=self.var_sim).pack(anchor="w", pady=4)
+        srow = ttk.Frame(f); srow.pack(anchor="w", pady=4)
+        ttk.Checkbutton(srow, text="Use the built-in simulator (no hardware)", variable=self.var_sim).pack(side="left")
+        self.var_sim_type = tk.StringVar(value="rotary")
+        for t_, txt in (("rotary", "simulated rotary (3.0)"), ("linear", "simulated linear (3.0 interface)"), ("linear17", "simulated linear (1.7 interface, SDO mode)")):
+            ttk.Radiobutton(srow, text=txt, value=t_, variable=self.var_sim_type).pack(side="left", padx=8)
         brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
         self.btn_connect = ttk.Button(brow, text="Connect", style="BigGreen.TButton", command=self._open); self.btn_connect.pack(side="left")
         self.btn_rescan = ttk.Button(brow, text="Rescan", command=self._open, state="disabled"); self.btn_rescan.pack(side="left", padx=6)
@@ -501,15 +636,22 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _p_limits(self):
         f = self._panel("3  Software limits (enforced in the master every cycle)")
         self.lim_vars = {}
+        self.lim_labels = {}
         grid = ttk.Frame(f); grid.pack(anchor="w")
-        for r, (key, label, dflt) in enumerate([("max_velocity_radps", "Max |velocity| (rad/s)", 1.0), ("max_effort_nm", "Max |effort| (N m)", 5.0),
-                                                 ("max_kp", "Max Kp (N m/rad)", 200.0), ("max_kd", "Max Kd (N m s/rad)", 5.0),
-                                                 ("position_window_rad", "Position window from enable point (rad)", 6.5),
-                                                 ("max_motor_current_a", "Max |motor current| (A)", 3.0),
-                                                 ("max_spring_nm", "Max spring torque Kp x error (N m)", 8.0)]):
-            ttk.Label(grid, text=label).grid(row=r, column=0, sticky="w", pady=3)
-            v = tk.DoubleVar(value=dflt); self.lim_vars[key] = v
+        # (key, rotary label, linear label, rotary default (SI), linear default (SI), display-converted?)
+        self.LIMIT_ROWS = [("max_velocity_radps", "Max |velocity| (%(v)s)", "Max |velocity| (%(v)s)", 1.0, 0.10, True),
+                           ("max_effort_nm", "Max |effort| feed-forward (N m)", "Max |effort| feed-forward (N)", 5.0, 100.0, False),
+                           ("max_kp", "Max Kp (N m/rad)", "Max Kp (N/m)", 200.0, 50000.0, False),
+                           ("max_kd", "Max Kd (N m s/rad)", "Max Kd (N s/m)", 5.0, 1000.0, False),
+                           ("position_window_rad", "Position window from enable point (%(u)s)", "Position window from enable point (%(u)s)", 6.5, 0.20, True),
+                           ("max_motor_current_a", "Max |motor current| (A)", "Max |motor current| (A)", 3.0, 3.0, False),
+                           ("max_spring_nm", "Max spring torque Kp x error (N m)", "Max spring force Kp x error (N)", 8.0, 200.0, False)]
+        for r, (key, lab_r, lab_l, d_r, d_l, conv) in enumerate(self.LIMIT_ROWS):
+            lbl = ttk.Label(grid, text=lab_r % {"u": "deg", "v": "deg/s"}); lbl.grid(row=r, column=0, sticky="w", pady=3)
+            self.lim_labels[key] = lbl
+            v = tk.DoubleVar(value=(d_r * (180.0 / math.pi) if conv else d_r)); self.lim_vars[key] = v
             ttk.Entry(grid, textvariable=v, width=10).grid(row=r, column=1, padx=8)
+        self.lim_type_applied = "rotary"
         ttk.Button(f, text="Apply limits", command=self._apply_limits).pack(anchor="w", pady=8)
         ttk.Label(f, text="The limits are applied by AxonDrive at the EtherCAT interface.\nThe firmware has its own limits. These are intended to keep the AxonDrive testing safe.", wraplength=700, justify="left").pack(anchor="w")
         return f
@@ -520,6 +662,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(row, text="Enable", style="BigGreen.TButton", width=12, command=self._enable).pack(side="left")
         ttk.Button(row, text="Disable", style="Red.TButton", width=12, command=self._disable).pack(side="left", padx=6)
         self.btn_fault = ttk.Button(row, text="Fault reset", style="Orange.TButton", width=12, command=self._fault_reset, state="disabled"); self.btn_fault.pack(side="left", padx=6)
+        self.btn_probe = ttk.Button(row, text="Probe (SDO mode)", width=16, command=self._probe_legacy); self.btn_probe.pack(side="left", padx=(24, 0))
         self.lbl_cia = ttk.Label(f, text="state: -", font=("TkDefaultFont", 12, "bold")); self.lbl_cia.pack(anchor="w", pady=8)
         self.lbl_flags = ttk.Label(f, text="", wraplength=760); self.lbl_flags.pack(anchor="w")
         self.lbl_faults = ttk.Label(f, text="", foreground=BAD, wraplength=760); self.lbl_faults.pack(anchor="w")
@@ -591,7 +734,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(s, text="Move by +amplitude (ramp)", command=lambda: self._start_gen("ramp_rel")).grid(row=1, column=5, padx=6, pady=(6, 0))
         sw = ttk.LabelFrame(f, text="Sweep between the end stops (impedance ramp: speed-independent torque, reverses at the stops)", padding=6); sw.pack(anchor="w", fill="x", pady=6)
         self._ulabel(sw, "speed (%(v)s)").grid(row=0, column=0); self.var_sweep_v = tk.DoubleVar(value=4.5); self.unit_vars.append(self.var_sweep_v); ttk.Entry(sw, textvariable=self.var_sweep_v, width=8).grid(row=0, column=1, padx=4)
-        self.lbl_sweep_rate = ttk.Label(sw, text="= 270 deg/min"); self.lbl_sweep_rate.grid(row=0, column=2, padx=4)
+        self.lbl_sweep_rate = ttk.Label(sw, text=""); self.lbl_sweep_rate.grid(row=0, column=2, padx=4)
         ttk.Button(sw, text="Start sweep +", command=lambda: self._sweep(+1)).grid(row=0, column=3, padx=6)
         ttk.Button(sw, text="Start sweep -", command=lambda: self._sweep(-1)).grid(row=0, column=4, padx=6)
         ttk.Button(sw, text="Stop sweep", command=lambda: self._sweep(0)).grid(row=0, column=5, padx=6)
@@ -796,7 +939,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.master_:
             self.master_.stop()
         if self.var_sim.get():
-            backend = SimBackend()
+            backend = SimBackend(linear=self.var_sim_type.get().startswith("linear"), legacy=(self.var_sim_type.get() == "linear17"))
         else:
             self._refresh_adapters()
             if not self.ifname:
@@ -895,14 +1038,59 @@ class AxonGui(TestPagesMixin, tk.Tk):
         for d, lay in (("IN", self.master_.layout_in), ("OUT", self.master_.layout_out)):
             for fld in lay.fields:
                 self.tree_layout.insert("", "end", values=(d, "0x%02X" % fld.offset, fld.name, fld.bits, fld.kind, fld.fxp_group or ""))
-        self.lbl_state.configure(text="node %d in OP, cyclic running" % (pos + 1), foreground=OK)
+        self.lbl_state.configure(text="node %d in OP, cyclic running (%s)" % (pos + 1, self.master_.motor_type), foreground=OK)
+        from .master import SimBackend
+        if isinstance(self.master_.b, SimBackend):
+            if not self.btn_simwin.winfo_ismapped():
+                self.btn_simwin.pack(side="left", padx=2, after=self.btn_units)
+            self._open_sim_window()
+        else:
+            self.btn_simwin.pack_forget(); self._close_sim_window()
+        self._apply_units()
+        # the manual-targets gains follow the actuator type: 150 N m/rad, 1.25 N m s/rad on rotary; 20 kN/m, 300 N s/m on linear
+        if hasattr(self, "tv"):
+            lin = self.master_.motor_type == "linear"
+            self.tv["kp"].set(20000.0 if lin else 150.0); self.tv["kd"].set(300.0 if lin else 1.25)
+            self.var_jog.set(5.0 if lin else 10.0); self.var_amp.set(5.0); self.var_goto_v.set(10.0 if lin else 15.0)
+            self.var_sweep_v.set(10.0 if lin else 4.5); self.var_margin.set(3.0 if lin else 5.0)
+        if hasattr(self, "mv_vars"):
+            self._lock_move_type()
         self._apply_limits()
         # stay on this page so the interface tables can be read
+
+    def _limits_si(self) -> dict:
+        """Limits page entries -> SI: velocity and window are typed in the display unit."""
+        out = {}
+        for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
+            v = float(self.lim_vars[key].get())
+            out[key] = v / self._k() if conv else v
+        return out
+
+    def _relabel_limits(self):
+        """Labels and defaults follow the actuator type and the display unit."""
+        lin = self._linear()
+        u, vu = self.unit_name, self.unit_name + "/s"
+        for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
+            self.lim_labels[key].configure(text=(lab_l if lin else lab_r) % {"u": u, "v": vu})
+        want = "linear" if lin else "rotary"
+        if want != self.lim_type_applied:
+            for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
+                d = d_l if lin else d_r
+                self.lim_vars[key].set(round(d * self._k(), 4) if conv else d)
+            self.lim_type_applied = want
+            self.log("limits page loaded the %s defaults" % want)
+        else:
+            prev = getattr(self, "_lim_unit_applied", self.unit_name)
+            if prev != self.unit_name and prev in self.UNIT_K:
+                for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
+                    if conv:
+                        self.lim_vars[key].set(round(float(self.lim_vars[key].get()) * self.UNIT_K[self.unit_name] / self.UNIT_K[prev], 4))
+        self._lim_unit_applied = self.unit_name
 
     def _apply_limits(self):
         if not self.master_:
             return
-        self.master_.limits = Limits(**{k: float(v.get()) for k, v in self.lim_vars.items()})
+        self.master_.limits = Limits(**self._limits_si())
         self.log("limits: %s" % self.master_.limits)
 
     def _enable(self):
@@ -916,6 +1104,16 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.master_.targets.mode = D.MODES["OFF"]
             self.master_.disable()
             self.log("disable")
+
+    def _probe_legacy(self):
+        """Developer diagnostic for the SDO-mode profile: see master.probe_legacy_enable."""
+        m = self.master_
+        if not m or not m.running:
+            self._error("Probe", "Connect and select the node first"); return
+        if m.ctrl_profile != "sdo_mode":
+            self._error("Probe", "This node uses the PDO control word; the probe is for the SDO-mode (1.7) interface"); return
+        self.log("probe: starting (keep clear of the actuator; it ends with mode OFF)")
+        threading.Thread(target=m.probe_legacy_enable, daemon=True).start()
 
     def _fault_reset(self):
         if self.master_:
@@ -934,7 +1132,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         vals["position_rad"] = self.u_pos_in(vals["position_rad"])          # entries are in the display units, from center
         vals["velocity_radps"] = self.u_ang_in(vals["velocity_radps"])
         self.master_.set_targets(**vals)
-        self.log("targets: %s" % {k: round(v.get(), 3) for k, v in self.tv.items()} + " (%s)" % self.units)
+        self.log("targets: %s" % {k: round(v.get(), 3) for k, v in self.tv.items()} + " (%s)" % self.unit_name)
 
     def _hold_here(self):
         if not self.master_:
@@ -962,18 +1160,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 goal = p0 + a * 1.0                                    # tap: one second's worth of jog
                 self.tv["position_rad"].set(round(self.u_pos(goal), 3))
                 self._apply_targets()
-                self.log("jog tap: nudged target by %.1f %s to %.2f %s from center" % (self.u_ang(a), self.units, self.u_pos(goal), self.units))
+                self.log("jog tap: nudged target by %.1f %s to %.2f %s from center" % (self.u_ang(a), self.unit_name, self.u_pos(goal), self.unit_name))
             else:
                 self._hold_here()
                 p = m.position() or 0.0
-                self.log("jog ended after %.1f s: joint at %.2f %s from center (moved %.2f %s)" % (held, self.u_pos(p), self.units, self.u_ang(p - p0), self.units))
+                self.log("jog ended after %.1f s: joint at %.2f %s from center (moved %.2f %s)" % (held, self.u_pos(p), self.unit_name, self.u_ang(p - p0), self.unit_name))
             return
         if not (m.status_word & D.SW_OPERATION_ENABLED):
             self._error("Jog", "Enable the drive first"); return
         self.var_mode.set("ACTUATOR_IMPEDANCE")
         self._apply_targets()
         self.move_gen = ("jog", time.monotonic(), sgn * self.u_ang_in(float(self.var_jog.get())), m.position() or 0.0)
-        self.log("jog %s at %.1f %s/s - hold the button" % ("+" if sgn > 0 else "-", float(self.var_jog.get()), self.units))
+        self.log("jog %s at %.1f %s/s - hold the button" % ("+" if sgn > 0 else "-", float(self.var_jog.get()), self.unit_name))
 
     def _start_gen(self, kind):
         if not self.master_:
@@ -1008,8 +1206,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             speed = self.u_ang_in(abs(float(self.var_sweep_v.get())))
         except ValueError:
             speed = 0.0785
-        dpm = speed * 180.0 / math.pi * 60.0
-        self.lbl_sweep_rate.configure(text="= %.0f deg/min = %.4f rad/s" % (dpm, speed))
+        self.lbl_sweep_rate.configure(text="")
         self.var_mode.set("ACTUATOR_IMPEDANCE")
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
         self.tv["velocity_radps"].set(0.0)
@@ -1039,10 +1236,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.log("end-stop positions forgotten")
 
     def _limits_text(self, m):
-        lo = "%.2f %s" % (self.u_pos(m.limit_neg), self.units) if m.limit_neg is not None else "?"
-        hi = "%.2f %s" % (self.u_pos(m.limit_pos), self.units) if m.limit_pos is not None else "?"
-        span = ("%.2f %s" % (self.u_ang(m.limit_pos - m.limit_neg), self.units)) if (m.limit_pos is not None and m.limit_neg is not None) else "?"
-        return "end stops: - %s   + %s   travel %s   (reversing %.2f %s before a known stop)" % (lo, hi, span, float(self.var_margin.get()), self.units)
+        lo = "%.2f %s" % (self.u_pos(m.limit_neg), self.unit_name) if m.limit_neg is not None else "?"
+        hi = "%.2f %s" % (self.u_pos(m.limit_pos), self.unit_name) if m.limit_pos is not None else "?"
+        span = ("%.2f %s" % (self.u_ang(m.limit_pos - m.limit_neg), self.unit_name)) if (m.limit_pos is not None and m.limit_neg is not None) else "?"
+        return "end stops: - %s   + %s   travel %s   (reversing %.2f %s before a known stop)" % (lo, hi, span, float(self.var_margin.get()), self.unit_name)
 
     def _read_param(self):
         if not self.master_:
@@ -1099,7 +1296,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         t = m.telemetry
         sw = int(t.get("status_word", 0))
         st0 = int(t.get("diag__status_0__x", 0))
-        estop = bool(st0 & D.STATUS0_HARDWARE_STO_BIT)
+        estop = bool(st0 & D.STATUS0_HARDWARE_STO_BIT) if getattr(m, "ctrl_profile", "cia402_pdo") != "sdo_mode" else False
         self.lbl_estop.configure(text="ESTOP ON" if estop else "ESTOP OFF", foreground=BAD if estop else OK)
         self.lbl_estop_diag.configure(
             text="E-stop input: %s" % ("ASSERTED - the drive cannot be enabled" if estop else "CLEAR - the drive can be enabled"),
@@ -1114,13 +1311,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.lbl_faults.configure(text=txt, foreground=BAD if t.get("fault_flags") else WARN)
         # absolute sensor, center-relative, and the delta (= the center): '---' until find-center has run
         p = m.position()
-        c = self.runner.nodes.get(1) if hasattr(self, "runner") else None
+        c = self.runner.nodes.get(1) if (hasattr(self, "runner") and self.runner._cal_valid(1)) else None
+        un = self.unit_name
+        cv = lambda v: v * self._k()
         if p is None or p != p:
             self.lbl_pos.configure(text="abs ---   rel ---   delta ---")
         elif c is None or c.center_rad is None:
-            self.lbl_pos.configure(text="abs %+8.2f deg   rel ---   delta ---" % math.degrees(p))
+            self.lbl_pos.configure(text="abs %+8.2f %s   rel ---   delta ---" % (cv(p), un))
         else:
-            self.lbl_pos.configure(text="abs %+8.2f deg   rel %+8.2f deg   delta %+8.2f deg" % (math.degrees(p), math.degrees(p - c.center_rad), math.degrees(c.center_rad)))
+            self.lbl_pos.configure(text="abs %+8.2f %s   rel %+8.2f %s   delta %+8.2f %s" % (cv(p), un, cv(p - c.center_rad), un, cv(c.center_rad), un))
         if m.link_lost_at is not None:
             self.lbl_cycle.configure(text="LINK LOST %.0f s  (wkc miss %d) - telemetry stale, reconnect from step 1" % (time.monotonic() - m.link_lost_at, m.wkc_misses), foreground=BAD)
             self.lbl_state.configure(text="link lost", foreground=BAD)
@@ -1138,6 +1337,22 @@ class AxonGui(TestPagesMixin, tk.Tk):
             else:
                 st = "holding"
             self.var_mode_show.set("%s  -  %s" % (cmd_mode, st))
+        # simulator window: drawn actuator following the live position, in its own window so it stays
+        # visible while the Move or Test page is in use (simulator only)
+        if self.sim_win is not None and self.sim_win.winfo_exists() and m.cycles % 4 == 0:
+            c = self.runner.nodes.get(1) if (hasattr(self, "runner") and self.runner._cal_valid(1)) else None
+            sn, sp = (c.stop_neg_rad, c.stop_pos_rad) if c else (m.b.STOP_NEG, m.b.STOP_POS)    # the simulator knows its own stops
+            ln = lp = None
+            try:                                          # the Move page's definition limits, +/- from center
+                fk = self._file_k(m.motor_type)           # display -> file unit (deg | mm)
+                conv = (lambda v: math.radians(v)) if m.motor_type == "rotary" else (lambda v: v / 1000.0)
+                ln = -conv(float(self.mv_vars["minus_limit"].get()) * fk)
+                lp = conv(float(self.mv_vars["plus_limit"].get()) * fk)
+            except Exception:
+                pass
+            self.sim_view.draw(m.motor_type, m.position(), m.targets.position_rad if (sw & D.SW_OPERATION_ENABLED) else None,
+                               c.center_rad if c else None, sn, sp,
+                               self.unit_name, self._k(), bool(sw & D.SW_OPERATION_ENABLED), float(t.get("motor__effort__a__fxp", 0.0)), ln, lp)
         # motion generator at the GUI rate (jog / sine / step / ramp / sweep from the Move page)
         if self.move_gen and sw & D.SW_OPERATION_ENABLED:
             kind, t0, a, p0 = self.move_gen
@@ -1170,23 +1385,26 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 if travelled >= abs(dist):
                     self.move_gen = None
                     self.tv["position_rad"].set(round(self.u_pos(goal), 3))
-                    self.log("ramp done: target %.3f %s from center" % (self.u_pos(goal), self.units))
+                    self.log("ramp done: target %.3f %s from center" % (self.u_pos(goal), self.unit_name))
             if self.move_gen:
-                self.lbl_move.configure(text="%s running: target %.3f %s from center" % (kind, self.u_pos(m.targets.position_rad), self.units))
+                self.lbl_move.configure(text="%s running: target %.3f %s from center" % (kind, self.u_pos(m.targets.position_rad), self.unit_name))
         if self.step == 4 and m.cycles % 10 == 0:
             w = m.last_wire
             g = lambda k, f="%.3f": (f % w[k]) if k in w else "-"
             r = lambda k, f="%.3f": (f % t[k]) if k in t and isinstance(t[k], float) else str(t.get(k, "-"))
             deg = lambda k, src: ("%.3f" % (self.u_pos(src[k]) if "position" in k else self.u_ang(src[k]))) if k in src and isinstance(src[k], (int, float)) else "-"
-            U = self.units
-            fmt = ("SENT   mode %-3s cw 0x%04X  pos %s " + U + " from ctr  vel %s " + U + "/s  tau_ff %s Nm  Kp %s  Kd %s\n"
-                   "SEEN   mode %s  position %s " + U + " from ctr%s  velocity %s " + U + "/s  effort_des %s Nm  i_des %s A  i_act %s A  vbus %s V\n"
-                   "        error = cmd - pos = %s " + U + "  ->  Kp * error = %s Nm expected")
+            U = self.unit_name
+            EU = m.effort_unit
+            fmt = ("SENT   mode %-3s cw 0x%04X  pos %s " + U + " from ctr  vel %s " + U + "/s  tau_ff %s " + EU + "  Kp %s  Kd %s\n"
+                   "SEEN   mode %s  position %s " + U + " from ctr%s  velocity %s " + U + "/s  effort_des %s " + EU + "  i_des %s A  i_act %s A  vbus %s V\n"
+                   "        error = cmd - pos = %s " + U + "  ->  Kp * error = %s " + EU + " expected")
             self.lbl_wire.configure(text=fmt % (
-                    g("control_mode", "%d"), int(w.get("control_word", 0)), deg("cmd__actuator__position__rad", w), deg("cmd__actuator__velocity__fxp_radps", w),
+                    (g("control_mode", "%d") if m.ctrl_profile != "sdo_mode" else D.MODE_NAMES.get(m.targets.mode, "-")), int(w.get("control_word", 0)), deg("cmd__actuator__position__rad", w), deg("cmd__actuator__velocity__fxp_radps", w),
                     g("cmd__actuator__effort__fxp_nm"), g("gain__actuator_impedance_kp__fxp_nmprad", "%.1f"), g("gain__actuator_impedance_kd__fxp_nmsprad", "%.2f"),
-                    D.MODE_NAMES.get(int(t.get("slow:diag__mode", -1)), "-"), deg("position_rad", t), (" (PDO saturated, motor-derived)" if t.get("position_saturated") else ""), deg("actuator__velocity__fxp_radps", t),
-                    r("actuator__effortDes__fxp"), r("motor__effortDes__a__fxp"), r("motor__effort__a__fxp"), r("slow:bus_voltage__fxp_v", "%.1f"),
+                    (D.MODE_NAMES.get(int(t.get("slow:diag__mode", -1)), "-") if m.ctrl_profile != "sdo_mode" else "%s/%s" % (D.MODE_NAMES.get(m.sdo_mode_rb, "-"), m.FSM17.get(int(t.get("fsm_state", -1)), "?"))),
+                    deg("position_rad", t), (" (PDO saturated, motor-derived)" if t.get("position_saturated") else ""), deg("actuator__velocity__fxp_radps", t),
+                    r("actuator__effortDes__fxp"), r("motor__effortDes__a__fxp"), r("motor__effort__a__fxp"),
+                    (r("slow:bus_voltage__fxp_v", "%.1f") if m.ctrl_profile != "sdo_mode" else "?"),
                     ("%.3f" % self.u_ang(w.get("cmd__actuator__position__rad", 0) - t.get("position_rad", 0))) if "position_rad" in t else "-",
                     ("%.2f" % (w.get("gain__actuator_impedance_kp__fxp_nmprad", 0) * (w.get("cmd__actuator__position__rad", 0) - t.get("position_rad", 0)))) if "position_rad" in t else "-"))
         # monitor: dropdown of signals (sticky), live values of the selected ones, time chart from the 400 Hz history
@@ -1198,6 +1416,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _on_close(self):
         self.closing = True
+        self._close_sim_window()
         self.deenergize("application closing")
         try:
             self.destroy()
@@ -1222,11 +1441,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             t0 = time.monotonic()
             while time.monotonic() - t0 < 1.5 and m.running:
                 m.kick()
-                st0 = int(m.telemetry.get("diag__status_0__x", 0))
-                if st0 & D.STATUS0_MOTOR_DISABLED_BIT:
+                if m.motor_confirmed_off():
                     break
                 time.sleep(0.02)
-            disabled = bool(int(m.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_MOTOR_DISABLED_BIT)
+            disabled = m.motor_confirmed_off()
             print("axondrive: %s - motor %s" % (why, "de-energized (MOTOR_DISABLED confirmed)" if disabled else "disable sent, not confirmed"))
             time.sleep(0.1)                          # a few more cycles carrying the disable
         except Exception as e:

@@ -30,7 +30,12 @@ class FxpScale:
     def decode(self, raw: int) -> float:
         return raw * self.step + self.shift
 
+    def valid(self) -> bool:
+        return self.step == self.step and self.shift == self.shift and self.step > 0.0   # finite, positive step
+
     def encode(self, value: float) -> int:
+        if not self.valid() or value != value:
+            return 0
         if self.step == 0.0:
             return 0
         raw = int(round((value - self.shift) / self.step))
@@ -73,7 +78,7 @@ def _fmt(f: Field) -> str:
     return "<H" if f.kind == "u" else "<h"
 
 
-def decode_pdo(layout: PdoLayout, data: bytes, scales: Dict[str, FxpScale]) -> Dict[str, float]:
+def decode_pdo(layout: PdoLayout, data: bytes, scales: Dict[str, FxpScale], mux_ids=None) -> Dict[str, float]:
     """Return {field_name: engineering value}. Fixed-point fields are scaled; raw ints kept as *_raw too."""
     out: Dict[str, float] = {}
     for f in layout.fields:
@@ -90,7 +95,8 @@ def decode_pdo(layout: PdoLayout, data: bytes, scales: Dict[str, FxpScale]) -> D
     if mux is not None:
         mux_id = (int(mux) >> 16) & 0xFFFF
         mux_data = int(mux) & 0xFFFF
-        name = MUX_IDS.get(mux_id, "mux_%d" % mux_id)
+        table = MUX_IDS if mux_ids is None else mux_ids          # {} = channel table unknown for this interface
+        name = table.get(mux_id, "mux_%d" % mux_id)
         out["slow:" + name + "_raw"] = mux_data
         grp = fxp_group_for(name)
         if grp and grp in scales:

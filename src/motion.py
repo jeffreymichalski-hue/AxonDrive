@@ -204,6 +204,16 @@ class ActuatorModel:
     max_kd: float = 5.0
     position_window_rad: float = 6.5    # AxonDrive position window from the enable point
     bus_voltage_v: float = 32.0
+
+    @classmethod
+    def for_type(cls, motor_type: str) -> "ActuatorModel":
+        """Bench defaults per actuator type. Linear (PB320, from its identified params): 133 N/A at the
+        output (4000 N / 30 A), 218 kg reflected, 37 N Coulomb friction; kt x ratio x efficiency = N/A."""
+        if motor_type == "linear":
+            return cls(kt_nm_per_a=133.0, gear_ratio=1.0, efficiency=1.0, inertia_out_kgm2=218.0, friction_nm=37.0,
+                       max_current_a=3.0, max_spring_nm=200.0, max_velocity_radps=0.1, max_effort_nm=100.0,
+                       max_kp=50000.0, max_kd=1000.0, position_window_rad=0.2)
+        return cls()
     ke_v_per_radps: float = 0.046       # back-EMF constant (motor side)
     supply_current_a: float = 5.2
 
@@ -239,7 +249,7 @@ class MoveEstimate:
 def estimate(move: Move, model: ActuatorModel) -> MoveEstimate:
     """Trapezoidal profile for ramp/step/sweep; peak of the sine for sine. Units: the move's."""
     e = MoveEstimate()
-    kt_out = model.kt_nm_per_a * model.gear_ratio * model.efficiency
+    kt_out = model.kt_nm_per_a * model.gear_ratio * model.efficiency      # N m/A (rotary) or N/A (linear: ratio in rad/m)
     to_rad = move.to_rad
     if move.kind == "sine":
         A = to_rad(move.amplitude)
