@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.4.18"
+__version__ = "0.4.23"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -394,7 +394,7 @@ def _linear_layout(entries):
 class SimBackend(Backend):
     """A one-joint Axon stand-in: CiA 402 state machine plus a mass-spring-damper joint."""
     KT_N = 0.046 * 100.0       # Nm per A at the joint (Kt x N)
-    STOP_POS, STOP_NEG = 1.2, -1.6   # simulated end stops (rad)
+    STOP_POS, STOP_NEG = math.radians(100.0), math.radians(-100.0)   # simulated rotary end stops: +/-100 deg about 0 (200 deg travel, as the bench RB430)
     J = 0.05                   # kg m^2 reflected
     B = 0.6                    # viscous friction Nm s/rad
 
@@ -436,7 +436,7 @@ class SimBackend(Backend):
             self.KT_N = 0.046 * 4000.0      # N per A at the output (Kt x lead ratio, rad/m)
             self.J, self.B = 2.0, 50.0      # kg, N s/m
         else:
-            self.pos = 0.3
+            self.pos = 0.1
         self.vel = 0.0
         self.cur = 0.0
         self.sw = D.SW_SWITCH_ON_DISABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP

@@ -662,15 +662,47 @@ class TestPagesMixin:
                    ("ff_torque_nm", "FF torque N m", "f", 7), ("gravity_nm", "Gravity N m", "f", 7), ("gravity_zero_deg", "Gravity zero deg", "f", 7)]
     FIELDS_PER_ROW = 15
 
-    def _icon(self, name):
+    def _icon(self, name, dim=False):
+        """Button icon; the dim variant is shown while the button is disabled (a plain ttk button
+        with an image does not grey its image by itself, so a disabled Test looked enabled)."""
         if not hasattr(self, "_icons"):
             self._icons = {}
-        if name not in self._icons:
+        key = name + ("~dim" if dim else "")
+        if key not in self._icons:
             try:
-                self._icons[name] = tk.PhotoImage(file=self._asset("icon_%s.png" % name))
+                img = tk.PhotoImage(file=self._asset("icon_%s.png" % name))
+                if dim:
+                    w, h = img.width(), img.height()
+                    out = tk.PhotoImage(width=w, height=h)
+                    for yy in range(h):
+                        row = []
+                        for xx in range(w):
+                            r, g, b = img.get(xx, yy)
+                            grey = int(0.3 * r + 0.59 * g + 0.11 * b)
+                            v = 190 + grey // 4                     # washed-out grey
+                            row.append("#%02x%02x%02x" % (v, v, v))
+                        out.put("{" + " ".join(row) + "}", to=(0, yy))
+                    try:
+                        for yy in range(h):
+                            for xx in range(w):
+                                if img.transparency_get(xx, yy):
+                                    out.transparency_set(xx, yy, True)
+                    except Exception:
+                        pass
+                    img = out
+                self._icons[key] = img
             except Exception:
-                self._icons[name] = None
-        return self._icons[name]
+                self._icons[key] = None
+        return self._icons[key]
+
+    def _set_move_button(self, name, enabled: bool):
+        b = self.move_buttons.get(name)
+        if b is None:
+            return
+        b.state(["!disabled"] if enabled else ["disabled"])
+        img = self._icon(name, dim=not enabled)
+        if img is not None:
+            b.configure(image=img)
 
     def _ibutton(self, parent, icon, text, cmd, style="TButton"):
         """Icon button with the text as a tooltip-ish label underneath (keeps the row short)."""
@@ -720,6 +752,7 @@ class TestPagesMixin:
             v.trace_add("write", lambda *a: self._move_fields_changed())
             self.mv_vars[key] = v
         self.mv_vars["motor_type"].trace_add("write", lambda *a: self._update_move_units())
+        self.mv_type_widget = next((w for w in grid.winfo_children() if isinstance(w, ttk.Combobox) and str(w.cget("textvariable")) == str(self.mv_vars["motor_type"])), None)
         self._update_move_units()
         rb = ttk.LabelFrame(box, text="Check result", padding=4); rb.pack(anchor="w", fill="x", pady=(6, 2))
         self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg="#fbfbfb")
@@ -798,10 +831,25 @@ class TestPagesMixin:
         finally:
             self._loading_fields = False
         self.lbl_move_id.configure(text="id: %s" % mv.move_id)
+        if self.master_ and getattr(self.master_, "motor_type", None) and mv.motor_type != self.master_.motor_type:
+            self.log("move %s is a %s move; this node is %s" % (mv.move_id, mv.motor_type, self.master_.motor_type))
+        self._lock_move_type()
         self._move_fields_changed()
         if hasattr(self, "tree_checks"):
             self.tree_checks.delete(*self.tree_checks.get_children())
         self._update_delete_state()
+
+    def _lock_move_type(self):
+        """With a node selected, the move definition's motor type is the node's and cannot be changed;
+        a saved move of the other type is shown but will not check or run on this node."""
+        w = getattr(self, "mv_type_widget", None)
+        if w is None:
+            return
+        if self.master_ and getattr(self.master_, "motor_type", None):
+            self.mv_vars["motor_type"].set(self.master_.motor_type)
+            w.state(["disabled"])
+        else:
+            w.state(["!disabled", "readonly"])
 
     def _update_delete_state(self):
         import os
@@ -840,8 +888,7 @@ class TestPagesMixin:
             return
         self._move_checked_ok = False
         if hasattr(self, "move_buttons"):
-            self.move_buttons["save"].state(["disabled"])
-            self.move_buttons["play"].state(["disabled"])
+            self._set_move_button("save", False); self._set_move_button("play", False)
             self._set_check_text([("fields changed - press Check before Test or Save", "info")])
 
     def _check_move_fields(self, quiet=False):
@@ -879,8 +926,7 @@ class TestPagesMixin:
             all_ok = False
             self.lbl_check.configure(text=self.lbl_check.cget("text") + "\nMOVE: for a %s actuator; the connected node is %s - change 'motor type' or select the other node" % (mv.motor_type, self.master_.motor_type))
         self._move_checked_ok = all_ok
-        self.move_buttons["save"].state(["!disabled"] if all_ok else ["disabled"])
-        self.move_buttons["play"].state(["!disabled"] if all_ok else ["disabled"])
+        self._set_move_button("save", all_ok); self._set_move_button("play", all_ok)
         return mv if all_ok else None
 
     def _actuator_model(self) -> ActuatorModel:
@@ -949,6 +995,8 @@ class TestPagesMixin:
             ok, detail = self.runner.find_center(1, ({"fast": 30.0, "slow": 5.0, "slow_zone": 3.0} if self._linear() else {}), ab)
             def done():
                 self.log("Find Home %s: %s" % ("PASS" if ok else "FAIL", detail))
+                if not ok:
+                    self.log("Find Home failed: the drive has been disabled; enable it again before the next move")
                 self._refresh_moves(); self._update_home_buttons()
             self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
@@ -965,7 +1013,7 @@ class TestPagesMixin:
         self.log("Go Home: ramping to center")
         def work():
             ok, detail = self.runner.home(1, ({"speed": 30.0, "tolerance": 0.5} if self._linear() else {}), ab)
-            self.after(0, lambda: (self.log("Go Home %s: %s" % ("PASS" if ok else "FAIL", detail)), self._update_home_buttons()))
+            self.after(0, lambda: (self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled")), self._update_home_buttons()))
         threading.Thread(target=work, daemon=True).start()
 
     def _update_home_buttons(self):

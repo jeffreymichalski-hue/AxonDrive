@@ -38,56 +38,78 @@ class ActuatorView(tk.Canvas):
     def __init__(self, parent, **kw):
         super().__init__(parent, width=420, height=190, bg="#f4f4f4", highlightthickness=1, highlightbackground="#bbb", **kw)
 
-    def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a):
+    def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a, lim_neg=None, lim_pos=None):
+        """lim_neg / lim_pos: the move definition's minus/plus limits, SI relative to the center (orange)."""
         self.delete("all")
-        W, H = int(self.winfo_width() or 420), int(self.winfo_height() or 190)
+        W, H = max(int(self.winfo_width()), 200), max(int(self.winfo_height()), 120)
+        S = min(W / 420.0, H / 190.0)                      # everything scales with the window
+        fs = lambda base: max(7, int(base * S))            # font sizes
         col_body, col_face, col_tgt = "#2b2b2b", "#c9c9c9", "#1a7f9a"
         if pos is None or pos != pos:
-            self.create_text(W / 2, H / 2, text="no telemetry", fill="#888"); return
+            self.create_text(W / 2, H / 2, text="no telemetry", fill="#888", font=("TkDefaultFont", fs(10))); return
         if kind == "rotary":
-            cx, cy, R = W * 0.34, H / 2 + 6, min(H / 2 - 18, 70)
+            cx, cy, R = W * 0.30, H / 2 + 6 * S, min(H / 2 - 18 * S, W * 0.22)
+            # the output is drawn with its center mark at 0 deg (pointing right); angles are relative to the center
+            ref = center if center is not None else 0.0
+            ang = lambda a: (a - ref)
             # housing: the squared-off RB body behind the round output flange
             self.create_rectangle(cx - R * 1.15, cy - R * 0.95, cx + R * 1.3, cy + R * 0.95, fill=col_body, outline="")
             self.create_oval(cx - R, cy - R, cx + R, cy + R, fill=col_face, outline="#777", width=2)
             self.create_oval(cx - R * 0.55, cy - R * 0.55, cx + R * 0.55, cy + R * 0.55, fill="#e2e2e2", outline="#888")
+            b = max(2, R * 0.045)
             for i in range(12):                                       # the bolt circle
                 a = i * math.pi / 6
-                self.create_oval(cx + R * 0.8 * math.cos(a) - 3, cy + R * 0.8 * math.sin(a) - 3, cx + R * 0.8 * math.cos(a) + 3, cy + R * 0.8 * math.sin(a) + 3, fill="#555", outline="")
+                self.create_oval(cx + R * 0.8 * math.cos(a) - b, cy + R * 0.8 * math.sin(a) - b, cx + R * 0.8 * math.cos(a) + b, cy + R * 0.8 * math.sin(a) + b, fill="#555", outline="")
             def ray(rad, r0, r1, colr, w=3):
-                self.create_line(cx + r0 * math.cos(-rad), cy + r0 * math.sin(-rad), cx + r1 * math.cos(-rad), cy + r1 * math.sin(-rad), fill=colr, width=w)
-            if stop_neg is not None: ray(stop_neg, R * 0.9, R * 1.08, "#d33", 4)
-            if stop_pos is not None: ray(stop_pos, R * 0.9, R * 1.08, "#d33", 4)
-            if center is not None: ray(center, R * 0.9, R * 1.08, "#2a9d4b", 4)
-            if target is not None: ray(target, 0, R * 0.95, col_tgt, 2)
-            ray(pos, 0, R * 0.6, "#111", 6)
-            self.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, fill="#111", outline="")
-            info_x = W * 0.70
+                self.create_line(cx + r0 * math.cos(-rad), cy + r0 * math.sin(-rad), cx + r1 * math.cos(-rad), cy + r1 * math.sin(-rad), fill=colr, width=max(1, int(w * S)))
+            if lim_neg is not None: ray(lim_neg, R * 0.9, R * 1.14, "#f28c28", 3)             # move limits (orange)
+            if lim_pos is not None: ray(lim_pos, R * 0.9, R * 1.14, "#f28c28", 3)
+            if stop_neg is not None: ray(ang(stop_neg), R * 0.9, R * 1.08, "#d33", 4)           # hard stops (red)
+            if stop_pos is not None: ray(ang(stop_pos), R * 0.9, R * 1.08, "#d33", 4)
+            ray(0.0, R * 0.9, R * 1.08, "#2a9d4b" if center is not None else "#aaa", 4)        # the center mark, at 0 deg
+            if target is not None: ray(ang(target), 0, R * 0.95, col_tgt, 2)
+            ray(ang(pos), 0, R * 0.6, "#111", 6)
+            hub = max(3, R * 0.09)
+            self.create_oval(cx - hub, cy - hub, cx + hub, cy + hub, fill="#111", outline="")
+            info_x = W - 8
         else:
             # linear: body on the left, rod extending to the right; stroke scaled to the drawing
-            x0, yc = W * 0.06, H / 2 + 6
-            body_w, body_h = W * 0.30, 46
+            x0, yc = W * 0.04, H / 2 + 6 * S
+            body_w, body_h = W * 0.22, 46 * S
+            collar = 18 * S
             self.create_rectangle(x0, yc - body_h / 2, x0 + body_w, yc + body_h / 2, fill=col_body, outline="")
-            self.create_rectangle(x0 + body_w, yc - 16, x0 + body_w + 18, yc + 16, fill="#444", outline="")   # knurled collar
-            lo = stop_neg if stop_neg is not None else (center - 0.05 if center is not None else pos - 0.05)
-            hi = stop_pos if stop_pos is not None else (center + 0.05 if center is not None else pos + 0.05)
+            self.create_rectangle(x0 + body_w, yc - 16 * S, x0 + body_w + collar, yc + 16 * S, fill="#444", outline="")   # knurled collar
+            if stop_neg is not None and stop_pos is not None:
+                lo, hi = stop_neg, stop_pos
+            else:
+                # no stops known: range follows the motion seen so far, at least +/-10 mm around it
+                self._seen_lo = min(getattr(self, "_seen_lo", pos), pos); self._seen_hi = max(getattr(self, "_seen_hi", pos), pos)
+                mid = (self._seen_lo + self._seen_hi) / 2.0
+                half = max((self._seen_hi - self._seen_lo) / 2.0 * 1.3, 0.010)
+                lo, hi = mid - half, mid + half
             span = max(hi - lo, 1e-6)
-            travel_px = W * 0.52
-            sx = lambda v: x0 + body_w + 18 + (v - lo) / span * travel_px
-            self.create_rectangle(x0 + body_w + 18, yc - 7, sx(pos), yc + 7, fill="#bfbfbf", outline="#777")  # rod
-            self.create_oval(sx(pos) - 14, yc - 14, sx(pos) + 14, yc + 14, fill="#d0d0d0", outline="#666", width=2)  # rod end
-            self.create_oval(sx(pos) - 6, yc - 6, sx(pos) + 6, yc + 6, fill="#f4f4f4", outline="#666")
-            if stop_neg is not None: self.create_line(sx(stop_neg), yc - 30, sx(stop_neg), yc + 30, fill="#d33", width=3)
-            if stop_pos is not None: self.create_line(sx(stop_pos), yc - 30, sx(stop_pos), yc + 30, fill="#d33", width=3)
-            if center is not None: self.create_line(sx(center), yc - 30, sx(center), yc + 30, fill="#2a9d4b", width=3)
+            travel_px = W * 0.46
+            sx = lambda v: x0 + body_w + collar + (v - lo) / span * travel_px
+            self.create_rectangle(x0 + body_w + collar, yc - 7 * S, sx(pos), yc + 7 * S, fill="#bfbfbf", outline="#777")  # rod
+            self.create_oval(sx(pos) - 14 * S, yc - 14 * S, sx(pos) + 14 * S, yc + 14 * S, fill="#d0d0d0", outline="#666", width=max(1, int(2 * S)))  # rod end
+            self.create_oval(sx(pos) - 6 * S, yc - 6 * S, sx(pos) + 6 * S, yc + 6 * S, fill="#f4f4f4", outline="#666")
+            tick = 30 * S
+            ref = center if center is not None else pos
+            for lim in (lim_neg, lim_pos):
+                if lim is not None and lo <= ref + lim <= hi:
+                    self.create_line(sx(ref + lim), yc - tick * 1.2, sx(ref + lim), yc + tick * 1.2, fill="#f28c28", width=max(1, int(3 * S)))
+            if stop_neg is not None: self.create_line(sx(stop_neg), yc - tick, sx(stop_neg), yc + tick, fill="#d33", width=max(1, int(3 * S)))
+            if stop_pos is not None: self.create_line(sx(stop_pos), yc - tick, sx(stop_pos), yc + tick, fill="#d33", width=max(1, int(3 * S)))
+            if center is not None: self.create_line(sx(center), yc - tick, sx(center), yc + tick, fill="#2a9d4b", width=max(1, int(3 * S)))
             if target is not None:
-                self.create_polygon(sx(target), yc - 34, sx(target) - 6, yc - 44, sx(target) + 6, yc - 44, fill=col_tgt, outline="")
-            info_x = W * 0.72
+                self.create_polygon(sx(target), yc - 34 * S, sx(target) - 6 * S, yc - 44 * S, sx(target) + 6 * S, yc - 44 * S, fill=col_tgt, outline="")
+            info_x = W - 8
         rel = (pos - center) if center is not None else pos
-        self.create_text(info_x, 16, anchor="n", text="%s %s%s" % (("%+.2f" % (rel * k)), unit_name, "" if center is not None else " (abs)"), font=("TkFixedFont", 12, "bold"), fill="#111")
-        self.create_text(info_x, 40, anchor="n", text=("target %+.2f %s" % ((target - (center or 0.0)) * k, unit_name)) if target is not None else "", font=("TkFixedFont", 9), fill=col_tgt)
-        self.create_text(info_x, H - 40, anchor="n", text="%.2f A" % current_a, font=("TkFixedFont", 10), fill="#333")
-        self.create_text(info_x, H - 22, anchor="n", text="ENABLED" if enabled else "off", font=("TkDefaultFont", 9, "bold"), fill="#2a9d4b" if enabled else "#999")
-        self.create_text(8, 6, anchor="nw", text="simulated %s actuator" % kind, font=("TkDefaultFont", 8), fill="#666")
+        self.create_text(info_x, 16 * S, anchor="ne", text="%s %s%s" % (("%+.2f" % (rel * k)), unit_name, "" if center is not None else " (abs)"), font=("TkFixedFont", fs(12), "bold"), fill="#111")
+        self.create_text(info_x, 40 * S, anchor="ne", text=("target %+.2f %s" % ((target - (center or 0.0)) * k, unit_name)) if target is not None else "", font=("TkFixedFont", fs(9)), fill=col_tgt)
+        self.create_text(info_x, H - 40 * S, anchor="ne", text="%.2f A" % current_a, font=("TkFixedFont", fs(10)), fill="#333")
+        self.create_text(info_x, H - 22 * S, anchor="ne", text="ENABLED" if enabled else "off", font=("TkDefaultFont", fs(9), "bold"), fill="#2a9d4b" if enabled else "#999")
+        self.create_text(8, 6, anchor="nw", text="simulated %s actuator   red: hard stops   orange: move limits   green: center   teal: target" % kind, font=("TkDefaultFont", fs(8)), fill="#666")
 
 
 class TimeChart(tk.Canvas):
@@ -458,8 +480,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         selected, re-openable from the header button, closed with the bus."""
         if self.sim_win is not None and self.sim_win.winfo_exists():
             self.sim_win.deiconify(); self.sim_win.lift(); return
-        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True)
-        w.geometry("+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 460, self.winfo_rooty() + 150))
+        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True); w.minsize(300, 170)
+        w.geometry("520x260+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 150))
         w.attributes("-topmost", True)
         self.sim_view = ActuatorView(w); self.sim_view.pack(fill="both", expand=True)
         ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground="#666").pack(anchor="w", padx=6, pady=(0, 4))
@@ -1319,9 +1341,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # visible while the Move or Test page is in use (simulator only)
         if self.sim_win is not None and self.sim_win.winfo_exists() and m.cycles % 4 == 0:
             c = self.runner.nodes.get(1) if (hasattr(self, "runner") and self.runner._cal_valid(1)) else None
+            sn, sp = (c.stop_neg_rad, c.stop_pos_rad) if c else (m.b.STOP_NEG, m.b.STOP_POS)    # the simulator knows its own stops
+            ln = lp = None
+            try:                                          # the Move page's definition limits, +/- from center
+                fk = self._file_k(m.motor_type)           # display -> file unit (deg | mm)
+                conv = (lambda v: math.radians(v)) if m.motor_type == "rotary" else (lambda v: v / 1000.0)
+                ln = -conv(float(self.mv_vars["minus_limit"].get()) * fk)
+                lp = conv(float(self.mv_vars["plus_limit"].get()) * fk)
+            except Exception:
+                pass
             self.sim_view.draw(m.motor_type, m.position(), m.targets.position_rad if (sw & D.SW_OPERATION_ENABLED) else None,
-                               c.center_rad if c else None, c.stop_neg_rad if c else None, c.stop_pos_rad if c else None,
-                               self.unit_name, self._k(), bool(sw & D.SW_OPERATION_ENABLED), float(t.get("motor__effort__a__fxp", 0.0)))
+                               c.center_rad if c else None, sn, sp,
+                               self.unit_name, self._k(), bool(sw & D.SW_OPERATION_ENABLED), float(t.get("motor__effort__a__fxp", 0.0)), ln, lp)
         # motion generator at the GUI rate (jog / sine / step / ramp / sweep from the Move page)
         if self.move_gen and sw & D.SW_OPERATION_ENABLED:
             kind, t0, a, p0 = self.move_gen

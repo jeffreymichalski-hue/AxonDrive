@@ -55,13 +55,31 @@ class MotionRunner:
     def _cal(self, node: int) -> NodeCal:
         return self.nodes.setdefault(node, NodeCal(node=node))
 
+    def _unit_id(self) -> str:
+        """What identifies the connected unit for calibration purposes: the simulator is its own unit,
+        hardware is the slave's name (serial when the firmware publishes one)."""
+        m = self.get_master()
+        try:
+            from .master import SimBackend
+            if m is not None and isinstance(m.b, SimBackend):
+                return "sim-%s" % m.motor_type
+            return m.slaves[m.pos].name if (m is not None and m.slaves) else ""
+        except Exception:
+            return ""
+
     def _cal_valid(self, node: int) -> bool:
-        """A stored calibration counts only if it was taken on the same kind of actuator."""
+        """A stored calibration counts only if it was taken on the same kind of actuator and the same
+        unit (the simulator never shares a calibration with hardware)."""
         c = self.nodes.get(node)
         if c is None or c.center_rad is None:
             return False
         want = "linear" if self._is_linear() else "rotary"
-        return (c.motor_type or want) == want
+        if (c.motor_type or want) != want:
+            return False
+        uid = self._unit_id()
+        if uid and c.serial and c.serial != uid:
+            return False
+        return True
 
     def _center(self, node: int) -> float:
         c = self._cal(node)
@@ -92,7 +110,9 @@ class MotionRunner:
                 return False, m.last_error
         cal = self._cal(node)
         cal.gear_ratio = m.gear_ratio
-        cal.serial = m.slaves[pos].name
+        if cal.center_rad is None:                     # a fresh record takes this unit's identity;
+            cal.serial = self._unit_id() or m.slaves[pos].name   # a stored one keeps its own, so a mismatch is seen
+
         return True, "node %d in OP, gear ratio %.0f" % (node, m.gear_ratio)
 
     def apply_limits(self, params: Dict) -> Tuple[bool, str]:
@@ -346,6 +366,8 @@ class MotionRunner:
                 return False, lost
             if time.monotonic() - t0 > timeout:
                 break
+            if abort.is_set():
+                return False, "aborted"
             time.sleep(TICK_S)
         m.set_targets(position_rad=center, velocity_radps=0.0)
         while time.monotonic() - t0 < timeout:
@@ -359,7 +381,10 @@ class MotionRunner:
                 return True, "at center (%s) in %.1f s, holding" % (self._deg(p, node), time.monotonic() - t0)
             self._kick(m); time.sleep(TICK_S)
         p = m.position() or 0.0
-        return False, "did not reach center in %.0f s (at %s)" % (timeout, self._deg(p, node))
+        m.set_targets(position_rad=p, velocity_radps=0.0)
+        m.disable()
+        self.log("home: did not reach center in %.0f s - drive disabled" % timeout)
+        return False, "did not reach center in %.0f s (at %s) - drive disabled" % (timeout, self._deg(p, node))
 
     def find_center(self, node: int, params: Dict, abort: threading.Event, mv: Optional[Move] = None) -> Tuple[bool, str]:
         """Find both end stops by stall and store the midpoint as the node's center.
@@ -388,6 +413,13 @@ class MotionRunner:
         m.sweep_active = True
         stops = {}
         t_all = time.monotonic()
+        total_timeout = float(params.get("timeout_s", 30.0 if self._is_linear() else 60.0))   # for the whole search
+        def fail(msg):
+            m.sweep_active = False
+            m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0)
+            m.disable()
+            self.log("find_center: %s - drive disabled" % msg)
+            return False, msg + " (drive disabled)"
         try:
             for sgn in (+1.0, -1.0):
                 pos = m.position() or 0.0
@@ -409,18 +441,19 @@ class MotionRunner:
                         break
                     lost = self._drive_lost(m)
                     if lost:
-                        return False, "%s while finding the %s stop" % (lost, "+" if sgn > 0 else "-")
-                    if time.monotonic() - t0 > float(params.get("timeout_s", 60.0)):
-                        return False, "no stop found going %s in %.0f s" % ("+" if sgn > 0 else "-", time.monotonic() - t0)
+                        return fail("%s while finding the %s stop" % (lost, "+" if sgn > 0 else "-"))
+                    if time.monotonic() - t_all > total_timeout:
+                        return fail("no stop found going %s within %.0f s" % ("+" if sgn > 0 else "-", total_timeout))
                     time.sleep(TICK_S)
                 if abort.is_set():
-                    return False, "aborted"
+                    return fail("aborted")
                 m.set_targets(position_rad=stops[sgn] - sgn * self._conv(1.5 if self._is_linear() else 1.7), velocity_radps=0.0)   # back off the stop 1.5 mm / 1.7 deg
                 self._dwell(0.3, abort)
         finally:
             m.sweep_active = False
         v = v_fast
         cal = self._cal(node)
+        cal.serial = self._unit_id() or cal.serial
         cal.stop_pos_rad, cal.stop_neg_rad = stops[1.0], stops[-1.0]
         cal.center_rad = 0.5 * (stops[1.0] + stops[-1.0])
         cal.gear_ratio = m.gear_ratio
@@ -433,7 +466,9 @@ class MotionRunner:
         last = time.monotonic(); t0 = last; vc = 0.0
         while (sgn > 0 and pos < cal.center_rad) or (sgn < 0 and pos > cal.center_rad):
             if abort.is_set():
-                return False, "aborted on the way to center"
+                return fail("aborted on the way to center")
+            if time.monotonic() - t_all > total_timeout + 20.0:
+                return fail("did not reach the center within the time allowed")
             now = time.monotonic(); dt = now - last; last = now
             remaining = abs(cal.center_rad - pos)
             vc = min(v_fast, vc + accel * dt, max(math.sqrt(2 * accel * remaining), 0.05 * v_fast))   # decelerate into the center
@@ -441,8 +476,6 @@ class MotionRunner:
             pos = cal.center_rad if (sgn > 0 and pos > cal.center_rad) or (sgn < 0 and pos < cal.center_rad) else pos
             m.set_targets(position_rad=pos, velocity_radps=sgn * vc)
             self._kick(m); time.sleep(TICK_S)
-            if time.monotonic() - t0 > 60:
-                break
         m.set_targets(position_rad=cal.center_rad, velocity_radps=0.0)
         self._dwell(2.0, abort)
         here = m.position() or cal.center_rad
