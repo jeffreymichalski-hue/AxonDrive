@@ -189,6 +189,75 @@ def save_nodes(nodes: Dict[int, NodeCal]):
 
 # --------------------------------------------------------------------------- calculator
 @dataclass
+class ActuatorSpec:
+    """Published specification of an actuator part number (Apptronik datasheet values). SI throughout:
+    rotary in rad, N m; linear in m, N. `ratio` is motor rad per output rad (rotary) or motor rad per
+    output metre (linear). `travel` is the mechanical range (rad) or the working stroke (m); `travel_abs`
+    the absolute stroke where published."""
+    part: str
+    kind: str                      # "rotary" | "linear"
+    arena_pn: str = ""
+    mass_kg: float = 0.0
+    drivetrain: str = ""
+    ratio: float = 1.0
+    efficiency: float = 1.0
+    motor: str = ""
+    pole_pairs: int = 0
+    kt_nm_per_a: float = 0.0       # motor torque constant, N m per A peak (at 77.5 C)
+    no_load_speed: float = 0.0     # output, rad/s or m/s (at 43 V)
+    peak_effort: float = 0.0       # mechanical peak, N m or N
+    cont_effort: float = 0.0       # continuous rating at 35 C ambient
+    peak_current_a: float = 0.0
+    cont_current_a: float = 0.0
+    source_inertia_kgm2: float = 0.0
+    travel: float = 0.0            # range of motion (rad) or working stroke (m)
+    travel_abs: float = 0.0        # absolute stroke (m) where published, else = travel
+    thermal_limit_c: float = 130.0
+    max_winding_c: float = 155.0
+    encoder: str = ""
+    aps: str = ""
+
+    @property
+    def half_travel(self) -> float:
+        return self.travel / 2.0
+
+    @property
+    def kt_out(self) -> float:     # N m per A (rotary) or N per A (linear) at the output
+        return self.kt_nm_per_a * self.ratio * self.efficiency
+
+    @property
+    def reflected_inertia(self) -> float:   # kg m^2 (rotary) or kg (linear) at the output
+        return self.source_inertia_kgm2 * self.ratio ** 2
+
+    def units(self):
+        return ("deg", "N m") if self.kind == "rotary" else ("mm", "N")
+
+
+SPECS = {
+    "RB430": ActuatorSpec(part="RB430", kind="rotary", arena_pn="845-000097", mass_kg=1.352, drivetrain="Harmonic Drive CSG-20-80-2A-GR",
+                          ratio=80.0, efficiency=0.75, motor="Kollmorgen TBM2G 06813D", pole_pairs=10, kt_nm_per_a=0.049,
+                          no_load_speed=8.5, peak_effort=96.0, cont_effort=46.0, peak_current_a=34.6, cont_current_a=16.6,
+                          source_inertia_kgm2=5.6e-5, travel=math.radians(200.0), travel_abs=math.radians(200.0),
+                          encoder="A1333 (4096)", aps="ADMT4000"),
+    "PB320": ActuatorSpec(part="PB320", kind="linear", arena_pn="845-000096", mass_kg=1.191, drivetrain="Eichenberger FGR 10x2",
+                          ratio=3141.59, efficiency=0.85, motor="Kollmorgen TBM2G 05026D", pole_pairs=7, kt_nm_per_a=0.052,
+                          no_load_speed=0.23, peak_effort=4000.0, cont_effort=1480.0, peak_current_a=30.0, cont_current_a=11.1,
+                          source_inertia_kgm2=2.57e-5, travel=0.0691, travel_abs=0.0741,
+                          encoder="A1333 (4096)", aps="ADMT4000"),
+}
+
+
+def spec_for(actuator_type: str, motor_type: str = "rotary") -> ActuatorSpec:
+    """The spec for a firmware actuator_type string (e.g. 'RB430_02', 'PB320_03'); by family prefix, else
+    the family's default for the motor type."""
+    t = (actuator_type or "").upper()
+    for key, sp in SPECS.items():
+        if t.startswith(key):
+            return sp
+    return SPECS["RB430"] if motor_type != "linear" else SPECS["PB320"]
+
+
+@dataclass
 class ActuatorModel:
     """Numbers the calculator needs; defaults are the RB430 / Axon 6.2 bench values."""
     kt_nm_per_a: float = 0.046          # motor torque constant
@@ -204,6 +273,19 @@ class ActuatorModel:
     max_kd: float = 5.0
     position_window_rad: float = 6.5    # AxonDrive position window from the enable point
     bus_voltage_v: float = 32.0
+    spec: Optional["ActuatorSpec"] = None     # the published specification, when known
+
+    @classmethod
+    def from_spec(cls, sp: "ActuatorSpec") -> "ActuatorModel":
+        """Calculator model from the published specification; friction is not in the datasheet and
+        keeps the bench-identified value (37 N on the linear unit, 0.3 N m assumed on the rotary)."""
+        if sp.kind == "linear":
+            return cls(kt_nm_per_a=sp.kt_nm_per_a, gear_ratio=sp.ratio, efficiency=sp.efficiency, inertia_out_kgm2=sp.reflected_inertia, friction_nm=37.0,
+                       max_current_a=3.0, max_spring_nm=200.0, max_velocity_radps=0.25 * sp.no_load_speed, max_effort_nm=100.0,
+                       max_kp=50000.0, max_kd=1000.0, position_window_rad=sp.travel, spec=sp)
+        return cls(kt_nm_per_a=sp.kt_nm_per_a, gear_ratio=sp.ratio, efficiency=sp.efficiency, inertia_out_kgm2=sp.reflected_inertia, friction_nm=0.3,
+                   max_current_a=3.0, max_spring_nm=8.0, max_velocity_radps=1.0, max_effort_nm=5.0,
+                   max_kp=200.0, max_kd=5.0, position_window_rad=sp.travel, spec=sp)
 
     @classmethod
     def for_type(cls, motor_type: str) -> "ActuatorModel":
@@ -320,6 +402,16 @@ def estimate(move: Move, model: ActuatorModel) -> MoveEstimate:
     reach_rad = move.to_rad(max(move.plus_limit, move.minus_limit))
     chk("C-12", "Reach within window", "Larger of the +/- limits must fit inside the position window from the enable point (rad)", reach_rad, model.position_window_rad, reach_rad <= model.position_window_rad, "%.2f")
     chk("C-13", "Feed-forward within clamp", "Constant feed-forward alone must not exceed the effort clamp (N m)", abs(move.ff_torque_nm), model.max_effort_nm, abs(move.ff_torque_nm) <= model.max_effort_nm)
+    sp = model.spec
+    if sp is not None:
+        # the actuator's published specification: the move's limits inside the range of motion / stroke
+        # about the center, the speed under the no-load speed, the current under the peak
+        half = move.from_rad(sp.half_travel) if hasattr(move, "from_rad") else (math.degrees(sp.half_travel) if move.motor_type == "rotary" else sp.half_travel * 1000.0)
+        chk("C-14", "Limits within %s travel" % sp.part, "+/- limits inside half the specified %s (%s)" % ("range of motion" if sp.kind == "rotary" else "working stroke", move.units),
+            max(move.plus_limit, move.minus_limit), half, max(move.plus_limit, move.minus_limit) <= half + 1e-9, "%.1f")
+        chk("C-15", "Speed within %s no-load" % sp.part, "Peak output speed below the specified no-load speed (%s)" % ("rad/s" if sp.kind == "rotary" else "m/s"),
+            v, sp.no_load_speed, v <= sp.no_load_speed, "%.3f")
+        chk("C-16", "Current within %s peak" % sp.part, "Estimated peak current below the specified peak current (A)", e.peak_current_a, sp.peak_current_a, e.peak_current_a <= sp.peak_current_a)
     e.warnings = ["%s %s: %s > %s" % (c.cid, c.name, c.value, c.limit) for c in e.checks if not c.passed]
     return e
     # (legacy warnings below are unreachable)

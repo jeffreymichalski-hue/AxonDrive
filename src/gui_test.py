@@ -19,7 +19,7 @@ class TestPagesMixin:
     def _init_test_support(self):
         self.moves = Move.load_all()
         self.tests = Test.load_all()
-        self.runner = MotionRunner(lambda: self.master_, self._make_master_for_runner, self.log)
+        self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
         self.engine = TestEngine(lambda: self.master_, self.runner, self.log)
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
@@ -27,13 +27,16 @@ class TestPagesMixin:
     def _make_master_for_runner(self):
         """connect primitive: build a master with the backend chosen on the Connect page."""
         from .master import AxonMaster, PysoemBackend, SimBackend
+        if self.buses:                     # the GUI already opened the buses: the first one is node 1
+            return self.buses[0]["master"]
         if self.master_:
             try:
                 self.master_.stop()
             except Exception:
                 pass
-        backend = SimBackend(linear=self.var_sim_type.get().startswith("linear"), legacy=(self.var_sim_type.get() == "linear17")) if self.var_sim.get() else PysoemBackend(self.ifname or self._native_ethernet(self.adapters))
-        self.master_ = AxonMaster(backend, log=self.log)
+        name = self.ifname or next((n for n, v in self.if_vars.items() if v.get()), None) or self._native_ethernet(self.adapters)
+        backend = self._backend_for(name) if name else SimBackend()
+        self.master_ = AxonMaster(backend, log=self.log); self.master_.bus_name = name or "sim"
         return self.master_
 
     # ------------------------------------------------------------------ mode toggle
@@ -846,6 +849,9 @@ class TestPagesMixin:
         if w is None:
             return
         if self.master_ and getattr(self.master_, "motor_type", None):
+            if self.mv_vars["motor_type"].get() != self.master_.motor_type and getattr(self, "_edit_move_id", None) is None:
+                self._fields_from_move(self._new_move_defaults())       # an unsaved move takes the node's defaults
+                return
             self.mv_vars["motor_type"].set(self.master_.motor_type)
             w.state(["disabled"])
         else:
@@ -862,14 +868,25 @@ class TestPagesMixin:
         if mv:
             self._fields_from_move(mv)
 
+    def _new_move_defaults(self) -> Move:
+        """A fresh move for the connected actuator: limits at half the specified travel minus a margin
+        (10 deg rotary, 3 mm linear), gains and speeds suited to the type."""
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        sp = getattr(self.master_, "spec", None) if self.master_ else None
+        if sp is None:
+            from .motion import spec_for
+            sp = spec_for("", mt)
+        lin = mt == "linear"
+        half = (sp.half_travel * 1000.0 - 3.0) if lin else (math.degrees(sp.half_travel) - 10.0)
+        half = max(1.0, round(half, 1))
+        return Move(Move.next_id(self.moves), "new move", motor_type=mt, units="mm" if lin else "deg",
+                    plus_limit=half, minus_limit=half, speed=20.0 if lin else 4.5, accel=100.0 if lin else 10.0,
+                    kp=20000.0 if lin else 150.0, kd=300.0 if lin else 1.25)
+
     def _clear_move_fields(self):
         self.v_move_sel.set("")
         self._edit_move_id = None
-        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
-        self._fields_from_move(Move(Move.next_id(self.moves), "new move", motor_type=mt, units="mm" if mt == "linear" else "deg",
-                                    plus_limit=40.0 if mt == "linear" else 90.0, minus_limit=40.0 if mt == "linear" else 90.0,
-                                    speed=20.0 if mt == "linear" else 4.5, accel=100.0 if mt == "linear" else 10.0,
-                                    kp=20000.0 if mt == "linear" else 150.0, kd=300.0 if mt == "linear" else 1.25))
+        self._fields_from_move(self._new_move_defaults())
         self.lbl_move_id.configure(text="id: %s (new)" % Move.next_id(self.moves))
 
     def _set_check_text(self, lines):
@@ -931,7 +948,11 @@ class TestPagesMixin:
 
     def _actuator_model(self) -> ActuatorModel:
         mt = getattr(self.master_, "motor_type", None) or self.mv_vars["motor_type"].get() if hasattr(self, "mv_vars") else "rotary"
-        model = ActuatorModel.for_type(mt)
+        sp = getattr(self.master_, "spec", None) if self.master_ else None
+        if sp is None:
+            from .motion import spec_for
+            sp = spec_for("", mt)
+        model = ActuatorModel.from_spec(sp)
         try:   # Limits page entries (SI), even before a connection
             lv = self._limits_si()
             model.max_current_a, model.max_spring_nm, model.max_velocity_radps = lv["max_motor_current_a"], lv["max_spring_nm"], lv["max_velocity_radps"]
@@ -997,6 +1018,7 @@ class TestPagesMixin:
                 self.log("Find Home %s: %s" % ("PASS" if ok else "FAIL", detail))
                 if not ok:
                     self.log("Find Home failed: the drive has been disabled; enable it again before the next move")
+                    self._error("Find Home", detail + "\n\nThe drive has been disabled.")
                 self._refresh_moves(); self._update_home_buttons()
             self.after(0, done)
         threading.Thread(target=work, daemon=True).start()

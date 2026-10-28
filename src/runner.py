@@ -14,12 +14,26 @@ TICK_S = 0.02
 
 
 class MotionRunner:
-    def __init__(self, get_master: Callable[[], Optional[AxonMaster]], make_master: Callable[[], AxonMaster], log: Callable[[str], None]):
-        self.get_master = get_master
+    def __init__(self, get_master: Callable[..., Optional[AxonMaster]], make_master: Callable[[], AxonMaster], log: Callable[[str], None]):
+        """get_master(node=None) returns the master that owns a node (node numbers run across every
+        connected bus: node 1 is the first motor, node 2 the second, whichever NIC each is on); with
+        node None it returns the active one. Each public primitive sets self.node first, so the
+        helpers below address the right bus without every call site carrying it."""
+        self._get_master = get_master
         self.make_master = make_master          # creates (and registers) a new AxonMaster with the chosen backend
         self.log = log
         self.nodes: Dict[int, NodeCal] = load_nodes()
         self._ff_center = 0.0
+        self.node: Optional[int] = None
+
+    def get_master(self, node=None):
+        try:
+            return self._get_master(node if node is not None else self.node)
+        except TypeError:                        # a get_master that takes no argument (older callers)
+            return self._get_master()
+
+    def set_node(self, node):
+        self.node = int(node) if node is not None else None
 
     # ---- helpers ----
     def _is_linear(self) -> bool:
@@ -92,7 +106,8 @@ class MotionRunner:
 
     # ---- primitives ----
     def connect(self) -> Tuple[bool, str]:
-        m = self.get_master()
+        self.set_node(None)
+        m = self.get_master(1) or self.get_master()
         if m is None or not m.slaves:
             m = self.make_master()
             m.open_and_scan()
@@ -100,8 +115,14 @@ class MotionRunner:
         return (len(axons) > 0), "%d slave(s), %d Axon" % (len(m.slaves), len(axons))
 
     def select(self, node: int) -> Tuple[bool, str]:
+        self.set_node(node)
         m = self._m()
-        pos = node - 1
+        # on one bus node k is slave k; with several buses the GUI registers each motor's (bus, slave)
+        # and the master handed back for the node already carries its slave position
+        if getattr(m, "multi_bus", False):
+            pos = m.pos if getattr(m, "pos", None) is not None else next((s.pos for s in m.slaves if s.is_axon), 0)
+        else:
+            pos = node - 1
         if pos < 0 or pos >= len(m.slaves):
             return False, "node %d not on the bus" % node
         if not m.running:
@@ -115,14 +136,16 @@ class MotionRunner:
 
         return True, "node %d in OP, gear ratio %.0f" % (node, m.gear_ratio)
 
-    def apply_limits(self, params: Dict) -> Tuple[bool, str]:
+    def apply_limits(self, params: Dict, node=None) -> Tuple[bool, str]:
+        if node is not None: self.set_node(node)
         m = self._m()
         cur = m.limits
         vals = {k: float(params.get(k, getattr(cur, k))) for k in Limits.__dataclass_fields__}
         m.limits = Limits(**vals)
         return True, str(m.limits)
 
-    def enable(self) -> Tuple[bool, str]:
+    def enable(self, node=None) -> Tuple[bool, str]:
+        if node is not None: self.set_node(node)
         m = self._m()
         m.enable()
         t0 = time.monotonic()
@@ -139,13 +162,15 @@ class MotionRunner:
             time.sleep(TICK_S)
         return False, "enable did not complete"
 
-    def disable(self) -> Tuple[bool, str]:
+    def disable(self, node=None) -> Tuple[bool, str]:
+        if node is not None: self.set_node(node)
         m = self._m()
         m.targets.mode = D.MODES["OFF"]
         m.disable()
         return True, "disabled"
 
-    def deenergize(self, params: Dict) -> Tuple[bool, str]:
+    def deenergize(self, params: Dict, node=None) -> Tuple[bool, str]:
+        if node is not None: self.set_node(node)
         """Disable the drive (voltage off, mode OFF) and wait for the firmware to report MOTOR_DISABLED.
         Passes only on confirmation, so a test that ends with this step is known to have left the
         motor de-energized."""
@@ -162,7 +187,8 @@ class MotionRunner:
             time.sleep(TICK_S)
         return False, "disable sent but the firmware did not confirm within %.0f s" % timeout
 
-    def hold(self, kp=None, kd=None) -> Tuple[bool, str]:
+    def hold(self, kp=None, kd=None, node=None) -> Tuple[bool, str]:
+        if node is not None: self.set_node(node)
         m = self._m()
         p = m.position() or 0.0
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
@@ -171,7 +197,8 @@ class MotionRunner:
                       kp=float(kp if kp is not None else m.targets.kp or dkp), kd=float(kd if kd is not None else m.targets.kd or dkd))
         return True, "holding at %s" % self._deg(p)
 
-    def halt(self) -> Tuple[bool, str]:
+    def halt(self, node=None) -> Tuple[bool, str]:
+        if node is not None: self.set_node(node)
         m = self._m()
         m.sweep_active = False
         return self.hold()
@@ -194,6 +221,7 @@ class MotionRunner:
 
     # ---- moves ----
     def run_move(self, mv: Move, abort: threading.Event) -> Tuple[bool, str]:
+        self.set_node(mv.node)
         m = self._m()
         if not (m.status_word & D.SW_OPERATION_ENABLED):
             return False, "drive is not enabled"
@@ -334,6 +362,7 @@ class MotionRunner:
         return (not abort.is_set()), "swept %d leg(s) in %.1f s" % (legs, time.monotonic() - t0)
 
     def home(self, node: int, params: Dict, abort: threading.Event) -> Tuple[bool, str]:
+        self.set_node(node)
         """Ramp to the node's center (0 deg) with acceleration and deceleration, settle within
         `tolerance` deg (default 1.0) inside `timeout_s` (default 20), and hold there."""
         m = self._m()
@@ -387,6 +416,7 @@ class MotionRunner:
         return False, "did not reach center in %.0f s (at %s) - drive disabled" % (timeout, self._deg(p, node))
 
     def find_center(self, node: int, params: Dict, abort: threading.Event, mv: Optional[Move] = None) -> Tuple[bool, str]:
+        self.set_node(node)
         """Find both end stops by stall and store the midpoint as the node's center.
         Fast: travels at `fast` deg/s (default 45, capped by the velocity clamp) with an acceleration
         ramp, slowing to `slow` deg/s (default 12; a `speed` param is taken as `slow`) inside
@@ -423,6 +453,7 @@ class MotionRunner:
         try:
             for sgn in (+1.0, -1.0):
                 pos = m.position() or 0.0
+                start_pos = pos
                 m._stall_since, m.stalled = None, False
                 t0 = time.monotonic(); last = t0; v = 0.0
                 while not abort.is_set():
@@ -444,6 +475,10 @@ class MotionRunner:
                         return fail("%s while finding the %s stop" % (lost, "+" if sgn > 0 else "-"))
                     if time.monotonic() - t_all > total_timeout:
                         return fail("no stop found going %s within %.0f s" % ("+" if sgn > 0 else "-", total_timeout))
+                    sp = getattr(m, "spec", None)
+                    if sp is not None and abs((m.position() or pos) - start_pos) > (sp.travel_abs or sp.travel) * 1.1:
+                        return fail("travelled %s going %s without a stop - more than the %s specification allows (%s); stall detection or the specification is wrong" % (
+                            self._fmt(abs((m.position() or pos) - start_pos)).lstrip("+"), "+" if sgn > 0 else "-", sp.part, self._fmt(sp.travel_abs or sp.travel).lstrip("+")))
                     time.sleep(TICK_S)
                 if abort.is_set():
                     return fail("aborted")
@@ -452,6 +487,9 @@ class MotionRunner:
         finally:
             m.sweep_active = False
         v = v_fast
+        sp = getattr(m, "spec", None)
+        if sp is not None and (stops[1.0] - stops[-1.0]) > (sp.travel_abs or sp.travel) * 1.1:
+            return fail("found travel %s exceeds the %s specification (%s)" % (self._fmt(stops[1.0] - stops[-1.0]).lstrip("+"), sp.part, self._fmt(sp.travel_abs or sp.travel).lstrip("+")))
         cal = self._cal(node)
         cal.serial = self._unit_id() or cal.serial
         cal.stop_pos_rad, cal.stop_neg_rad = stops[1.0], stops[-1.0]

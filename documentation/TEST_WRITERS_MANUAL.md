@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.4.17.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.5.0.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -41,11 +41,30 @@ changes what the operator types and reads (Move page, Limits page, Monitor plots
 is remembered per type. Move files are always degrees (rotary) or mm (linear) and reports are always
 degrees or mm from center, whatever the display setting.
 
+## Actuator specifications
+
+AxonDrive carries the published specification of each actuator family (`src/motion.py`, `SPECS`): the
+RB430 rotary (845-000097: Harmonic Drive 80:1, Kt 0.049 N m/A, no-load 8.5 rad/s, 96 N m peak,
+34.6 A peak, 200 deg range) and the PB320 linear (845-000096: Eichenberger FGR 10x2, 3141.59 rad/m,
+Kt 0.052 N m/A, no-load 0.23 m/s, 4000 N peak, 30 A peak, 69.1 mm working / 74.1 mm absolute stroke).
+The spec is selected from the firmware's `actuator_type` string at Select and drives: the Limits page
+defaults and its upper bounds (Apply refuses a value above the no-load speed, peak effort, peak current
+or absolute travel), the calculator model, a new move's default limits (half the travel minus a
+margin), checks C-14 to C-16, and the find_center guard: a search that travels more than 110 % of the
+absolute travel without a stop, or finds a travel larger than that, fails and disables the drive.
+
 AxonDrive detects the actuator type from the names the firmware publishes (rotary fields carry
 `rad`/`radps`/`nm`, linear fields `m`/`mps`/`n`), and a move written for one type is refused on
 the other (`move L02 is for a linear actuator; node 1 is rotary`). Linear moves use mm, mm/s, N,
 N/m; the find_center / home parameters (`fast`, `slow`, `speed`, `tolerance`) are in mm and mm/s on
 a linear node. Reports use the node's units from its center.
+
+**Several buses.** With more than one NIC ticked on the Connect page, each gets its own EtherCAT
+master. The Select page lists every Axon on every bus; the ticked ones are numbered node 1, 2, 3 ...
+in list order across the buses, and each gets a tab. A move's or step's `node` is that number, so a
+test can mix motors on different NICs (and different types) freely; a `parallel` test runs each
+node's list on its own bus at the same time. The Enable page lists every selected motor with
+per-motor and all-motor Enable, Disable and Fault reset.
 
 **Positions in a move are relative to the node's center**, the midpoint between the two mechanical
 end stops. The center is found by a `find_center` move (or primitive) and stored in `nodes.json`;
@@ -169,6 +188,9 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | C-9 / C-10 | `kp` / `kd` above the Kp / Kd limit |
 | C-11 | `speed` above the velocity clamp |
 | C-12 | larger of the ± limits does not fit the position window |
+| C-14 | Limits within travel | +/- limits inside half the specified range of motion (RB430: 100 deg) or working stroke (PB320: 34.5 mm) |
+| C-15 | Speed within no-load | peak output speed below the specified no-load speed (8.5 rad/s; 0.23 m/s) |
+| C-16 | Current within peak | estimated peak current below the specified peak current (34.6 A; 30 A) |
 | C-13 | constant feed-forward above the effort clamp |
 
 ## 4. Test file

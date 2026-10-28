@@ -285,15 +285,15 @@ class TestEngine:
         if s.op == "select":
             return mo.select(s.node)
         if s.op == "limits":
-            return mo.apply_limits(s.params)
+            return mo.apply_limits(s.params, s.node)
         if s.op == "enable":
-            return mo.enable()
+            return mo.enable(s.node)
         if s.op == "disable":
-            return mo.disable()
+            return mo.disable(s.node)
         if s.op == "hold":
-            return mo.hold(s.params.get("kp"), s.params.get("kd"))
+            return mo.hold(s.params.get("kp"), s.params.get("kd"), s.node)
         if s.op == "halt":
-            return mo.halt()
+            return mo.halt(s.node)
         if s.op == "dwell":
             return mo.dwell(s.duration_s, self.abort)
         if s.op == "find_center":
@@ -301,7 +301,7 @@ class TestEngine:
         if s.op == "home":
             return mo.home(s.node, s.params, self.abort)
         if s.op == "deenergize":
-            return mo.deenergize(s.params)
+            return mo.deenergize(s.params, s.node)
         if s.op == "move":
             mv = self.moves[s.move_id]
             return mo.run_move(mv, self.abort)
