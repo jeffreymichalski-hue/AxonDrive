@@ -11,6 +11,16 @@ Primitives (op)
   move      run a saved move (move_id)                 dwell     wait duration_s
   hold      lock the joint where it is (kp/kd)         halt      stop any generator, hold
   disable   disable the drive                          find_center  sweep to both stops, store center
+  coupled_move  run a saved move on the node's coupled group (leader + mirrored followers, skew guard)
+  sync      a synchronization checkpoint (params: label, timeout_s)
+
+Synchronization across motors, two strategies
+  1  checkpoints   in a `parallel` test every node runs its own list; a `sync` step with a label is a
+                   barrier: the node waits there until every node that has a `sync` with that label
+                   has arrived (or timeout_s passes -> the step fails). The arrival spread is recorded.
+  2  one clock     in a `timed` test every step has start_s from the test start; the engine starts each
+                   at its offset, on every bus, so the nodes move to one schedule. A `sync` step there
+                   records how far from its start_s it actually began (the schedule's lateness).
 
 Every step carries `node` (ECAT node number). The master drives one node per bus today; the
 model carries the node so tests do not need to change when a second actuator arrives.
@@ -26,7 +36,7 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("connect", "select", "limits", "enable", "move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize")
+OPS = ("connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync")
 TEST_TYPES = ("sequential", "parallel", "timed")
 
 
@@ -58,6 +68,10 @@ class Step:
     def label(self) -> str:
         if self.op == "move":
             return "move %s (node %d)" % (self.move_id, self.node)
+        if self.op == "coupled_move":
+            return "coupled move %s (group of node %d)" % (self.move_id, self.node)
+        if self.op == "sync":
+            return "sync '%s' (node %d)" % (self.params.get("label", ""), self.node)
         if self.op == "dwell":
             return "dwell %.1f s" % self.duration_s
         return "%s (node %d)" % (self.op, self.node)
@@ -128,8 +142,10 @@ class Test:
         for i, s in enumerate(self.steps):
             if s.op not in OPS:
                 errs.append("step %d: unknown op %r" % (i + 1, s.op))
-            if s.op == "move" and s.move_id not in moves:
+            if s.op in ("move", "coupled_move") and s.move_id not in moves:
                 errs.append("step %d: move %r not found" % (i + 1, s.move_id))
+            if s.op == "sync" and not s.params.get("label"):
+                errs.append("step %d: sync needs a label" % (i + 1))
         return errs
 
 
@@ -149,10 +165,13 @@ class TestEngine:
     The GUI supplies `motion` - a MotionRunner that knows how to execute a Move - so the engine
     stays independent of Tk."""
 
-    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None]):
+    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
+        self.group_of = group_of                 # node -> (member nodes, skew SI) for coupled_move; None = no coupling known
+        self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
+        self._barrier_lock = threading.Lock()
         self.results: List[StepResult] = []
         self.running = False
         self.abort = threading.Event()
@@ -176,6 +195,10 @@ class TestEngine:
             return False
         self.test, self.moves = test, moves
         self.results = [StepResult(i, s.label()) for i, s in enumerate(test.steps)]
+        self._barriers = {}
+        for s in test.steps:                     # who is expected at each checkpoint: every node with a sync of that label
+            if s.op == "sync":
+                self._barriers.setdefault(s.params.get("label", ""), {"expected": set(), "arrived": {}})["expected"].add(s.node)
         self.abort.clear()
         self.running = True
         self.outcome = "running"
@@ -188,16 +211,27 @@ class TestEngine:
 
     # ---- execution ----
     def _kicker(self):
-        """Feed the master's deadman for the whole run, whatever a step is doing."""
+        """Feed every bus's deadman for the whole run, whatever a step is doing: the active master and
+        the master of every node the test names."""
+        nodes = sorted({s.node for s in self.test.steps}) if self.test else []
         while self.running:
+            seen = set()
             m = self.master_getter()
             if m is not None:
-                m.kick()
+                m.kick(); seen.add(id(m))
+            for n in nodes:
+                try:
+                    mm = self.motion.get_master(n)
+                except Exception:
+                    mm = None
+                if mm is not None and id(mm) not in seen:
+                    mm.kick(); seen.add(id(mm))
             time.sleep(0.1)
 
     def _run(self):
         t = self.test
         t0 = time.monotonic()
+        self._t0 = t0
         self.started_str = time.strftime("%Y-%m-%d %H:%M:%S")
         self.log("TEST %s '%s' (%s) started" % (t.test_id, t.name, t.type))
         threading.Thread(target=self._kicker, daemon=True).start()
@@ -305,7 +339,45 @@ class TestEngine:
         if s.op == "move":
             mv = self.moves[s.move_id]
             return mo.run_move(mv, self.abort)
+        if s.op == "coupled_move":
+            mv = self.moves[s.move_id]
+            if self.group_of is None:
+                return False, "no coupled groups are configured"
+            members, skew = self.group_of(s.node)
+            if not members or len(members) < 2:
+                return False, "node %d is not in a coupled group" % s.node
+            from dataclasses import replace
+            return mo.run_coupled_move(replace(mv, node=s.node), members, skew, self.abort)
+        if s.op == "sync":
+            return self._sync(s)
         return False, "unknown op %s" % s.op
+
+    def _sync(self, s: Step):
+        """Strategy 1 (barrier) in a parallel test; a timestamped checkpoint (strategy 2) otherwise."""
+        label = s.params.get("label", "")
+        t_now = time.monotonic() - self._t0
+        if self.test.type != "parallel":
+            late = t_now - s.start_s if self.test.type == "timed" else 0.0
+            return True, "checkpoint '%s' at %.3f s%s" % (label, t_now, (" (%.3f s after its start_s)" % late) if self.test.type == "timed" else "")
+        b = self._barriers.get(label)
+        if not b:
+            return False, "unknown sync label %r" % label
+        with self._barrier_lock:
+            b["arrived"][s.node] = t_now
+        timeout = float(s.params.get("timeout_s", 30.0))
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if self.abort.is_set():
+                return False, "aborted at sync '%s'" % label
+            with self._barrier_lock:
+                if b["expected"] <= set(b["arrived"]):
+                    ts = [b["arrived"][n] for n in b["expected"]]
+                    return True, "sync '%s': %d node(s) met, spread %.3f s (node %d first at %.3f s)" % (
+                        label, len(ts), max(ts) - min(ts), min(b["arrived"], key=b["arrived"].get), min(ts))
+            time.sleep(0.005)
+        with self._barrier_lock:
+            missing = sorted(b["expected"] - set(b["arrived"]))
+        return False, "sync '%s': node(s) %s did not arrive within %.1f s" % (label, ", ".join(str(n) for n in missing), timeout)
 
     def _write_result(self, t: Test, t0: float):
         stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))

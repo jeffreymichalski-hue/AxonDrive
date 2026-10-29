@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.6.17"
+__version__ = "0.7.1"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -163,13 +163,15 @@ class PysoemBackend(Backend):
         """Read a VISIBLE_STRING service (the firmware declares them 512 bits = 64 bytes).
         Tries the declared size, then lets SOEM size the transfer; failures are kept in sdo_errors."""
         last = None
-        for sz in (size, 0):
-            try:
-                raw = self.master.slaves[pos].sdo_read(index, sub, sz)
-                return bytes(raw).split(b"\0", 1)[0].decode(errors="replace").strip()
-            except Exception as e:
-                last = e
-        self.sdo_errors.append("0x%04X:%02X %s" % (index, sub, last))
+        for attempt in range(3):                      # the first mailbox exchange right after the scan fails now and then on 1.7 firmware
+            for sz in (size, 0):
+                try:
+                    raw = self.master.slaves[pos].sdo_read(index, sub, sz)
+                    return bytes(raw).split(b"\0", 1)[0].decode(errors="replace").strip()
+                except Exception as e:
+                    last = e
+            time.sleep(0.05 * (attempt + 1))
+        self.sdo_errors.append("0x%04X:%02X %s (after 3 attempts)" % (index, sub, last))
         return ""
 
     @staticmethod
@@ -1065,9 +1067,24 @@ class AxonMaster:
                     self.enable_requested = False; self.enable_phase = ""
                     return
                 self.log("enable: faults cleared (fsm_state %s, faults 0x%04X)" % (self.FSM17.get(fsm(), fsm()), int(self.telemetry.get("diag__faults__x", 0))))
-            self.write_service("mode", 0); self._sdo_apply()          # the legacy acknowledgement
-            self._sdo_wait(lambda: fsm() == 1, 0.5)
-            self._sdo_set_mode(self.targets.mode, "enable: floating impedance")
+            # the handshake, retried: on the bench the first attempt after power-up often leaves the FSM in
+            # 'init' or 'idle' (the OFF acknowledgement lands before the firmware is ready for it) and only a
+            # second Enable ran; so OFF+apply -> wait idle -> mode+apply -> wait running, up to three times
+            for attempt in range(1, 4):
+                self.write_service("mode", 0); self._sdo_apply()          # the legacy acknowledgement
+                if not self._sdo_wait(lambda: fsm() == 1, 1.5):
+                    self.log("enable: attempt %d - fsm_state %s after OFF, expected idle; %s" % (
+                        attempt, self.FSM17.get(fsm(), fsm()), "retrying" if attempt < 3 else "giving up"))
+                    if fsm() == 0:                                             # init: nudge the parameter path
+                        self.write_service("parameters_updated", 1)
+                    time.sleep(0.4)
+                    continue
+                self._sdo_set_mode(self.targets.mode, "enable: floating impedance (attempt %d)" % attempt)
+                if self._sdo_wait(lambda: fsm() == 2, 1.5):
+                    break
+                self.log("enable: attempt %d - fsm_state %s after the mode write, expected running; %s" % (
+                    attempt, self.FSM17.get(fsm(), fsm()), "retrying" if attempt < 3 else "giving up"))
+                time.sleep(0.4)
         except Exception as e:
             self.log("enable sequence failed: %s" % e)
             self.enable_requested = False; self.enable_phase = ""
@@ -1288,7 +1305,7 @@ class AxonMaster:
                     self.targets.position_rad = self.enable_position
                     self.log("operation enabled (SDO mode) at %.3f %s" % (self.enable_position, self.pos_unit))
                     self.log("joint is floating (impedance, Kp = Kd = 0); apply targets or Hold here to close the loop")
-                elif time.monotonic() - self.enable_phase_t > 5.0:
+                elif time.monotonic() - self.enable_phase_t > 12.0:
                     self.enable_requested = False
                     self.enable_phase = ""
                     self.last_error = "enable timed out (SDO mode): mode reads %s, fsm_state %s, faults [%s]" % (

@@ -48,9 +48,13 @@ class MotorCfg:
     moves: Dict[str, Dict] = field(default_factory=dict)          # per move kind: Move page settings, file units
     home: Dict[str, float] = field(default_factory=dict)          # Find Home speeds: fast, slow, slow_zone, center (deg/s or mm/s)
     travel: Dict[str, float] = field(default_factory=dict)        # override of the specification stroke for this unit: working, absolute (deg or mm)
+    group: str = ""                                               # coupled group letter ("" = not coupled); members move together
 
     def label(self) -> str:
         return self.name or self.id
+
+
+COUPLING_DEFAULT_SKEW = {"linear": 1.0, "rotary": 2.0}       # mm / deg: how far two coupled motors may differ
 
 
 @dataclass
@@ -58,6 +62,30 @@ class SystemConfig:
     motors: List[MotorCfg] = field(default_factory=list)
     path: str = ""                            # set when saved or loaded; "" = unsaved discovery defaults
     dirty: bool = False
+    couplings: Dict[str, Dict] = field(default_factory=dict)   # group letter -> {"skew": float (mm or deg)}
+
+    # ---- coupled groups ----
+    def group_members(self, group: str) -> List[int]:
+        """Indexes (0-based, discovery order) of the motors in a group."""
+        return [i for i, m in enumerate(self.motors) if group and m.group == group]
+
+    def group_skew(self, group: str) -> float:
+        mt = next((m.type for m in self.motors if m.group == group), "linear")
+        return float(self.couplings.get(group, {}).get("skew", COUPLING_DEFAULT_SKEW.get(mt, 1.0)))
+
+    def set_group(self, i: int, group: str) -> Optional[str]:
+        """Put motor i in a group (or none); returns an error when the group's type would be mixed."""
+        mc = self.motor(i)
+        if mc is None:
+            return "no such motor"
+        if group:
+            others = [self.motors[j] for j in self.group_members(group) if j != i]
+            if any(o.type != mc.type for o in others):
+                return "group %s holds %s actuators; %s is %s - a coupled group must be one type" % (group, others[0].type, mc.label(), mc.type)
+            self.couplings.setdefault(group, {"skew": COUPLING_DEFAULT_SKEW.get(mc.type, 1.0)})
+        mc.group = group
+        self.dirty = True
+        return None
 
     # ---- discovery ----
     @classmethod
@@ -92,7 +120,7 @@ class SystemConfig:
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
-        data = {"version": 1, "motors": [asdict(m) for m in self.motors]}
+        data = {"version": 1, "motors": [asdict(m) for m in self.motors], "couplings": self.couplings}
         tmp = p + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f, indent=2)
@@ -108,7 +136,9 @@ class SystemConfig:
         for m in data.get("motors", []):
             cfg.motors.append(MotorCfg(id=m.get("id", ""), type=m.get("type", "rotary"), part=m.get("part", ""),
                                        name=m.get("name", "") or m.get("id", ""), limits=dict(m.get("limits", {})),
-                                       moves={k: dict(v) for k, v in m.get("moves", {}).items()}, home=dict(m.get("home", {})), travel=dict(m.get("travel", {}))))
+                                       moves={k: dict(v) for k, v in m.get("moves", {}).items()}, home=dict(m.get("home", {})), travel=dict(m.get("travel", {})),
+                                       group=str(m.get("group", "") or "")))
+        cfg.couplings = {k: dict(v) for k, v in data.get("couplings", {}).items()}
         return cfg
 
     def adopt(self, other: "SystemConfig"):
@@ -119,6 +149,8 @@ class SystemConfig:
             mine.moves = {k: dict(v) for k, v in theirs.moves.items()}
             mine.home = dict(theirs.home)
             mine.travel = dict(theirs.travel)
+            mine.group = theirs.group
+        self.couplings = {k: dict(v) for k, v in other.couplings.items()}
         self.path = other.path
         self.dirty = False
 

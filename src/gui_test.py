@@ -20,7 +20,7 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node)
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
 
@@ -400,8 +400,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize")   # no start, no duration
-    PALETTE_ORDER = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize")
+    ACTIONS = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move")   # no duration of their own
+    PALETTE_ORDER = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -430,9 +430,11 @@ class TestPagesMixin:
         lb_pal = tk.Listbox(pal, width=46, height=26, font=("TkFixedFont", 10), activestyle="none", exportselection=False)
         sb_pal = ttk.Scrollbar(pal, orient="vertical", command=lb_pal.yview); lb_pal.configure(yscrollcommand=sb_pal.set)
         sb_pal.pack(side="right", fill="y"); lb_pal.pack(side="left", fill="both", expand=True)
-        pal_items = [("action", op, op) for op in self.PALETTE_ORDER]
+        pal_items = [("action", op, op) for op in self.PALETTE_ORDER if op != "coupled_move"]
         for mid, mv in self.moves.items():
             pal_items.append(("move", mid, "move  %s  %s  [%s]" % (mid, mv.name, mv.kind)))
+        for mid, mv in self.moves.items():
+            pal_items.append(("cmove", mid, "coupled move  %s  %s  [%s]" % (mid, mv.name, mv.kind)))
         for kind_, key, label in pal_items:
             lb_pal.insert("end", ("  " if kind_ == "action" else "") + label)
         mid_ = ttk.Frame(body); mid_.pack(side="left", fill="y", padx=6)
@@ -513,14 +515,16 @@ class TestPagesMixin:
                     return float(var.get())
                 except (ValueError, TypeError):
                     return default
-            s = Step("move" if kind_ == "move" else key, node=node, move_id=key if kind_ == "move" else "")
+            s = Step({"move": "move", "cmove": "coupled_move"}.get(kind_, key), node=node, move_id=key if kind_ in ("move", "cmove") else "")
+            if s.op == "sync":
+                s.params = {"label": v_sync.get().strip() or "A", "timeout_s": 30.0}
             if s.op == "dwell":
                 s.duration_s = num(v_dur, 2.0) if v_dur.get() not in ("", "-") else 2.0
             if s.op == "limits":
                 s.params = {"position_window_rad": 6.5}
             if s.op == "find_center":
                 s.params = {"fast": 45.0, "slow": 12.0, "slow_zone": 10.0}
-            if v_type.get() == "timed" and s.op not in self.ACTIONS:
+            if v_type.get() == "timed" and (s.op not in self.ACTIONS or s.op == "sync"):
                 s.start_s = num(v_start, 0.0)
             idx = len(steps) if at is None else at
             steps.insert(idx, s); redraw(tv, idx)
@@ -550,7 +554,8 @@ class TestPagesMixin:
         ttk.Label(fld, text="node").grid(row=0, column=0); v_node = tk.StringVar(value="1"); e_node = ttk.Entry(fld, textvariable=v_node, width=5); e_node.grid(row=0, column=1, padx=4)
         ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
         ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
-        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=7, padx=12)
+        ttk.Label(fld, text="sync label").grid(row=0, column=6, padx=(10, 0)); v_sync = tk.StringVar(value="A"); e_sync = ttk.Entry(fld, textvariable=v_sync, width=6); e_sync.grid(row=0, column=7, padx=4)
+        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=9, padx=12)
         self.lbl_node_map = ttk.Label(fld, text="", foreground="#666"); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
         self._refresh_node_choices()
         def apply_fields():
@@ -563,12 +568,14 @@ class TestPagesMixin:
                     s.node = int(v_node.get() or s.node)
                 if s.op == "dwell":
                     s.duration_s = float(v_dur.get() or s.duration_s)
-                if v_type.get() == "timed" and s.op not in self.ACTIONS:
+                if s.op == "sync":
+                    s.params = {"label": v_sync.get().strip() or "A", "timeout_s": float(s.params.get("timeout_s", 30.0))}
+                if v_type.get() == "timed" and (s.op not in self.ACTIONS or s.op == "sync"):
                     s.start_s = float(v_start.get() or 0.0)
             except ValueError as e:
                 self._error("Step", "bad number: %s" % e); return
             redraw(tv, i)
-        ttk.Button(fld, text="Apply to step", command=apply_fields).grid(row=0, column=6, padx=10)
+        ttk.Button(fld, text="Apply to step", command=apply_fields).grid(row=0, column=8, padx=10)
         def show_fields(tv):
             i = selected_index(tv)
             if i is None:
@@ -579,7 +586,12 @@ class TestPagesMixin:
             e_start.state(["!disabled"] if (v_type.get() == "timed" and not is_action) else ["disabled"])
             e_dur.state(["!disabled"] if s.op == "dwell" else ["disabled"])
             e_node.state(["disabled"] if v_type.get() == "parallel" else ["!disabled"])
-            lbl_hint.configure(text={"dwell": "a dwell always has a duration", "move": "a move's duration is its timeout (edit the move)"}.get(s.op, "actions have no start time or duration"))
+            v_sync.set(s.params.get("label", "A") if s.op == "sync" else v_sync.get())
+            e_sync.state(["!disabled"] if s.op == "sync" else ["disabled"])
+            e_start.state(["!disabled"] if (v_type.get() == "timed" and (not is_action or s.op == "sync")) else ["disabled"])
+            lbl_hint.configure(text={"dwell": "a dwell always has a duration", "move": "a move's duration is its timeout (edit the move)",
+                                     "sync": "parallel: a barrier every node with this label waits at; timed: a timestamped checkpoint",
+                                     "coupled_move": "runs the move on the node's coupled group with the skew guard"}.get(s.op, "actions have no start time or duration"))
 
         # ---- parallel: one tab per actuator
         pr = ttk.Frame(lists); pr.pack(fill="x", pady=(6, 0))
@@ -916,6 +928,17 @@ class TestPagesMixin:
                 if hasattr(mv, key):
                     setattr(mv, key, val)
         return mv
+
+    def _group_of_node(self, node):
+        """(member nodes, skew SI) of the coupled group that holds this node; ([], 0) when none."""
+        mo = next((x for x in self.motors if x["node"] == int(node)), None)
+        mc = mo.get("cfg") if mo else None
+        if not mc or not mc.group:
+            return [], 0.0
+        idxs = self.syscfg.group_members(mc.group)
+        members = [self.motors[i]["node"] for i in idxs if i < len(self.motors)]
+        skew = self.syscfg.group_skew(mc.group) / (1000.0 if mc.type == "linear" else 180.0 / math.pi)
+        return members, skew
 
     def _editing_saved(self) -> bool:
         """True while a move that exists on disk is loaded in the fields (a new, unsaved move is not)."""

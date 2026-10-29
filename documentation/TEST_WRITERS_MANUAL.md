@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.6.4.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.7.0.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -59,6 +59,11 @@ the other (`move L02 is for a linear actuator; node 1 is rotary`). Linear moves 
 N/m; the find_center / home parameters (`fast`, `slow`, `speed`, `tolerance`) are in mm and mm/s on
 a linear node. Reports use the node's units from its center.
 
+**All motors, mixed view.** On the Move page the All motors box runs every manual move (jog, sine,
+step, ramp, sweep) on every enabled motor at once, the other motors moving the same percentage of
+their travel as the active one. On the Monitor page the last tab, All motors, overlays the selected
+signals from every motor, one band per motor and signal, each on its own bus clock.
+
 **Several buses.** With more than one NIC ticked on the Connect page, each gets its own EtherCAT
 master. The Select page lists every Axon on every bus; the ticked ones are numbered node 1, 2, 3 ...
 in list order across the buses, and each gets a tab. A move's or step's `node` is that number, so a
@@ -79,6 +84,33 @@ config writes back to the loaded file, or asks for a name under `systems/` for a
 `templates/systemcfg.json` is the blank, read-only template and is never written to. The Limits and Move pages have one tab per motor; the showing tab
 is the motor the values belong to. Any change enables Save System Config, which checks the Move page
 values first and lists what fails rather than storing a bad setting.
+
+**Coupled motors.** Motors that are mechanically linked are put in a coupled group on the Select
+page (click the COUPLED column: A, B, C; a group is one actuator type) and the group is saved in the
+system configuration with a skew limit (Limits page, mm or deg). A group's members always move
+together on the Move page's manual moves, and a `coupled_move` test step runs a saved move on the
+whole group: the step's node is the leader, the others mirror its targets every 5 ms relative to
+their own starting positions. Once every member is enabled the group is *armed*; from then on a
+member that leaves operation-enabled (fault, Disable, E-stop, link lost) takes the rest down with
+it, and a drift between members beyond the skew limit disables them all - in a test the step fails
+with the reason, on the bench a dialog says which two drifted and by how much.
+
+**Multi-motor tests and synchronization.** Steps address motors by node number across the buses.
+Two strategies keep motors in step:
+
+1. *Checkpoints (barriers)* in a `parallel` test. Each node has its own list; a `sync` step with a
+   label is a barrier: the node waits there until every node that has a `sync` with that label has
+   arrived, then all leave together (the report records the spread and who arrived first). A node
+   that never arrives fails the step after `timeout_s`. Use this when the motors run different
+   sequences but must meet at known points - "both at home before the lift", "lift done before the
+   reach".
+2. *One clock* in a `timed` test. Every step has `start_s` from the test start and the engine starts
+   it at that offset on its bus, so the motors follow one schedule; a `sync` step there is a
+   timestamped checkpoint and records how late it actually started. Use this when the motion is a
+   choreography - a step on one motor 0.5 s into a sine on another.
+
+The engine feeds every bus's deadman for the whole run, and the per-step results carry each node's
+start and end times so the two strategies can be checked from the report.
 
 **Positions in a move are relative to the node's center**, the midpoint between the two mechanical
 end stops. The center is found by a `find_center` move (or primitive) and stored in `nodes.json`;

@@ -289,6 +289,69 @@ class MotionRunner:
             return self._sweep(mv, lo, hi, abort)
         return False, "unsupported kind %s" % mv.kind
 
+    def run_coupled_move(self, mv: Move, nodes, skew_si: float, abort: threading.Event) -> Tuple[bool, str]:
+        """A move on a coupled group: the leader (mv.node) runs the move; a mirror thread copies the
+        leader's targets, relative to each motor's start, onto the followers every 5 ms, so the
+        members track within a cycle or two of each other. The guard disables every member and
+        fails the move if any two drift apart by more than skew_si (SI) from their starting
+        difference, if a member leaves operation-enabled, or if a link is lost."""
+        nodes = [int(n) for n in nodes]
+        if mv.node not in nodes:
+            nodes = [mv.node] + nodes
+        masters = [(n, self.get_master(n)) for n in nodes]
+        if any(m is None or not m.running for _, m in masters):
+            return False, "a coupled motor is not running"
+        if any(not (m.status_word & D.SW_OPERATION_ENABLED) for _, m in masters):
+            return False, "a coupled motor is not enabled: %s" % ", ".join("node %d" % n for n, m in masters if not (m.status_word & D.SW_OPERATION_ENABLED))
+        lead = masters[0][1]
+        base = {n: (m.position() or 0.0) for n, m in masters}
+        breach = {"why": ""}
+        stop = threading.Event()
+
+        def mirror():
+            while not stop.is_set():
+                t = lead.targets
+                lp = lead.position()
+                for n, m in masters[1:]:
+                    m.set_targets(position_rad=t.position_rad - base[lead_node] + base[n], velocity_radps=t.velocity_radps,
+                                  kp=t.kp, kd=t.kd, effort_nm=t.effort_nm)
+                    self._kick(m)                                   # the followers' deadmen are fed here
+                # the guard
+                for n, m in masters:
+                    if not (m.status_word & D.SW_OPERATION_ENABLED) or m.link_lost_at is not None:
+                        breach["why"] = "node %d %s" % (n, "link lost" if m.link_lost_at is not None else "left operation-enabled: faults [%s]" % m.telemetry.get("fault_flags", ""))
+                        break
+                if not breach["why"] and lp is not None:
+                    for n, m in masters[1:]:
+                        p = m.position()
+                        if p is None:
+                            continue
+                        d = (p - base[n]) - (lp - base[lead_node])
+                        if abs(d) > skew_si:
+                            breach["why"] = "skew %s between node %d and node %d exceeds the coupling limit %s" % (self._fmt(abs(d)).lstrip("+"), lead_node, n, self._fmt(skew_si).lstrip("+"))
+                            break
+                if breach["why"]:
+                    for n, m in masters:
+                        try:
+                            m.targets.mode = D.MODES["OFF"]; m.disable()
+                        except Exception:
+                            pass
+                    self.log("coupled move %s: %s - every member disabled" % (mv.move_id, breach["why"]))
+                    abort.set(); stop.set(); return
+                time.sleep(0.005)
+        lead_node = masters[0][0]
+        for n, m in masters[1:]:
+            m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+            m.set_targets(kp=mv.kp, kd=mv.kd, effort_nm=0.0, velocity_radps=0.0, position_rad=base[n])
+        th = threading.Thread(target=mirror, daemon=True); th.start()
+        try:
+            ok, detail = self.run_move(mv, abort)
+        finally:
+            stop.set(); th.join(1.0)
+        if breach["why"]:
+            return False, breach["why"]
+        return ok, "coupled %s: %s" % (", ".join("node %d" % n for n in nodes), detail)
+
     def dwell(self, s, abort):
         return self._dwell(s, abort)
 
