@@ -129,11 +129,21 @@ class Test:
         return out
 
     @staticmethod
-    def next_id(existing: Dict[str, "Test"]) -> str:
+    def next_id(existing: Dict[str, "Test"], prefix: str = "t") -> str:
+        """t001 (rotary), tL01 (linear), tm01 (more than one axis): the prefix says what the test is for."""
         n = 1
-        while "t%03d" % n in existing:
+        fmt = "%s%03d" if prefix == "t" else "%s%02d"
+        while (fmt % (prefix, n)) in existing:
             n += 1
-        return "t%03d" % n
+        return fmt % (prefix, n)
+
+    @staticmethod
+    def id_prefix(steps, moves: Dict[str, Move]) -> str:
+        nodes = {s.node for s in steps}
+        if len(nodes) > 1 or any(s.op == "coupled_move" for s in steps):
+            return "tm"
+        types = {moves[s.move_id].motor_type for s in steps if s.op in ("move", "coupled_move") and s.move_id in moves}
+        return "tL" if types == {"linear"} else "t"
 
     def validate(self, moves: Dict[str, Move]) -> List[str]:
         errs = []
@@ -320,34 +330,81 @@ class TestEngine:
             return mo.select(s.node)
         if s.op == "limits":
             return mo.apply_limits(s.params, s.node)
-        if s.op == "enable":
-            return mo.enable(s.node)
-        if s.op == "disable":
-            return mo.disable(s.node)
+        if s.op in ("enable", "disable"):
+            # a coupled group is enabled and disabled as one: the step's node first, then the rest
+            members = []
+            if self.group_of is not None:
+                members = list(self.group_of(s.node)[0])
+            nodes = [s.node] + [n for n in (members or []) if n != s.node]
+            details = []
+            for n in nodes:
+                ok, detail = (mo.enable(n) if s.op == "enable" else mo.disable(n))
+                details.append(detail if len(nodes) == 1 else "node %d: %s" % (n, detail))
+                if not ok:
+                    if len(nodes) > 1:
+                        # undo on failure so the group is never half enabled
+                        for d in nodes:
+                            if d != n:
+                                mo.disable(d)
+                        details.append("coupled group not left half enabled")
+                    return False, "; ".join(details)
+            mo.set_node(s.node)
+            return True, "; ".join(details) + (" (coupled group)" if len(nodes) > 1 else "")
         if s.op == "hold":
             return mo.hold(s.params.get("kp"), s.params.get("kd"), s.node)
         if s.op == "halt":
             return mo.halt(s.node)
         if s.op == "dwell":
             return mo.dwell(s.duration_s, self.abort)
-        if s.op == "find_center":
-            return mo.find_center(s.node, s.params, self.abort)
-        if s.op == "home":
+        if s.op in ("find_center", "home"):
+            # a coupled group homes as one (see find_center_coupled / home_coupled); the step's node names it
+            if self.group_of is not None:
+                info = self.group_of(s.node)
+                members, skew = list(info[0]), info[1]
+                if len(members) >= 2:
+                    if s.op == "find_center":
+                        return mo.find_center_coupled(members, s.params, skew, self.abort)
+                    return mo.home_coupled(members, s.params, skew, self.abort, info[2] if len(info) > 2 else {})
+            if s.op == "find_center":
+                return mo.find_center(s.node, s.params, self.abort)
             return mo.home(s.node, s.params, self.abort)
         if s.op == "deenergize":
-            return mo.deenergize(s.params, s.node)
+            nodes = [s.node]
+            if self.group_of is not None:
+                members = list(self.group_of(s.node)[0])
+                if len(members) >= 2:
+                    nodes = [s.node] + [n for n in members if n != s.node]
+            if len(nodes) == 1:
+                return mo.deenergize(s.params, s.node)
+            res = [(n, mo.deenergize(s.params, n)) for n in nodes]        # the whole coupled group
+            ok = all(r[0] for _, r in res)
+            return ok, "; ".join("node %d: %s" % (n, r[1]) for n, r in res) + " (coupled group)"
         if s.op == "move":
             mv = self.moves[s.move_id]
+            if s.duration_s and s.duration_s > 0:
+                from dataclasses import replace
+                mv = replace(mv, timeout_s=float(s.duration_s))
             return mo.run_move(mv, self.abort)
         if s.op == "coupled_move":
             mv = self.moves[s.move_id]
+            if s.duration_s and s.duration_s > 0:
+                from dataclasses import replace
+                mv = replace(mv, timeout_s=float(s.duration_s))
             if self.group_of is None:
                 return False, "no coupled groups are configured"
-            members, skew = self.group_of(s.node)
+            info = self.group_of(s.node)
+            members, skew = info[0], info[1]
+            offsets = info[2] if len(info) > 2 else {}
             if not members or len(members) < 2:
                 return False, "node %d is not in a coupled group" % s.node
             from dataclasses import replace
-            return mo.run_coupled_move(replace(mv, node=s.node), members, skew, self.abort)
+            # the step's node names the group; the group's configured leader (first member) leads,
+            # because the followers' delta and phase are defined relative to it. A sine or sweep
+            # move's own phase_s (when non-zero) replaces the configured phase.
+            mv_phase = float(getattr(mv, "phase_s", 0.0) or 0.0) if mv.kind in ("sine", "sweep") else 0.0
+            if mv_phase > 0:
+                offsets = {n: (d, mv_phase) for n, (d, ph) in offsets.items()}
+            return mo.run_coupled_move(replace(mv, node=members[0]), members, skew, self.abort, offsets)
         if s.op == "sync":
             return self._sync(s)
         return False, "unknown op %s" % s.op

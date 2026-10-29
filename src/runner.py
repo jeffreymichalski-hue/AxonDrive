@@ -26,6 +26,8 @@ class MotionRunner:
         self._ff_center = 0.0
         self._ctx = threading.local()            # the node a primitive is working on, per thread (parallel tests, Home All)
         self.progress_map: Dict[int, str] = {}   # node -> one line about what the runner is doing there ("" when idle)
+        self.homing = 0                          # stop searches in progress, from any caller (the GUI skew guard stands down)
+        self._homing_lock = threading.Lock()
 
     @property
     def node(self) -> Optional[int]:
@@ -289,46 +291,95 @@ class MotionRunner:
             return self._sweep(mv, lo, hi, abort)
         return False, "unsupported kind %s" % mv.kind
 
-    def run_coupled_move(self, mv: Move, nodes, skew_si: float, abort: threading.Event) -> Tuple[bool, str]:
-        """A move on a coupled group: the leader (mv.node) runs the move; a mirror thread copies the
-        leader's targets, relative to each motor's start, onto the followers every 5 ms, so the
-        members track within a cycle or two of each other. The guard disables every member and
-        fails the move if any two drift apart by more than skew_si (SI) from their starting
-        difference, if a member leaves operation-enabled, or if a link is lost."""
+    def _coupled_masters(self, lead_node, nodes):
         nodes = [int(n) for n in nodes]
-        if mv.node not in nodes:
-            nodes = [mv.node] + nodes
+        if lead_node not in nodes:
+            nodes = [lead_node] + nodes
+        else:
+            nodes = [lead_node] + [n for n in nodes if n != lead_node]
         masters = [(n, self.get_master(n)) for n in nodes]
         if any(m is None or not m.running for _, m in masters):
-            return False, "a coupled motor is not running"
+            return None, "a coupled motor is not running"
         if any(not (m.status_word & D.SW_OPERATION_ENABLED) for _, m in masters):
-            return False, "a coupled motor is not enabled: %s" % ", ".join("node %d" % n for n, m in masters if not (m.status_word & D.SW_OPERATION_ENABLED))
-        lead = masters[0][1]
+            return None, "a coupled motor is not enabled: %s" % ", ".join("node %d" % n for n, m in masters if not (m.status_word & D.SW_OPERATION_ENABLED))
+        return masters, ""
+
+    def _start_mirror(self, masters, skew_si, offsets, abort, tag, speed_si=0.0, use_centers=True, skew_trips=True):
+        """Start the follower mirror for a coupled group. The leader is masters[0]; every 5 ms each
+        follower gets the leader's current targets in its own frame plus its offset:
+          delta    - a constant position difference (SI) the follower holds ahead of the leader,
+                     measured from each motor's center (from the starting positions when a motor
+                     has no center yet, or when use_centers is False); approached at speed_si,
+                     never stepped;
+          phase_s  - a time delay: the follower repeats what the leader commanded phase_s ago
+                     (positive only; to make the other motor lag, make it the follower).
+        offsets = {node: (delta_si, phase_s)}; a missing node is (0, 0).
+        The skew guard compares unintended skew - the difference between the follower's and the
+        leader's tracking errors, so delta and phase do not count - against skew_si, and disables
+        every member when it is exceeded, when a member leaves operation-enabled, or when a link
+        is lost. Returns (stop_event, thread, breach) where breach["why"] is set on a trip."""
+        offsets = dict(offsets or {})
+        lead_node, lead = masters[0]
         base = {n: (m.position() or 0.0) for n, m in masters}
-        breach = {"why": ""}
+        if use_centers and all(self._cal_valid(n) for n, _ in masters):
+            ref = {n: self.nodes[n].center_rad for n, _ in masters}
+        else:
+            ref = dict(base)
+        delta = {n: float(offsets.get(n, (0.0, 0.0))[0]) for n, _ in masters[1:]}
+        phase = {n: max(0.0, float(offsets.get(n, (0.0, 0.0))[1])) for n, _ in masters[1:]}
+        delta0 = {n: (base[n] - ref[n]) - (base[lead_node] - ref[lead_node]) for n, _ in masters[1:]}
+        # at the move's speed, but never faster than over 0.5 s, so a small delta is eased in rather than stepped
+        t_ramp = {n: max(0.5, abs(delta[n] - delta0[n]) / speed_si if speed_si > 0 else 0.5) for n, _ in masters[1:]}
+        t_start = time.monotonic()
+        hist = []
+        breach = {"why": "", "max_skew": 0.0, "ramp_until": t_start + (max(t_ramp.values()) if t_ramp else 0.0)}
         stop = threading.Event()
+
+        def leader_at(t_now, lag):
+            if lag <= 0 or not hist:
+                return None
+            want = t_now - lag
+            pick = hist[0][1]
+            for ts, snap in hist:
+                if ts <= want:
+                    pick = snap
+                else:
+                    break
+            return pick
 
         def mirror():
             while not stop.is_set():
+                now = time.monotonic()
                 t = lead.targets
+                hist.append((now, (t.position_rad, t.velocity_radps, t.kp, t.kd, t.effort_nm)))
+                keep = max(phase.values()) + 0.2 if phase else 0.2
+                while hist and now - hist[0][0] > keep:
+                    hist.pop(0)
                 lp = lead.position()
+                cmd = {}
                 for n, m in masters[1:]:
-                    m.set_targets(position_rad=t.position_rad - base[lead_node] + base[n], velocity_radps=t.velocity_radps,
-                                  kp=t.kp, kd=t.kd, effort_nm=t.effort_nm)
+                    snap = leader_at(now, phase[n])
+                    pos, vel, kp, kd, ff = snap if snap is not None else (t.position_rad, t.velocity_radps, t.kp, t.kd, t.effort_nm)
+                    f = min(1.0, (now - t_start) / t_ramp[n]) if t_ramp[n] > 0 else 1.0
+                    tgt = (pos - ref[lead_node]) + ref[n] + delta0[n] + (delta[n] - delta0[n]) * f
+                    cmd[n] = tgt
+                    m.set_targets(position_rad=tgt, velocity_radps=vel, kp=kp, kd=kd, effort_nm=ff)
                     self._kick(m)                                   # the followers' deadmen are fed here
-                # the guard
                 for n, m in masters:
                     if not (m.status_word & D.SW_OPERATION_ENABLED) or m.link_lost_at is not None:
                         breach["why"] = "node %d %s" % (n, "link lost" if m.link_lost_at is not None else "left operation-enabled: faults [%s]" % m.telemetry.get("fault_flags", ""))
                         break
                 if not breach["why"] and lp is not None:
+                    lead_err = lp - t.position_rad
                     for n, m in masters[1:]:
                         p = m.position()
                         if p is None:
                             continue
-                        d = (p - base[n]) - (lp - base[lead_node])
-                        if abs(d) > skew_si:
-                            breach["why"] = "skew %s between node %d and node %d exceeds the coupling limit %s" % (self._fmt(abs(d)).lstrip("+"), lead_node, n, self._fmt(skew_si).lstrip("+"))
+                        d = (p - cmd[n]) - lead_err                 # unintended skew: tracking-error difference
+                        breach["max_skew"] = max(breach["max_skew"], abs(d))
+                        if skew_trips and abs(d) > skew_si:
+                            breach["why"] = "skew %s between node %d and node %d exceeds the coupling limit %s (positions %s / %s)" % (
+                                self._fmt(abs(d)).lstrip("+"), lead_node, n, self._fmt(skew_si).lstrip("+"), self._fmt(lp - ref[lead_node]), self._fmt(p - ref[n]))
                             break
                 if breach["why"]:
                     for n, m in masters:
@@ -336,21 +387,95 @@ class MotionRunner:
                             m.targets.mode = D.MODES["OFF"]; m.disable()
                         except Exception:
                             pass
-                    self.log("coupled move %s: %s - every member disabled" % (mv.move_id, breach["why"]))
+                    self.log("%s: %s - every member disabled" % (tag, breach["why"]))
                     abort.set(); stop.set(); return
                 time.sleep(0.005)
-        lead_node = masters[0][0]
         for n, m in masters[1:]:
             m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
-            m.set_targets(kp=mv.kp, kd=mv.kd, effort_nm=0.0, velocity_radps=0.0, position_rad=base[n])
+            m.set_targets(kp=lead.targets.kp or (20000.0 if m.motor_type == "linear" else 150.0), kd=lead.targets.kd or (300.0 if m.motor_type == "linear" else 1.25),
+                          effort_nm=0.0, velocity_radps=0.0, position_rad=base[n])
+        if any(delta.values()) or any(phase.values()):
+            self.log("%s: %s" % (tag, "; ".join("node %d delta %s, phase %.3f s" % (n, self._fmt(delta[n]), phase[n]) for n, _ in masters[1:])))
         th = threading.Thread(target=mirror, daemon=True); th.start()
+        return stop, th, breach
+
+    def run_coupled_move(self, mv: Move, nodes, skew_si: float, abort: threading.Event, offsets=None) -> Tuple[bool, str]:
+        """A move on a coupled group: the leader (mv.node) runs the move, the followers mirror it
+        (see _start_mirror for delta, phase and the skew guard)."""
+        masters, why = self._coupled_masters(mv.node, nodes)
+        if masters is None:
+            return False, why
+        lead = masters[0][1]
+        lead.set_mode(D.MODES["ACTUATOR_IMPEDANCE"]); lead.set_targets(kp=mv.kp, kd=mv.kd)
+        v_si = mv.to_rad(mv.speed) if getattr(mv, "speed", 0) and mv.speed > 0 else 0.0
+        stop, th, breach = self._start_mirror(masters, skew_si, offsets, abort, "coupled move %s" % mv.move_id, speed_si=v_si)
         try:
             ok, detail = self.run_move(mv, abort)
+            while ok and not abort.is_set() and time.monotonic() < breach["ramp_until"] and not breach["why"]:
+                time.sleep(0.01)                            # a short move: let the followers finish easing in their delta
         finally:
             stop.set(); th.join(1.0)
         if breach["why"]:
             return False, breach["why"]
-        return ok, "coupled %s: %s" % (", ".join("node %d" % n for n in nodes), detail)
+        return ok, "coupled %s: %s" % (", ".join("node %d" % n for n, _ in masters), detail)
+
+    def find_center_coupled(self, nodes, params: Dict, skew_si: float, abort: threading.Event) -> Tuple[bool, str]:
+        """Find Home for a coupled group: every member searches for its own stops at the same time,
+        on the same speeds, each in its own thread. The members are not mirrored while homing:
+        mirroring would drive a follower that starts at a different point of its stroke into its
+        stop and record the wrong center (seen on the bench). Members of a linked mechanism push
+        into the shared stop together and stall together; separate actuators find their own. A
+        member that fails takes the group down."""
+        masters, why = self._coupled_masters(int(nodes[0]), nodes)
+        if masters is None:
+            return False, why
+        results = {}
+        def work(n):
+            try:
+                results[n] = self.find_center(n, params, abort)
+            except Exception as e:
+                results[n] = (False, "find_center raised %s: %s" % (type(e).__name__, e))
+            if not results[n][0]:
+                abort.set()                                     # the others stop too
+        threads = [threading.Thread(target=work, args=(n,), daemon=True) for n, _ in masters]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        bad = [n for n, _ in masters if not results.get(n, (False, ""))[0]]
+        if bad:
+            for n, m in masters:
+                try:
+                    m.targets.mode = D.MODES["OFF"]; m.disable()
+                except Exception:
+                    pass
+            return False, "; ".join("node %d: %s" % (n, results.get(n, (False, "no result"))[1]) for n, _ in masters) + " - every member disabled"
+        trav = {n: self.nodes[n].travel_rad for n, _ in masters}
+        note = ""
+        if max(trav.values()) - min(trav.values()) > skew_si:
+            note = "; the members' travels differ by %s (more than the skew limit %s) - fine on separate actuators, check the mechanism if they are linked" % (
+                self._fmt(max(trav.values()) - min(trav.values())).lstrip("+"), self._fmt(skew_si).lstrip("+"))
+            self.log("coupled Find Home: " + note[2:])
+        return True, "coupled %s: %s%s" % (", ".join("node %d" % n for n, _ in masters), "; ".join("node %d %s" % (n, results[n][1]) for n, _ in masters), note)
+
+    def home_coupled(self, nodes, params: Dict, skew_si: float, abort: threading.Event, offsets=None) -> Tuple[bool, str]:
+        """Go Home for a coupled group: the leader ramps to its center, the followers mirror it with
+        their configured delta (so they end at their center plus delta)."""
+        masters, why = self._coupled_masters(int(nodes[0]), nodes)
+        if masters is None:
+            return False, why
+        lead_node, lead = masters[0]
+        v_si = self._conv(float(params.get("speed", 45.0)))
+        stop, th, breach = self._start_mirror(masters, skew_si, offsets, abort, "coupled Go Home", speed_si=v_si)
+        try:
+            ok, detail = self.home(lead_node, params, abort)
+            while ok and not abort.is_set() and time.monotonic() < breach["ramp_until"] and not breach["why"]:
+                time.sleep(0.01)                            # a short move: let the followers finish easing in their delta
+        finally:
+            stop.set(); th.join(1.0)
+        if breach["why"]:
+            return False, breach["why"]
+        return ok, "coupled %s: %s" % (", ".join("node %d" % n for n, _ in masters), detail)
 
     def dwell(self, s, abort):
         return self._dwell(s, abort)
@@ -497,6 +622,17 @@ class MotionRunner:
 
     def find_center(self, node: int, params: Dict, abort: threading.Event, mv: Optional[Move] = None) -> Tuple[bool, str]:
         self.set_node(node)
+        # while any search runs, the GUI's coupled-group skew guard stands down (the members run to
+        # their own stops, which is a difference the guard would otherwise trip on)
+        with self._homing_lock:
+            self.homing += 1
+        try:
+            return self._find_center(node, params, abort, mv)
+        finally:
+            with self._homing_lock:
+                self.homing -= 1
+
+    def _find_center(self, node: int, params: Dict, abort: threading.Event, mv: Optional[Move] = None) -> Tuple[bool, str]:
         """Find both end stops by stall and store the midpoint as the node's center.
         Fast: travels at `fast` deg/s (default 45, capped by the velocity clamp) with an acceleration
         ramp, slowing to `slow` deg/s (default 12; a `speed` param is taken as `slow`) inside
@@ -523,6 +659,13 @@ class MotionRunner:
         if mv is not None:
             dkp, dkd = mv.kp, mv.kd
         kp, kd = float(params.get("kp", dkp)), float(params.get("kd", dkd))
+        # the search needs its gains: if the Limits page would clamp them to a fraction (a rotary-scale
+        # Max Kp on a linear motor clamps 20000 N/m to 200), the motor cannot push to a stop and the
+        # search would run to its timeout - fail now with the reason instead
+        L = m.limits
+        if L.max_kp < 0.5 * kp or (L.max_spring_nm > 0 and L.max_spring_nm < (2.0 if self._is_linear() else 0.5)):
+            return False, "Find Home cannot push: Max Kp %g (search uses %g) / Max spring %g on the Limits page are too low for a %s motor - check the Limits tab for this motor (rotary values on a linear motor?)" % (
+                L.max_kp, kp, L.max_spring_nm, "linear" if self._is_linear() else "rotary")
         prev = self.nodes.get(node) if self._cal_valid(node) else None
         known = {+1.0: prev.stop_pos_rad, -1.0: prev.stop_neg_rad} if (prev and prev.stop_pos_rad is not None and prev.stop_neg_rad is not None) else {}
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
@@ -531,8 +674,18 @@ class MotionRunner:
         stops = {}
         t_all = time.monotonic()
         total_timeout = float(params.get("timeout_s", 30.0 if self._is_linear() else 60.0))   # for the whole search
+        # the search goes to the stops whatever the move limits or the position window say: the
+        # window (Limits page) is widened to twice the specification's absolute travel for the
+        # duration of the search and restored afterwards; the stall detector and the spring clamp
+        # are what keep the touch gentle
+        sp0 = getattr(m, "spec", None)
+        span = (sp0.travel_abs or sp0.travel) if sp0 is not None else 0.0
+        window_saved = m.limits.position_window_rad
+        if span > 0 and window_saved < 2.0 * span:
+            m.limits.position_window_rad = 2.0 * span
         def fail(msg):
             m.sweep_active = False
+            m.limits.position_window_rad = window_saved
             m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0)
             m.disable()
             self.log("find_center: %s - drive disabled" % msg)
@@ -566,8 +719,8 @@ class MotionRunner:
                     if time.monotonic() - t_all > total_timeout:
                         return fail("no stop found going %s within %.0f s" % ("+" if sgn > 0 else "-", total_timeout))
                     sp = getattr(m, "spec", None)
-                    if sp is not None and abs((m.position() or pos) - start_pos) > (sp.travel_abs or sp.travel) * 1.1:
-                        return fail("travelled %s going %s without a stop - more than the %s specification allows (%s); stall detection or the specification is wrong" % (
+                    if sp is not None and abs((m.position() or pos) - start_pos) > (sp.travel_abs or sp.travel) * 2.0:
+                        return fail("travelled %s going %s without a stop - twice the %s specification (%s); stall detection is not working" % (
                             self._fmt(abs((m.position() or pos) - start_pos)).lstrip("+"), "+" if sgn > 0 else "-", sp.part, self._fmt(sp.travel_abs or sp.travel).lstrip("+")))
                     time.sleep(TICK_S)
                 if abort.is_set():
@@ -577,11 +730,13 @@ class MotionRunner:
                 self._dwell(0.3, abort)
         finally:
             m.sweep_active = False
+            m.limits.position_window_rad = window_saved
             self.progress = ""
         v = v_fast
         sp = getattr(m, "spec", None)
         if sp is not None and (stops[1.0] - stops[-1.0]) > (sp.travel_abs or sp.travel) * 1.1:
-            return fail("found travel %s exceeds the %s specification (%s)" % (self._fmt(stops[1.0] - stops[-1.0]).lstrip("+"), sp.part, self._fmt(sp.travel_abs or sp.travel).lstrip("+")))
+            self.log("find_center: found travel %s is more than the %s specification (%s) - the unit has more stroke than its reported part number; set the travel override on the Limits page so the Limits ceiling and the move checks use the real stroke" % (
+                self._fmt(stops[1.0] - stops[-1.0]).lstrip("+"), sp.part, self._fmt(sp.travel_abs or sp.travel).lstrip("+")))
         cal = self._cal(node)
         cal.serial = self._unit_id() or cal.serial
         self.progress = "Find Home: both stops found, ramping to the center %s at %s/s" % (self._fmt(0.5 * (stops[1.0] + stops[-1.0])), self._fmt(v_center).lstrip("+"))

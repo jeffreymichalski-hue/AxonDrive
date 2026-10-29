@@ -98,5 +98,96 @@ def test_sync_strategies():
             m.stop()
 
 
+def test_coupled_delta_phase():
+    """A follower holds a position delta ahead of the leader, and lags it by a phase on a sine,
+    while the skew guard (which measures unintended skew only) stays quiet."""
+    logs = []; masters, r = setup(logs)
+    try:
+        c = [r._cal(n).center_rad for n in (1, 2)]
+        # delta: a ramp with the follower 2 mm ahead -> it ends 2 mm further from its center than the leader is from its
+        mv = Move("L03", "ramp +6 mm", kind="ramp", node=1, motor_type="linear", units="mm", target=6.0, speed=20.0, accel=100.0, plus_limit=30, minus_limit=30, timeout_s=6, tolerance=0.5, kp=20000, kd=300)
+        ok, detail = r.run_coupled_move(mv, [1, 2], 0.0015, threading.Event(), {2: (0.002, 0.0)})
+        assert ok, detail
+        rel = [(masters[i].position() - c[i]) * 1000 for i in (0, 1)]
+        assert abs((rel[1] - rel[0]) - 2.0) < 0.4, rel
+        print("delta: leader %+.2f mm, follower %+.2f mm from their centers (delta 2.0 mm held, guard quiet)" % (rel[0], rel[1]))
+        # phase: a 1 s sine with the follower 0.25 s behind: a quarter period, so the follower sits near its
+        # center while the leader is at a peak - a 5 mm "skew" that is intended and must not trip a 1.5 mm guard
+        mv2 = Move("L04", "sine 5 mm", kind="sine", node=1, motor_type="linear", units="mm", amplitude=5.0, period_s=1.0, duration_s=2.0, plus_limit=30, minus_limit=30, timeout_s=6, tolerance=0.5, kp=20000, kd=300)
+        samples = []
+        stop = threading.Event()
+        def watch():
+            while not stop.is_set():
+                samples.append(((masters[0].position() - c[0]) * 1000, (masters[1].position() - c[1]) * 1000)); time.sleep(0.01)
+        th = threading.Thread(target=watch, daemon=True); th.start()
+        ok, detail = r.run_coupled_move(mv2, [1, 2], 0.0015, threading.Event(), {2: (0.0, 0.25)})
+        stop.set(); th.join(1)
+        assert ok, detail
+        gap = max(abs(a - b) for a, b in samples[30:])
+        assert gap > 2.5, "the follower should have lagged the leader by a visible amount, max gap %.2f mm" % gap
+        assert all(m.status_word & D.SW_OPERATION_ENABLED for m in masters), "the guard must not trip on an intended phase lag"
+        print("phase: max leader/follower gap %.1f mm during the sine with 0.25 s lag; guard quiet, both still enabled" % gap)
+    finally:
+        for m in masters:
+            m.stop()
+
+
+def test_coupled_home():
+    """Find Home on a coupled group: the leader searches, the follower mirrors and is given the
+    leader's travel about where it sits at the leader's center; Go Home then returns both, the
+    follower with its delta."""
+    logs = []; masters, r = setup(logs)
+    try:
+        from src.syscfg import home_params
+        hp = home_params("linear", None)
+        ok, detail = r.find_center_coupled([1, 2], hp, 0.0015, threading.Event())
+        assert ok, detail
+        c1, c2 = r.nodes[1], r.nodes[2]
+        assert c1.travel_rad and c2.travel_rad and abs(c1.travel_rad - c2.travel_rad) < 0.002, (c1.travel_rad, c2.travel_rad)
+        for i in (0, 1):
+            assert abs((masters[i].position() - r.nodes[i + 1].center_rad)) * 1000 < 0.6, "member %d should be at its own center after the coupled Find Home" % (i + 1)
+        print("coupled Find Home: both members found their own stops at once (travel %.1f / %.1f mm) and sit at their centers" % (c1.travel_rad * 1000, c2.travel_rad * 1000))
+        # move both away, then Go Home with a 2 mm delta on the follower
+        mv = Move("L05", "ramp +5 mm", kind="ramp", node=1, motor_type="linear", units="mm", target=5.0, speed=20.0, accel=100.0, plus_limit=30, minus_limit=30, timeout_s=6, tolerance=0.5, kp=20000, kd=300)
+        assert r.run_coupled_move(mv, [1, 2], 0.0015, threading.Event())[0]
+        ok, detail = r.home_coupled([1, 2], {"speed": 30.0, "tolerance": 0.5}, 0.0015, threading.Event(), {2: (0.002, 0.0)})
+        assert ok, detail
+        rel = [(masters[i].position() - r.nodes[i + 1].center_rad) * 1000 for i in (0, 1)]
+        assert abs(rel[0]) < 0.6 and abs(rel[1] - 2.0) < 0.6, rel
+        print("coupled Go Home: leader %+.2f mm, follower %+.2f mm from their centers (delta 2.0 mm)" % (rel[0], rel[1]))
+    finally:
+        for m in masters:
+            m.stop()
+
+
+def test_coupled_enable_disable():
+    """An enable or disable step on one member of a coupled group acts on the whole group."""
+    logs = []
+    masters = []
+    for name in ("sim-linear-a", "sim-linear-b"):
+        m = AxonMaster(SimBackend(linear=True), log=logs.append); m.bus_name = name; m.multi_bus = True; m.open_and_scan(); masters.append(m)
+    r = MotionRunner(lambda node=None: masters[(node or 1) - 1], lambda: masters[0], logs.append)
+    for n in (1, 2):
+        assert r.select(n)[0] and r.apply_limits(LIM_L, n)[0]
+    try:
+        eng = TestEngine(lambda: masters[0], r, logs.append, group_of=lambda node: ([1, 2], 0.0015))
+        t = Test("E1", "coupled enable", steps=[Step("enable", 1), Step("dwell", 1, duration_s=0.2), Step("disable", 2)])
+        assert eng.start(t, {})
+        while eng.running: time.sleep(0.05)
+        assert eng.outcome == "PASS", [(x.label, x.status, x.detail) for x in eng.results]
+        res = {x.label: x for x in eng.results}
+        en = res["enable (node 1)"]; di = res["disable (node 2)"]
+        assert "node 1" in en.detail and "node 2" in en.detail and "coupled group" in en.detail, en.detail
+        assert "node 1" in di.detail and "node 2" in di.detail, di.detail
+        t0 = time.time()
+        while any(m.status_word & D.SW_OPERATION_ENABLED for m in masters) and time.time() - t0 < 3:
+            time.sleep(0.05)
+        assert not any(m.status_word & D.SW_OPERATION_ENABLED for m in masters), "a member is still enabled after a coupled disable"
+        print("coupled enable/disable: the node-1 enable step enabled both members; the node-2 disable step disabled both")
+    finally:
+        for m in masters:
+            m.stop()
+
+
 if __name__ == "__main__":
-    test_coupled_move(); test_sync_strategies(); print("ok test_coupled_sync")
+    test_coupled_move(); test_coupled_delta_phase(); test_coupled_home(); test_sync_strategies(); test_coupled_enable_disable(); print("ok test_coupled_sync")

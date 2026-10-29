@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -697,6 +697,15 @@ class AxonMaster:
             from .motion import spec_for
             at = self.slaves[pos].actuator_type if (self.slaves and 0 <= pos < len(self.slaves)) else ""
             self.spec = spec_for(at, self.motor_type)
+            # the type's own limit ceilings from the moment the part is known: a linear motor must
+            # never run on the rotary-scale defaults of Limits() (Kp clamped to 200 N/m cannot move it)
+            try:
+                from .motion import ActuatorModel
+                am = ActuatorModel.from_spec(self.spec)
+                self.limits = Limits(max_velocity_radps=am.max_velocity_radps, max_effort_nm=am.max_effort_nm, max_kp=am.max_kp, max_kd=am.max_kd,
+                                     position_window_rad=am.position_window_rad, max_motor_current_a=am.max_current_a, max_spring_nm=am.max_spring_nm)
+            except Exception as e:
+                self.log("limits: could not derive the %s defaults from the specification: %s" % (self.motor_type, e))
             self.log("specification: %s (%s) - %s, ratio %g, Kt %.3f N m/A, no-load %g %s, peak %g %s, peak current %g A, %s %s" % (
                 self.spec.part, at or "by type", self.spec.drivetrain, self.spec.ratio, self.spec.kt_nm_per_a, self.spec.no_load_speed,
                 "rad/s" if self.spec.kind == "rotary" else "m/s", self.spec.peak_effort, "N m" if self.spec.kind == "rotary" else "N", self.spec.peak_current_a,

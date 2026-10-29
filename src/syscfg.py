@@ -54,7 +54,7 @@ class MotorCfg:
         return self.name or self.id
 
 
-COUPLING_DEFAULT_SKEW = {"linear": 1.0, "rotary": 2.0}       # mm / deg: how far two coupled motors may differ
+COUPLING_DEFAULT_SKEW = {"linear": 5.0, "rotary": 5.0}       # mm / deg: how far two coupled motors may differ (unintended skew)
 
 
 @dataclass
@@ -72,6 +72,24 @@ class SystemConfig:
     def group_skew(self, group: str) -> float:
         mt = next((m.type for m in self.motors if m.group == group), "linear")
         return float(self.couplings.get(group, {}).get("skew", COUPLING_DEFAULT_SKEW.get(mt, 1.0)))
+
+    def group_leader(self, group: str) -> Optional[int]:
+        """Index of the group's leader: its first member in discovery order. The followers' delta
+        and phase are defined relative to the leader."""
+        idx = self.group_members(group)
+        return idx[0] if idx else None
+
+    def member_offset(self, group: str, motor_id: str) -> Dict:
+        """{"delta": mm|deg, "phase_s": s} for a follower: delta is how far ahead of the leader
+        (from each motor's center) the follower is commanded; phase_s is how long after the
+        leader it follows a sine or sweep. The leader's own offset is always 0, 0."""
+        off = self.couplings.get(group, {}).get("offsets", {}).get(motor_id, {})
+        return {"delta": float(off.get("delta", 0.0)), "phase_s": float(off.get("phase_s", 0.0))}
+
+    def set_member_offset(self, group: str, motor_id: str, delta: float, phase_s: float):
+        c = self.couplings.setdefault(group, {})
+        c.setdefault("offsets", {})[motor_id] = {"delta": float(delta), "phase_s": float(phase_s)}
+        self.dirty = True
 
     def set_group(self, i: int, group: str) -> Optional[str]:
         """Put motor i in a group (or none); returns an error when the group's type would be mixed."""

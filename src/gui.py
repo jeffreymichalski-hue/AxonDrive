@@ -28,7 +28,7 @@ from .master import AxonMaster, PysoemBackend, SimBackend, Limits
 from .gui_test import TestPagesMixin
 from .syscfg import SystemConfig, SYSCFG_DIR, SYSCFG_TEMPLATE
 
-STEPS = ["1  Connect", "2  Select Device", "3  Limits", "4  Enable", "5  Move", "6  Test", "7  Monitor"]
+STEPS = ["1  Connect", "2  Select", "3  Limits", "4  Enable", "5  Move", "6  Test", "7  Monitor"]
 CONNECT_TIMEOUT_S = 20.0
 BG_DARK, BG_PANEL, ACCENT, OK, BAD, WARN = "#1b1f23", "#f1f3f5", "#0b7285", "#2b8a3e", "#c92a2a", "#e8590c"
 
@@ -170,7 +170,8 @@ class TimeChart(tk.Canvas):
 class AxonGui(TestPagesMixin, tk.Tk):
     def __init__(self, simulate=False):
         super().__init__()
-        self.title("AxonDrive  -  EtherCAT master for the RB430 Axon 6.2")
+        from . import __version__ as _v
+        self.title("AxonDrive %s  -  EtherCAT master for Apptronik Axon actuators" % _v)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry("%dx%d+0+0" % (min(1400, sw - 40), min(1060, sh - 80)))
         self.minsize(1000, 700)
@@ -258,7 +259,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.bind("<Configure>", self._on_resize)
         top = ttk.Frame(self, padding=6)
         top.pack(fill="x")
+        from . import __version__
         ttk.Label(top, text="AxonDrive", style="Big.TLabel").pack(side="left")
+        ttk.Label(top, text="v%s" % __version__, foreground="#5c6670", font=("TkDefaultFont", 9)).pack(side="left", padx=(4, 0), pady=(3, 0))
         self.btn_mode = ttk.Button(top, text="Mode: Developer", width=16, command=self._toggle_mode); self.btn_mode.pack(side="left", padx=10)
         self.btn_units = ttk.Button(top, text="Units: deg", width=11, command=self._toggle_units); self.btn_units.pack(side="left", padx=2)
         self.btn_simwin = ttk.Button(top, text="Simulator view", width=14, command=self._open_sim_window)   # packed only with the simulator
@@ -708,9 +711,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _p_select(self):
         f = self._panel("2  Select the EtherCAT Device Nodes")
-        ttk.Label(f, text="Tick the motors to use (click the SELECT column; double-click MOTOR NAME to rename; click COUPLED to put mechanically coupled motors of one type in a group A, B, C - they then move together and protect each other), then press the button: each ticked motor is read (object dictionary, PDO layout, fixed-point scales), its cyclic exchange started, and it gets a tab below. "
+        ttk.Label(f, text="Tick the motors to use (click the SELECT column; double-click MOTOR NAME to rename; click the COUPLED cell to cycle it through - A B C ... and put mechanically coupled motors of one type in the same group - they then move together and protect each other; the group is kept by Save System Config), then press the button: each ticked motor is read (object dictionary, PDO layout, fixed-point scales), its cyclic exchange started, and it gets a tab below. "
                           "Motors are numbered node 1, 2, 3 ... in list order across the buses; the tab that is showing is the one the Limits, Move and Monitor pages act on.", wraplength=1000).pack(anchor="w")
-        cols = (("on", "SELECT", 70), ("mid", "MOTOR #", 80), ("motor", "MOTOR NAME", 150), ("grp", "COUPLED", 80), ("bus", "BUS (NIC)", 120), ("node", "ECAT NODE #", 100), ("dev", "ETHERCAT DEVICE", 440))
+        cols = (("on", "SELECT", 70), ("mid", "MOTOR #", 80), ("motor", "MOTOR NAME", 150), ("grp", "COUPLED (click)", 110), ("bus", "BUS (NIC)", 120), ("node", "ECAT NODE #", 100), ("dev", "ETHERCAT DEVICE", 440))
         self.tree_nodes = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=5, selectmode="browse")
         for key, head, w in cols:
             self.tree_nodes.heading(key, text=head, anchor="center")
@@ -719,7 +722,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.tree_nodes.bind("<Button-1>", self._toggle_select_row)
         self.tree_nodes.bind("<Double-1>", self._edit_motor_name_cell)
         self.select_rows = []
-        ttk.Button(f, text="Select and Read Node Information", style="BigSel.TButton", command=self._select).pack(anchor="w", pady=(2, 8))
+        srow = ttk.Frame(f); srow.pack(anchor="w", fill="x", pady=(2, 8))
+        ttk.Button(srow, text="Select and Read Node Information", style="BigSel.TButton", command=self._select).pack(side="left")
+        self.btn_save_cfg_select = ttk.Button(srow, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.btn_save_cfg_select.pack(side="left", padx=(16, 3))
+        self.lbl_cfg_saved_select = ttk.Label(srow, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_select.pack(side="left", padx=4)
+        # progress of Select and Read, in the style of the Connect page's "connected:" text
+        self.lbl_select_status = ttk.Label(srow, text="", foreground=OK); self.lbl_select_status.pack(side="left", padx=(12, 0))
         self.cmb_slave = None
         self.node_tabs = ttk.Notebook(f); self.node_tabs.pack(fill="both", expand=True, pady=4)
         self.node_tabs.bind("<<NotebookTabChanged>>", self._on_node_tab)
@@ -810,6 +819,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self._load_travel_fields(self._active_cfg())
         self.log("system config loaded from %s: %s" % (path, ", ".join(self.syscfg.labels())))
         self._refresh_syscfg_files()
+        self._group_armed = {}
+        if hasattr(self, "chk_coupled"):
+            self._update_coupling_indicator()
+        if hasattr(self, "grp_box"):
+            self._load_group_strip()
         if hasattr(self, "name_rows"):
             self._rebuild_name_rows()
         self._refresh_motor_labels()
@@ -879,7 +893,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.log("system config saved to %s" % self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
-        for name in ("lbl_cfg_saved_limits", "lbl_cfg_saved_move"):
+        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move"):
             lab = getattr(self, name, None)
             if lab is not None:
                 lab.configure(text=msg)
@@ -888,12 +902,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _set_cfg_dirty(self, dirty=True):
         self.syscfg.dirty = dirty
         self._syscfg_status()
-        for name in ("btn_save_cfg_limits", "btn_save_cfg_move"):
+        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move"):
             b = getattr(self, name, None)
             if b is not None:
                 b.state(["!disabled"] if dirty and self.motors else ["disabled"])
         if dirty:
-            for name in ("lbl_cfg_saved_limits", "lbl_cfg_saved_move"):
+            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move"):
                 lab = getattr(self, name, None)
                 if lab is not None:
                     lab.configure(text="")
@@ -976,6 +990,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if kw:
             self.log("%s: travel override %s" % (mc.label() if mc else "node %d" % mo["node"], ", ".join("%s %g %s" % (a, float(tv[a]), "mm" if m.motor_type == "linear" else "deg") for a in ("working", "absolute") if tv.get(a))))
 
+    def _group_letters(self):
+        """Coupled-group letters on offer: at least A-C, and up to one group per pair of motors
+        (a group is two or more motors), so a bigger system gets more letters automatically."""
+        n = max(3, len(self.syscfg.motors) // 2)
+        return [chr(ord("A") + i) for i in range(min(n, 26))]
+
+    @staticmethod
+    def _group_cell(group):
+        """What the COUPLED cell shows: a toggle-like [ A ] so it reads as something to click."""
+        return "[ %s ]" % (group or "-")
+
     def _load_skew_fields(self):
         mc = self._active_cfg()
         self._loading_skew = True
@@ -1003,7 +1028,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except ValueError:
             return
         if v > 0 and self.syscfg.couplings.get(mc.group, {}).get("skew") != v:
-            self.syscfg.couplings[mc.group] = {"skew": v}; self._set_cfg_dirty()
+            self.syscfg.couplings.setdefault(mc.group, {})["skew"] = v; self._set_cfg_dirty()
+            if hasattr(self, "grp_box") and not getattr(self, "_loading_grp", False):
+                self._load_group_strip()
 
     def _load_travel_fields(self, mc):
         if not hasattr(self, "var_travel_work"):
@@ -1077,15 +1104,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
             mc = r.get("cfg")
             if mc is None:
                 return
-            order = ["", "A", "B", "C"]
+            order = [""] + self._group_letters()
             nxt = order[(order.index(mc.group) + 1) % len(order)] if mc.group in order else ""
             why = self.syscfg.set_group(self.syscfg.motors.index(mc), nxt)
             if why:
                 self._error("Coupled group", why); return
-            vals = list(self.tree_nodes.item(iid, "values")); vals[3] = mc.group or "-"; self.tree_nodes.item(iid, values=vals)
+            vals = list(self.tree_nodes.item(iid, "values")); vals[3] = self._group_cell(mc.group); self.tree_nodes.item(iid, values=vals)
             self._set_cfg_dirty(); self._group_armed = {}
             if hasattr(self, "lbl_skew"):
                 self._load_skew_fields()
+            if hasattr(self, "grp_box"):
+                self._load_group_strip()
+            self._update_coupling_indicator()
             return
         if col != "#1":
             return
@@ -1166,10 +1196,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self._load_skew_fields()
             self._load_motor_limits(mc)
             if mc and mc.limits:
-                try:
-                    self.master_.limits = Limits(**mc.limits)
-                except Exception:
-                    pass
+                err = self._limits_scale_error(mc.limits, m.motor_type)
+                if err:
+                    self.log("limits (%s): the saved limits were NOT applied - %s The specification defaults are in force." % (mc.label(), err))
+                else:
+                    try:
+                        self.master_.limits = Limits(**mc.limits)
+                    except Exception:
+                        pass
+        if hasattr(self, "grp_box"):
+            self._load_group_strip()
+        self._update_coupling_indicator()
         if hasattr(self, "tv"):
             lin = m.motor_type == "linear"
             self.tv["kp"].set(20000.0 if lin else 150.0); self.tv["kd"].set(300.0 if lin else 1.25)
@@ -1296,6 +1333,19 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _p_move(self):
         outer, f = self._scroll_panel("5  Move")
+        # the coupling control: one filled checkbox under the page heading - grey = no coupled motors,
+        # green = coupled groups active, yellow = decoupled (caution)
+        self.var_coupled = tk.BooleanVar(value=True)
+        # drawn as a filled toggle (no Tk indicator box: on Linux that box does not show a tick) with the
+        # state in the text: checked = coupled (green), unchecked = decoupled (yellow)
+        self.chk_coupled = tk.Label(f, text="\u2610  No coupled motors in this system", anchor="w", padx=8, pady=5, bd=0, highlightthickness=0,
+                                    font=("TkDefaultFont", 10, "bold"), bg="#d0d4d8", fg="#555", cursor="arrow")
+        self.chk_coupled.pack(anchor="w", fill="x", pady=(0, 6))
+        self.chk_coupled.bind("<Button-1>", self._coupling_clicked)
+        # the group's settings (skew limit, each follower's delta and phase) sit right under the bar;
+        # shown only while the active motor is in a group (gui_test._load_group_strip)
+        self.grp_box = ttk.LabelFrame(f, text="Coupled group settings", padding=4)
+        self.grp_rows = ttk.Frame(self.grp_box); self.grp_rows.pack(anchor="w", fill="x")
         self._build_move_library(f)
         top = ttk.Frame(f); top.pack(anchor="w", fill="x")
         self.var_mode = tk.StringVar(value="ACTUATOR_IMPEDANCE")     # set by the buttons, never by hand
@@ -1320,6 +1370,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.var_all_motors = tk.BooleanVar(value=False)
         ttk.Checkbutton(arow, text="All motors: every manual move below (jog, sine, step, ramp, sweep) runs on every enabled motor at once; the other motors move the same percentage of their travel",
                         variable=self.var_all_motors).pack(side="left")
+
         j = ttk.LabelFrame(f, text="Jog (hold the button)", padding=6); j.pack(anchor="w", fill="x", pady=6)
         self._ulabel(j, "jog speed (%(v)s)").pack(side="left")
         self.var_jog = tk.DoubleVar(value=10.0); self.unit_vars.append(self.var_jog); ttk.Entry(j, textvariable=self.var_jog, width=8).pack(side="left", padx=4)
@@ -1681,7 +1732,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     desc = "%s  (manufacturer 0x%08X, id 0x%08X)" % (s.name or "unknown device", s.man, s.id); mc = None
                 iid = str(len(self.select_rows))
                 self.select_rows.append({"bus": b, "slave": s, "on": bool(s.is_axon), "cfg": mc})
-                self.tree_nodes.insert("", "end", iid=iid, values=("\u2611" if s.is_axon else "\u2610", mc.id if mc else "-", mc.label() if mc else "-", (mc.group or "-") if mc else "", b["ifname"], s.pos + 1, desc))
+                self.tree_nodes.insert("", "end", iid=iid, values=("\u2611" if s.is_axon else "\u2610", mc.id if mc else "-", mc.label() if mc else "-", self._group_cell(mc.group) if mc else "", b["ifname"], s.pos + 1, desc))
         self._rebuild_name_rows()
         if objs and not any(s.is_axon for s in objs) and all(s.man == 0 for s in objs):
             self.log("no Apptronik identity read; a halted target reads as zeros. Resume the CPU and rescan, or select node 1 anyway")
@@ -1695,10 +1746,22 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _select(self):
         self._selecting = True                   # tab events raised while the tabs are rebuilt are not a user's choice
+        self._select_status("reading ...")
         try:
             self._select_inner()
+        except Exception as e:
+            self._select_status("stopped: %s" % e); raise
         finally:
             self._selecting = False
+
+    def _select_status(self, text):
+        """Progress line under the Select button, drawn immediately (the reads run in the GUI thread)."""
+        if hasattr(self, "lbl_select_status"):
+            self.lbl_select_status.configure(text=text, foreground=BAD if text.startswith("stopped") else OK)
+            try:
+                self.update_idletasks()
+            except Exception:
+                pass
 
     def _select_inner(self):
         """Read and start every ticked motor; one tab per motor, numbered across the buses."""
@@ -1716,13 +1779,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.node_tabs.forget(tab)
         self.motors = []
         used = set()
-        for r in rows:
+        for k, r in enumerate(rows, 1):
             b, s = r["bus"], r["slave"]
             m = b["master"]
+            mc0 = r.get("cfg")
+            self._select_status("reading %d of %d: %s on %s (object dictionary, PDO layout, scales) ..." % (
+                k, len(rows), mc0.label() if mc0 else "slave", b["ifname"]))
             if id(m) in used:
                 try:
                     m2 = AxonMaster(self._backend_for(b["ifname"]), log=self.log); m2.bus_name = b["ifname"]; m2.open_and_scan(); m = m2
                 except Exception as e:
+                    self._select_status("stopped: %s node %d: %s" % (b["ifname"], s.pos + 1, e))
                     self._error("Select failed", "%s node %d: %s" % (b["ifname"], s.pos + 1, e)); return
             used.add(id(m))
             m.multi_bus = len(self.buses) > 1 or len(rows) > 1
@@ -1730,8 +1797,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 if not m.running:
                     m.select(s.pos)
                     if not m.start():
+                        self._select_status("stopped: %s node %d did not reach OP: %s" % (b["ifname"], s.pos + 1, m.last_error))
                         self._error("OP", "%s node %d: %s" % (b["ifname"], s.pos + 1, m.last_error)); return
             except Exception as e:
+                self._select_status("stopped: %s node %d: %s" % (b["ifname"], s.pos + 1, e))
                 self._error("Select failed", "%s node %d: %s" % (b["ifname"], s.pos + 1, e)); self.log("select failed: %s" % e); return
             node = len(self.motors) + 1
             fr = ttk.Frame(self.node_tabs)
@@ -1748,8 +1817,26 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.motors.append({"node": node, "bus": b, "pos": s.pos, "master": m, "layout": lay, "frame": fr, "cfg": mc})
             self._apply_travel_override(self.motors[-1])
             self.log("node %d = %s slave %d (%s, %s)" % (node, b["ifname"], s.pos + 1, m.motor_type, getattr(m.spec, "part", "?")))
+        self._select_status("done: %d motor(s) read, in OP and running - %s" % (len(self.motors), ", ".join(
+            (mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]) for mo in self.motors)))
         self._fill_motor_strips()
         self._motor_chosen = False; self._pages_seen = set()
+        # every motor gets its saved limits now (the Limits tab applies them again when it is shown);
+        # a motor without saved limits keeps the specification defaults its master derived at select
+        for mo in self.motors:
+            mc = mo.get("cfg"); m = mo["master"]
+            if mc and mc.limits:
+                err = self._limits_scale_error(mc.limits, m.motor_type)
+                if err:
+                    self.log("limits (%s): the saved limits were NOT applied - %s The specification defaults are in force." % (mc.label(), err))
+                else:
+                    try:
+                        m.limits = Limits(**mc.limits)
+                        self.log("limits (%s) from the system configuration: %s" % (mc.label(), m.limits))
+                    except Exception as e:
+                        self.log("limits (%s): saved limits not applied (%s); the specification defaults are in force" % (mc.label(), e))
+            else:
+                self.log("limits (%s): specification defaults for a %s motor: %s" % (mc.label() if mc else "node %d" % mo["node"], m.motor_type, m.limits))
         self.node_tabs.select(0)
         self._activate_motor(self.motors[0])
         self._apply_limits()
@@ -1832,23 +1919,62 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if bad:
             self._error("Limits", "Not applied - above the actuator specification:\n\n" + "\n".join(bad) + "\n\nLower the value(s) and apply again.")
             return
+        scale_err = self._limits_scale_error(vals, self.master_.motor_type)
+        if scale_err:
+            self._error("Limits", "Not applied - " + scale_err); return
         self.master_.limits = Limits(**vals)
         mc = self._active_cfg()
         if mc is not None and mc.limits != vals:
             mc.limits = dict(vals); self._set_cfg_dirty()
         self.log("limits (%s): %s" % (self._active_label(), self.master_.limits))
 
+    @staticmethod
+    def _limits_scale_error(vals, motor_type):
+        """Rotary limits are N m/rad and N m; linear limits are N/m and N, a hundred times larger.
+        A set from the other type on a motor leaves it unable to move (Kp clamped to 200 N/m) or
+        unsafe, so it is refused with a reason."""
+        kp = float(vals.get("max_kp", 0) or 0); spring = float(vals.get("max_spring_nm", 0) or 0)
+        if motor_type == "linear" and (kp < 1000.0 or spring < 2.0):
+            return "Max Kp %g and Max spring %g look like rotary values (N m/rad, N m); a linear motor needs N/m and N - typically Max Kp 50000, Max spring 200. Fix the Limits tab for this motor." % (kp, spring)
+        if motor_type != "linear" and (kp > 5000.0 or spring > 100.0):
+            return "Max Kp %g and Max spring %g look like linear values (N/m, N); a rotary motor needs N m/rad and N m - typically Max Kp 200, Max spring 8. Fix the Limits tab for this motor." % (kp, spring)
+        return ""
+
+    def _coupled_targets(self):
+        """The active motor and, when it is in a coupled group, the rest of the group: a coupled
+        group is enabled, disabled and fault-reset as one, because a member left behind would
+        either be dragged by the others or trip the cross-disable guard. Returns [(master, label)]."""
+        out = [(self.master_, self._active_label())]
+        mc = self._active_cfg()
+        if mc and mc.group and self.motors and self.coupling_on():
+            for i in self.syscfg.group_members(mc.group):
+                if i < len(self.motors) and self.motors[i]["master"] is not self.master_:
+                    out.append((self.motors[i]["master"], self.motors[i]["cfg"].label()))
+        return out
+
+    def _group_note(self, targets):
+        mc = self._active_cfg()
+        if len(targets) > 1 and mc and mc.group:
+            return " + coupled group %s: %s" % (mc.group, ", ".join(lab for _, lab in targets[1:]))
+        return ""
+
     def _enable(self):
         if not self.master_ or not self.master_.running:
             messagebox.showwarning("Not ready", "Open the bus and select an Axon first"); return
-        self.master_.enable()
-        self.log("enable requested (node %s)" % getattr(self, "active_node", 1))
+        targets = self._coupled_targets()
+        for m, lab in targets:
+            if not m.running:
+                self.log("enable: %s skipped - its cyclic exchange is not running" % lab); continue
+            m.enable()
+        self.log("enable requested (%s%s)" % (targets[0][1], self._group_note(targets)))
 
     def _disable(self):
         if self.master_:
-            self.master_.targets.mode = D.MODES["OFF"]
-            self.master_.disable()
-            self.log("disable (node %s)" % getattr(self, "active_node", 1))
+            targets = self._coupled_targets()
+            for m, lab in targets:
+                m.targets.mode = D.MODES["OFF"]
+                m.disable()
+            self.log("disable (%s%s)" % (targets[0][1], self._group_note(targets)))
 
     def _on_motor_row(self, e=None):
         if getattr(self, "_syncing_tabs", False):
@@ -1898,6 +2024,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         lost) takes the others down with it, and a drift between members beyond the skew limit
         disables them all. Enabling again re-arms."""
         armed = getattr(self, "_group_armed", {})
+        if not self.coupling_on():
+            return
+        homing = bool(getattr(self, "_homing", False)) or getattr(self.runner, "homing", 0) > 0   # a search from the buttons or from a test step
         groups = {}
         for mo in self.motors:
             mc = mo.get("cfg")
@@ -1923,6 +2052,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     "; ".join(mo["master"].stop_reason or ("link lost" if mo["master"].link_lost_at else "faults [%s]" % mo["master"].telemetry.get("fault_flags", "")) for mo in down),
                     ", ".join(mo["cfg"].label() for mo in up) or "no other member was enabled"))
                 armed.pop(gname, None); self.move_gen = None; self.gens = {}
+                continue
+            if homing:                                   # a coupled home is guarded by the runner's mirror; re-base afterwards
+                armed[gname] = {mo["node"]: (mo["master"].position() or 0.0) for mo in members}
                 continue
             lead = members[0]
             lp = lead["master"].position()
@@ -1984,8 +2116,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _fault_reset(self):
         if self.master_:
-            self.master_.fault_reset()
-            self.master_.enable()
+            targets = self._coupled_targets()
+            for m, lab in targets:
+                if m.running:
+                    m.fault_reset()
+                    m.enable()
+            self.log("fault reset (%s%s)" % (targets[0][1], self._group_note(targets)))
 
     def _mode_changed(self):
         if self.master_ and self.master_.set_mode(D.MODES[self.var_mode.get()]):
@@ -2033,10 +2169,55 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return float(value) * (0.0254 if self.units_linear == "in" else 0.001)
         return float(value) * (1.0 if self.units == "rad" else math.pi / 180.0)
 
+    def coupling_on(self) -> bool:
+        """The Move page's switch: when off, coupled groups are treated as independent motors everywhere."""
+        v = getattr(self, "var_coupled", None)
+        return bool(v.get()) if v is not None else True
+
+    def _has_groups(self) -> bool:
+        return any(mo.get("cfg") and mo["cfg"].group for mo in self.motors) and any(
+            len([i for i in self.syscfg.group_members(g) if i < len(self.motors)]) >= 2 for g in {mo["cfg"].group for mo in self.motors if mo.get("cfg") and mo["cfg"].group})
+
+    def _coupling_clicked(self, e=None):
+        if not self._has_groups():
+            return
+        self.var_coupled.set(not self.var_coupled.get())
+        self._coupling_toggled()
+
+    def _coupling_toggled(self):
+        if not self.coupling_on():
+            self._group_armed = {}
+            self.log("coupled groups DECOUPLED by the Move page switch - members now move, home and enable independently; the skew guard is off")
+        else:
+            self.log("coupled groups active again")
+        self._update_coupling_indicator()
+        if hasattr(self, "_load_group_strip"):
+            self._load_group_strip()
+
+    def _update_coupling_indicator(self):
+        if not hasattr(self, "chk_coupled"):
+            return
+        if not self._has_groups():
+            self.var_coupled.set(True)
+            self.chk_coupled.configure(text="\u2610  No coupled motors in this system", bg="#d0d4d8", fg="#555", cursor="arrow")
+            return
+        groups = {}
+        for mo in self.motors:
+            mc = mo.get("cfg")
+            if mc and mc.group:
+                groups.setdefault(mc.group, []).append(mc.label())
+        desc = "; ".join("%s: %s" % (g, ", ".join(labs)) for g, labs in sorted(groups.items()) if len(labs) >= 2)
+        if self.coupling_on():
+            self.chk_coupled.configure(text="\u2611  COUPLED - %s - members move, home, enable, check and test together (click to decouple)" % desc,
+                                       bg="#2a9d4b", fg="white", cursor="hand2")
+        else:
+            self.chk_coupled.configure(text="\u2610  DECOUPLED (caution) - %s are driven as independent motors; a linked mechanism can be driven apart (click to couple)" % desc,
+                                       bg="#f0b429", fg="#3b2a00", cursor="hand2")
+
     def _group_masters(self):
         """The other members of the active motor's coupled group (they always move with it)."""
         mc = self._active_cfg()
-        if not mc or not mc.group:
+        if not mc or not mc.group or not self.coupling_on():
             return []
         idxs = self.syscfg.group_members(mc.group)
         return [self.motors[i]["master"] for i in idxs if i < len(self.motors) and self.motors[i]["master"] is not self.master_]

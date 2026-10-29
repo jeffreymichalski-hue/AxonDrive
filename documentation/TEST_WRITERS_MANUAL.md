@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.7.0.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.7.2.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -87,12 +87,19 @@ values first and lists what fails rather than storing a bad setting.
 
 **Coupled motors.** Motors that are mechanically linked are put in a coupled group on the Select
 page (click the COUPLED column: A, B, C; a group is one actuator type) and the group is saved in the
-system configuration with a skew limit (Limits page, mm or deg). A group's members always move
+system configuration with a skew limit (default 5 mm or 5 deg; Move page strip under the coupling bar, and the Limits page). A group's members always move
 together on the Move page's manual moves, and a `coupled_move` test step runs a saved move on the
-whole group: the step's node is the leader, the others mirror its targets every 5 ms relative to
-their own starting positions. Once every member is enabled the group is *armed*; from then on a
+whole group: the step's node names the group, the group's leader (its first member) runs the move,
+and the others mirror the leader's targets every 5 ms. Each follower has two settings of its own,
+edited on the Move page while a group member is the active motor and kept by Save System Config:
+*position delta* (mm or deg), a constant difference the follower holds ahead of the leader measured
+from each motor's center (approached at the move's speed, never stepped), and *time delta / phase*
+(s), how long after the leader the follower repeats each target, which is what shifts a sine or a
+sweep between the two. A sine or sweep move also carries its own `phase_s` (the Move page's Phase field, live only for a sine or sweep on a coupled motor): when non-zero it replaces the group's configured phase for that move. The strip with the skew limit, delta and phase sits directly under the coupling bar at the top of the Move page. The bar under the Move page heading shows the coupling state: grey when the system has no coupled motors, green while the groups are active, yellow when it is clicked off - then every member is driven, homed, enabled and tested as an independent motor and the skew guard is off, which is for freeing a jammed mechanism, not for normal use. Check
+and Test on the Move page act on every member: Check runs the move against each member's limits and
+travel, and Test runs it as a coupled move. Find Home on a member homes the whole group together: every member searches for its own stops at the same time on the same speeds (members of a linked mechanism push into the shared stop together; separate actuators find their own), and a member that fails takes the group down. Go Home returns the leader to its center while the followers mirror it to their centers plus their delta. Find Home All and Go Home All treat a group the same way. Enable, Disable and Fault reset act on the whole group when any member is the active motor, and an `enable` or `disable` step on a member node does the same (an enable that fails on one member disables the others again, so a group is never half enabled). Once every member is enabled the group is *armed*; from then on a
 member that leaves operation-enabled (fault, Disable, E-stop, link lost) takes the rest down with
-it, and a drift between members beyond the skew limit disables them all - in a test the step fails
+it, and an unintended skew between members (the difference of their tracking errors, so delta and phase do not count) beyond the skew limit disables them all - in a test the step fails
 with the reason, on the bench a dialog says which two drifted and by how much.
 
 **Multi-motor tests and synchronization.** Steps address motors by node number across the buses.
@@ -343,6 +350,21 @@ tests do not need rewriting when a second node is added.
 master's own protections — deadman, working-counter watchdog, spring-torque clamp, position window,
 velocity and current clamps — remain in force throughout a test. Nothing in a test file can raise
 them; the `limits` primitive can only set what the Limits page allows.
+
+### Multi-axis tests (tm01 and friends)
+
+A test whose steps touch more than one node (or use `coupled_move`) gets a `tm` id when it is saved from the
+editor; single-axis tests keep `t` (rotary) and `tL` (linear). For "every motor does its own thing at the
+same time" use the *parallel* type: one step list per node, and a `sync` step with the same label in each
+list is a barrier they all leave together. Give a `move` or `coupled_move` step a duration and it overrides
+the move's own timeout for that step (how long a continuous sine or sweep runs). On a coupled group the
+`enable`, `disable`, `deenergize`, `find_center` and `home` steps act on the whole group when any member is
+the step's node, and `coupled_move` runs the move on the group with the skew guard. `tests/tm01.json` is the
+RCM tester: group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
+(`mL10`, `mR10`) for 30 s, and de-energize; PASS means every step passed.
+
+In a *timed* test every step - actions included - starts at its own `start_s` in its own thread, so two
+steps on one node with the same start time run at the same time. Stagger them.
 
 ## 5. Node calibration file
 
