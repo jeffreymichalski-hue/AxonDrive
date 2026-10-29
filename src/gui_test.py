@@ -20,7 +20,7 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test)
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
 
@@ -400,8 +400,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move")   # no duration of their own
-    PALETTE_ORDER = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move")   # no duration of their own
+    PALETTE_ORDER = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -595,7 +595,8 @@ class TestPagesMixin:
             v_sync.set(s.params.get("label", "A") if s.op == "sync" else v_sync.get())
             e_sync.state(["!disabled"] if s.op == "sync" else ["disabled"])
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
-            lbl_hint.configure(text={"dwell": "a dwell always has a duration", "move": "duration: how long a sine or sweep runs, or the timeout of a ramp/step; it overrides the move's own timeout for this step",
+            lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connect page unless the step names one), select every motor",
+                                     "dwell": "a dwell always has a duration", "move": "duration: how long a sine or sweep runs, or the timeout of a ramp/step; it overrides the move's own timeout for this step",
                                      "sync": "parallel: a barrier every node with this label waits at; timed: a timestamped checkpoint",
                                      "coupled_move": "runs the move on the node's coupled group with the skew guard; duration as for a move"}.get(s.op, "actions have no duration; in a timed test every step starts at its start time, so give actions their own"))
 
@@ -952,6 +953,58 @@ class TestPagesMixin:
                 if hasattr(mv, key):
                     setattr(mv, key, val)
         return mv
+
+    def _system_setup_from_test(self, params):
+        """The `system` test step, run from the engine thread: on the Tk thread connect every ticked
+        interface (params["interfaces"] ticks those first), load params["config"] from systems/,
+        and select every motor. Returns (ok, detail) once the motors are running, or on failure."""
+        done = threading.Event(); out = {"ok": False, "detail": ""}
+        def finish(ok, detail):
+            out["ok"], out["detail"] = ok, detail; done.set()
+        def stage_select():
+            try:
+                cfg = params.get("config") or ""
+                if cfg:
+                    import os
+                    from .syscfg import SYSCFG_DIR
+                    if not self._try_load_syscfg(os.path.join(SYSCFG_DIR, cfg), quiet=True):
+                        finish(False, "system configuration %s was not accepted (see the log)" % cfg); return
+                for i, r in enumerate(self.select_rows):          # every Axon ticked
+                    r["on"] = bool(r["slave"].is_axon)
+                    try:
+                        vals = list(self.tree_nodes.item(str(i), "values")); vals[0] = "\u2611" if r["on"] else "\u2610"; self.tree_nodes.item(str(i), values=vals)
+                    except Exception:
+                        pass
+                self._select()
+                if not self.motors or any(not mo["master"].running for mo in self.motors):
+                    finish(False, "select did not start every motor (see the log)"); return
+                finish(True, "%d bus(es), %d motor(s) running%s: %s" % (len(self.buses), len(self.motors), (" with " + cfg) if cfg else "",
+                       ", ".join(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"] for mo in self.motors)))
+            except Exception as e:
+                finish(False, "system step failed: %s" % e)
+        def poll_connect(t0):
+            txt = self.lbl_connect.cget("text")
+            if txt.startswith("connected"):
+                stage_select(); return
+            if txt.startswith(("failed", "timed out")) or time.monotonic() - t0 > 60:
+                finish(False, "connect %s" % txt); return
+            self.after(100, poll_connect, t0)
+        def start():
+            try:
+                for n in params.get("interfaces") or []:
+                    if n in self.if_vars:
+                        self.if_vars[n].set(True)
+                if self.motors and all(mo["master"].running for mo in self.motors) and not params.get("reconnect"):
+                    stage_select(); return                      # already connected and selected: just (re)load the configuration
+                self._open()
+                if not self.buses:
+                    finish(False, "no interface is ticked on the Connect page; tick them or give params.interfaces"); return
+                poll_connect(time.monotonic())
+            except Exception as e:
+                finish(False, "system step failed: %s" % e)
+        self.after(0, start)
+        done.wait(120.0)
+        return out["ok"], out["detail"] or "system step timed out"
 
     def _group_of_node(self, node):
         """(member nodes with the leader first, skew SI, {node: (delta SI, phase s)}) of the coupled

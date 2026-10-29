@@ -359,8 +359,10 @@ same time" use the *parallel* type: one step list per node, and a `sync` step wi
 list is a barrier they all leave together. Give a `move` or `coupled_move` step a duration and it overrides
 the move's own timeout for that step (how long a continuous sine or sweep runs). On a coupled group the
 `enable`, `disable`, `deenergize`, `find_center` and `home` steps act on the whole group when any member is
-the step's node, and `coupled_move` runs the move on the group with the skew guard. `tests/tm01.json` is the
-RCM tester: group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
+the step's node, and `coupled_move` runs the move on the group with the skew guard. A `system` step (params `config`: a file under systems/; optional `interfaces`: NIC names to tick) connects every
+ticked interface, loads the configuration and selects every motor, so a test can run from a cold window in user
+mode; in a parallel or timed test it runs before the node lists start. `tests/tm01.json` is the
+RCM tester: it opens with a `system` step for mich_bench_1.json, then group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
 (`mL10`, `mR10`) for 30 s, and de-energize; PASS means every step passed.
 
 In a *timed* test every step - actions included - starts at its own `start_s` in its own thread, so two

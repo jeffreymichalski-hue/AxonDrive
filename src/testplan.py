@@ -4,6 +4,8 @@ Test types
   sequential   steps run one after another; a step completes before the next starts
   parallel     all steps start together (one per node), the test ends when all complete
   timed        every step has start_s; the engine starts it at that offset from test start
+  system       (step) connect every ticked interface, load params.config from systems/, select every motor;
+               params.interfaces (optional list of NIC names) ticks those first - the user-mode start
 
 Primitives (op)
   connect   open the bus and scan                      select    read the node interface, go OP
@@ -36,7 +38,7 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync")
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync")
 TEST_TYPES = ("sequential", "parallel", "timed")
 
 
@@ -66,6 +68,8 @@ class Step:
     params: Dict = field(default_factory=dict)
 
     def label(self) -> str:
+        if self.op == "system":
+            return "system (%s)" % (self.params.get("config") or "current configuration")
         if self.op == "move":
             return "move %s (node %d)" % (self.move_id, self.node)
         if self.op == "coupled_move":
@@ -175,11 +179,12 @@ class TestEngine:
     The GUI supplies `motion` - a MotionRunner that knows how to execute a Move - so the engine
     stays independent of Tk."""
 
-    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None):
+    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
-        self.group_of = group_of                 # node -> (member nodes, skew SI) for coupled_move; None = no coupling known
+        self.group_of = group_of                 # node -> (member nodes, skew SI, offsets) for coupled steps; None = no coupling known
+        self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
         self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
         self._barrier_lock = threading.Lock()
         self.results: List[StepResult] = []
@@ -254,9 +259,21 @@ class TestEngine:
                     if self.results[i].status == "fail":
                         self._mark_rest(i + 1, "skipped"); break
             elif t.type == "parallel":
+                # a system step (connect, configuration, select) runs first, before any node list starts
+                setup_fail = False
+                for i, s in enumerate(t.steps):
+                    if s.op == "system":
+                        self._exec(i, s, wait=True)
+                        if self.results[i].status == "fail":
+                            setup_fail = True
+                if setup_fail:
+                    self._mark_rest(0, "skipped", only_pending=True)
+                    raise StopIteration
                 # one sequential list per node, the nodes running at the same time
                 by_node = {}
                 for i, s in enumerate(t.steps):
+                    if s.op == "system":
+                        continue
                     by_node.setdefault(s.node, []).append(i)
                 def run_list(idxs):
                     for i in idxs:
@@ -273,7 +290,15 @@ class TestEngine:
                 for th in threads:
                     th.join()
             elif t.type == "timed":
-                order = sorted(range(len(t.steps)), key=lambda i: t.steps[i].start_s)
+                # a system step runs first; the clock for the timed steps starts after it
+                for i, s in enumerate(t.steps):
+                    if s.op == "system":
+                        self._exec(i, s, wait=True)
+                        if self.results[i].status == "fail":
+                            self._mark_rest(0, "skipped", only_pending=True)
+                            raise StopIteration
+                t0 = time.monotonic(); self._t0 = t0
+                order = sorted((i for i in range(len(t.steps)) if t.steps[i].op != "system"), key=lambda i: t.steps[i].start_s)
                 threads = []
                 for i in order:
                     s = t.steps[i]
@@ -284,6 +309,8 @@ class TestEngine:
                     th = threading.Thread(target=self._exec, args=(i, s, True), daemon=True); th.start(); threads.append(th)
                 for th in threads:
                     th.join()
+        except StopIteration:
+            pass                                             # the system step failed: nothing else runs
         except Exception as e:
             self.log("test engine error: %s" % e)
         finally:
@@ -324,6 +351,10 @@ class TestEngine:
 
     def _do(self, s: Step):
         mo = self.motion
+        if s.op == "system":
+            if self.system_setup is None:
+                return False, "the system step needs the GUI (connect, load the configuration, select every motor)"
+            return self.system_setup(dict(s.params))
         if s.op == "connect":
             return mo.connect()
         if s.op == "select":
