@@ -66,6 +66,7 @@ class Limits:
     position_window_rad: float = 6.5     # from the position at enable time (one full turn; the sweep needs the whole range)
     max_motor_current_a: float = 3.0
     max_spring_nm: float = 8.0           # Kp x |position error| is clamped to this: protects a bench supply
+    min_bus_voltage_v: float = 0.0       # a move fails when the bus sags below this (0 = not checked); catches supply droop and current-limit
 
 
 @dataclass
@@ -1043,6 +1044,9 @@ class AxonMaster:
             self.log("mode service write failed (%s): %s" % (why, e))
 
     def enable(self):
+        if self.enable_phase == "enabled" and (self.status_word & D.SW_OPERATION_ENABLED):
+            self.log("enable: already operation enabled - nothing to do")
+            return                                       # never re-run the handshake on a live drive: the 1.7 OFF step drops it
         if self.ctrl_profile == "sdo_mode":
             if self.enable_phase == "sdo":
                 return                                   # a sequence is already running
@@ -1053,6 +1057,7 @@ class AxonMaster:
             self.targets.mode = D.MODES["ACTUATOR_IMPEDANCE"]
             self.targets.kp = 0.0; self.targets.kd = 0.0; self.targets.effort_nm = 0.0
             self.targets.position_rad = self.position() or 0.0
+            self._sdo_mode_written = False               # set by the sequence once the mode (not the OFF) has been applied
             threading.Thread(target=self._sdo_enable_sequence, daemon=True).start()
             return
         if int(self.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_HARDWARE_STO_BIT:
@@ -1089,6 +1094,7 @@ class AxonMaster:
                     time.sleep(0.4)
                     continue
                 self._sdo_set_mode(self.targets.mode, "enable: floating impedance (attempt %d)" % attempt)
+                self._sdo_mode_written = True
                 if self._sdo_wait(lambda: fsm() == 2, 1.5):
                     break
                 self.log("enable: attempt %d - fsm_state %s after the mode write, expected running; %s" % (
@@ -1307,7 +1313,7 @@ class AxonMaster:
     def _sequence_enable(self, sw: int):
         if self.ctrl_profile == "sdo_mode":
             if self.enable_phase == "sdo":
-                if sw & D.SW_OPERATION_ENABLED:
+                if (sw & D.SW_OPERATION_ENABLED) and getattr(self, "_sdo_mode_written", True) and int(self.telemetry.get("fsm_state", 2)) == 2:
                     self.enable_phase = "enabled"
                     self.stop_reason = ""
                     self.enable_position = self.position() or 0.0

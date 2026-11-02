@@ -1084,7 +1084,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if mc.limits:
             for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
                 if key in mc.limits:
-                    self.lim_vars[key].set(round(float(mc.limits[key]) * self._k(), 4) if conv else float(mc.limits[key]))
+                    v = mc.limits.get(key, d_l if self._linear() else d_r)
+                    self.lim_vars[key].set(round(float(v) * self._k(), 4) if conv else float(v))
         else:
             try:
                 mc.limits = self._limits_si()
@@ -1243,7 +1244,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
                            ("max_kd", "Max Kd (N m s/rad)", "Max Kd (N s/m)", 5.0, 1000.0, False),
                            ("position_window_rad", "Position window from enable point (%(u)s)", "Position window from enable point (%(u)s)", 6.5, 0.20, True),
                            ("max_motor_current_a", "Max |motor current| (A)", "Max |motor current| (A)", 3.0, 3.0, False),
-                           ("max_spring_nm", "Max spring torque Kp x error (N m)", "Max spring force Kp x error (N)", 8.0, 200.0, False)]
+                           ("max_spring_nm", "Max spring torque Kp x error (N m)", "Max spring force Kp x error (N)", 8.0, 200.0, False),
+                           ("min_bus_voltage_v", "Min bus voltage (V)", "Min bus voltage (V)", 0.0, 0.0, False)]
         ttk.Label(grid, text="Limit", font=("TkDefaultFont", 9, "bold")).grid(row=0, column=0, sticky="w")
         ttk.Label(grid, text="Value", font=("TkDefaultFont", 9, "bold")).grid(row=0, column=1)
         ttk.Label(grid, text="Actuator specification (the ceiling)", font=("TkDefaultFont", 9, "bold")).grid(row=0, column=2, sticky="w", padx=(16, 0))
@@ -1868,13 +1870,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     kconv = self._k() if conv else 1.0
                     unit = (vu if key == "max_velocity_radps" else u if key == "position_window_rad" else "A" if key == "max_motor_current_a" else ("N" if lin else "N m"))
                     self.lim_spec_labels[key].configure(text="%s %s: %g %s" % (sp.part, what, round(bound * kconv, 3), unit))
+                elif key == "min_bus_voltage_v":
+                    self.lim_spec_labels[key].configure(text="(0 = not checked; a move fails when the bus sags below this: supply droop or current limit. 32 V bench supply: 28)")
                 else:
                     self.lim_spec_labels[key].configure(text="(no specification ceiling; firmware limits apply)" if sp is not None else "-")
         want = "linear" if lin else "rotary"
         if want != self.lim_type_applied or getattr(self, "_lim_spec_applied", None) is not getattr(self.master_, "spec", None):
             sd = self._spec_defaults_si()
             for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
-                d = sd[key] if sd else (d_l if lin else d_r)
+                d = sd.get(key, d_l if lin else d_r) if sd else (d_l if lin else d_r)
                 self.lim_vars[key].set(round(d * self._k(), 4) if conv else d)
             self.lim_type_applied = want
             self._lim_spec_applied = getattr(self.master_, "spec", None)
@@ -1905,7 +1909,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # ceilings for the bench, not speeds: 60 mm/s or 60 deg/s (a move runs at its own speed, under this), the working travel as the window, 3 A
         return {"max_velocity_radps": min(0.060, sp.no_load_speed) if lin else min(math.radians(60.0), sp.no_load_speed),
                 "max_effort_nm": 100.0 if lin else 5.0, "max_kp": 50000.0 if lin else 200.0, "max_kd": 1000.0 if lin else 5.0,
-                "position_window_rad": sp.travel, "max_motor_current_a": 3.0, "max_spring_nm": 200.0 if lin else 8.0}
+                "position_window_rad": sp.travel, "max_motor_current_a": 3.0, "max_spring_nm": 200.0 if lin else 8.0,
+                "min_bus_voltage_v": 0.0}
 
     def _apply_limits(self):
         if not self.master_:

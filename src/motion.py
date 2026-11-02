@@ -55,6 +55,7 @@ class Move:
     accel: float = 20.0                 # ramp
     period_s: float = 4.0               # sine
     phase_s: float = 0.0                # sine, sweep on a coupled group: the followers lag the leader by this (s); 0 = the group's configured phase
+    max_tracking: float = 0.0           # sine: the move fails when the motor lags its command by more than this (units) for 0.25 s; 0 = report the worst lag only
     duration_s: float = 2.0             # dwell
     # gains
     kp: float = 150.0

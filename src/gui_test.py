@@ -686,6 +686,7 @@ class TestPagesMixin:
                    ("phase_s", "Phase s", "f", 7),
                    ("speed", "Speed", "f", 7), ("accel", "Accel", "f", 7), ("period_s", "Period s", "f", 7), ("kp", "Kp", "f", 7), ("kd", "Kd", "f", 7),
                    ("completion", "Completion", ("timed", "continuous"), 11), ("timeout_s", "Timeout s", "f", 7), ("tolerance", "Tolerance", "f", 7),
+                   ("max_tracking", "Max tracking", "f", 7),
                    ("ff_torque_nm", "FF torque N m", "f", 7), ("gravity_nm", "Gravity N m", "f", 7), ("gravity_zero_deg", "Gravity zero deg", "f", 7)]
     FIELDS_PER_ROW = 15                     # Name .. Tolerance on the first row; FF torque, Gravity and Gravity zero on the second
 
@@ -833,7 +834,7 @@ class TestPagesMixin:
         """Unit captions under the fields follow the motor type: degrees for rotary, mm for linear."""
         u = self.units_linear if self.mv_vars["motor_type"].get() == "linear" else self.units
         units = {"name": "", "kind": "", "motor_type": "", "plus_limit": u + " from ctr", "minus_limit": u + " from ctr", "target": u + " from ctr",
-                 "amplitude": u, "speed": u + "/s", "accel": u + "/s\u00b2", "period_s": "s", "phase_s": "s (followers lag)", "kp": "N m/rad", "kd": "N m s/rad",
+                 "amplitude": u, "speed": u + "/s", "accel": u + "/s\u00b2", "period_s": "s", "phase_s": "s (followers lag)", "max_tracking": u + " (sine lag; 0 = report only)", "kp": "N m/rad", "kd": "N m s/rad",
                  "completion": "", "timeout_s": "s", "tolerance": u, "ff_torque_nm": "N m" if u in ("deg", "rad") else "N", "gravity_nm": "N m (m g r)" if u in ("deg", "rad") else "N", "gravity_zero_deg": u + " from ctr" if u in ("deg", "rad") else "-"}
         for key, lbl in self.mv_unit_labels.items():
             lbl.configure(text=units.get(key, ""))

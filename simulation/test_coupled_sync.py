@@ -54,9 +54,11 @@ def test_coupled_move():
                 masters[1].set_targets(position_rad=p, velocity_radps=0.0); time.sleep(0.002)
         th = threading.Thread(target=hold_back, daemon=True); th.start()
         mv2 = Move("L02", "step +10 mm", kind="step", node=1, motor_type="linear", units="mm", amplitude=10.0, plus_limit=30, minus_limit=30, timeout_s=4, tolerance=0.5, kp=20000, kd=300)
-        ok, detail = r.run_coupled_move(mv2, [1, 2], 0.0015, threading.Event())
+        engine_abort = threading.Event()
+        ok, detail = r.run_coupled_move(mv2, [1, 2], 0.0015, engine_abort)
         stop.set(); th.join(1)
         assert not ok and "skew" in detail, (ok, detail)
+        assert not engine_abort.is_set(), "a guard trip must fail the step, not abort the test (operator Stop is the only abort)"
         time.sleep(0.5)
         assert not (masters[0].status_word & D.SW_OPERATION_ENABLED) and not (masters[1].status_word & D.SW_OPERATION_ENABLED), "both members must be disabled"
         print("skew guard: %s" % detail)

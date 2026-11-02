@@ -22,5 +22,6 @@
   "completion": "continuous",
   "timeout_s": 30,
   "tolerance": 1.0,
-  "notes": "RCM tester: continuous sine for the step's duration (30 s)"
+  "notes": "RCM tester: continuous sine for the step's duration (30 s)",
+  "max_tracking": 0.0
 }

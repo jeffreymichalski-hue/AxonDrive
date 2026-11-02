@@ -351,6 +351,16 @@ master's own protections — deadman, working-counter watchdog, spring-torque cl
 velocity and current clamps — remain in force throughout a test. Nothing in a test file can raise
 them; the `limits` primitive can only set what the Limits page allows.
 
+### Why a test fails versus aborts
+
+**ABORTED** means an operator stopped it: the Test page's Stop, E-STOP, or the window closing. Everything else is a
+**FAIL** of the step that saw it, with the reason in the step's detail: a firmware fault (`faults [PHASE_IMBALANCE]`,
+`[OVER_CURRENT]` ...), a link loss, the coupled-group guard (skew, a member dropping out), a bus voltage below the
+`min_bus_voltage_v` limit (supply droop or a supply in current limit; set it on the Limits page, 0 = not checked), or a
+motor not following its sine: a sine move's `max_tracking` (units; 0 = off) is the lag behind the command, held for
+0.25 s after the first half period, that fails the move. Every sine step reports its worst tracking error, so set
+`max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy).
+
 ### Multi-axis tests (tm01 and friends)
 
 A test whose steps touch more than one node (or use `coupled_move`) gets a `tm` id when it is saved from the

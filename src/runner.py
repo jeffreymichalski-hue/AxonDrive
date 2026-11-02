@@ -227,6 +227,11 @@ class MotionRunner:
             return "fault: " + m.telemetry["fault_flags"]
         if not (m.status_word & D.SW_OPERATION_ENABLED):
             return "drive disabled" + ((": " + m.stop_reason) if getattr(m, "stop_reason", "") else "")
+        vmin = float(getattr(m.limits, "min_bus_voltage_v", 0.0) or 0.0)
+        if vmin > 0:
+            vb = m.telemetry.get("slow:bus_voltage__fxp_v")
+            if vb is not None and float(vb) < vmin:
+                return "bus voltage %.1f V below the %.1f V floor (supply droop or current limit)" % (float(vb), vmin)
         return None
 
     # ---- feed-forward ----
@@ -276,6 +281,11 @@ class MotionRunner:
             A, w = mv.to_rad(mv.amplitude), 2 * math.pi / max(mv.period_s, 0.05)
             t0 = time.monotonic()
             dur = mv.timeout_s
+            # not-following (stall) check, only when the move sets max_tracking: the motor must stay within it
+            # of the commanded sine after the first half period. The worst lag is always measured and reported,
+            # so a threshold can be set from real runs (a healthy PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm).
+            follow = mv.to_rad(mv.max_tracking) if getattr(mv, "max_tracking", 0.0) and mv.max_tracking > 0 else None
+            off_since = None; worst = 0.0
             while time.monotonic() - t0 < dur and not abort.is_set():
                 el = time.monotonic() - t0
                 pt = min(hi, max(lo, p0 + A * math.sin(w * el)))
@@ -284,9 +294,20 @@ class MotionRunner:
                 lost = self._drive_lost(m)
                 if lost:
                     return False, lost
+                p = m.position()
+                if p is not None and el > 0.5 * mv.period_s:
+                    err = abs(p - pt); worst = max(worst, err)
+                    if follow is not None and err > follow:
+                        off_since = off_since or time.monotonic()
+                        if time.monotonic() - off_since > 0.25:
+                            m.set_targets(position_rad=p, velocity_radps=0.0)
+                            return False, "motor not following the sine: %s behind the command for 0.25 s (max tracking %s) - stall, current limit or supply droop" % (
+                                self._fmt(err).lstrip("+"), self._fmt(follow).lstrip("+"))
+                    else:
+                        off_since = None
                 time.sleep(TICK_S)
             m.set_targets(position_rad=m.position() or p0, velocity_radps=0.0)
-            return (not abort.is_set()), ("sine ran %.1f s" % (time.monotonic() - t0))
+            return (not abort.is_set()), ("sine ran %.1f s, worst tracking error %s" % (time.monotonic() - t0, self._fmt(worst).lstrip("+")))
         if mv.kind == "sweep":
             return self._sweep(mv, lo, hi, abort)
         return False, "unsupported kind %s" % mv.kind
@@ -334,6 +355,7 @@ class MotionRunner:
         hist = []
         breach = {"why": "", "max_skew": 0.0, "ramp_until": t_start + (max(t_ramp.values()) if t_ramp else 0.0)}
         stop = threading.Event()
+        local_abort = threading.Event(); breach["abort"] = local_abort   # what the leader's move watches
 
         def leader_at(t_now, lag):
             if lag <= 0 or not hist:
@@ -388,7 +410,9 @@ class MotionRunner:
                         except Exception:
                             pass
                     self.log("%s: %s - every member disabled" % (tag, breach["why"]))
-                    abort.set(); stop.set(); return
+                    local_abort.set(); stop.set(); return         # ends this move; the test decides FAIL, not ABORTED
+                if abort.is_set():
+                    local_abort.set()                                # the operator's Stop reaches the leader's move too
                 time.sleep(0.005)
         for n, m in masters[1:]:
             m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
@@ -410,13 +434,15 @@ class MotionRunner:
         v_si = mv.to_rad(mv.speed) if getattr(mv, "speed", 0) and mv.speed > 0 else 0.0
         stop, th, breach = self._start_mirror(masters, skew_si, offsets, abort, "coupled move %s" % mv.move_id, speed_si=v_si)
         try:
-            ok, detail = self.run_move(mv, abort)
+            ok, detail = self.run_move(mv, breach["abort"])
             while ok and not abort.is_set() and time.monotonic() < breach["ramp_until"] and not breach["why"]:
                 time.sleep(0.01)                            # a short move: let the followers finish easing in their delta
         finally:
             stop.set(); th.join(1.0)
         if breach["why"]:
             return False, breach["why"]
+        if abort.is_set():
+            return False, "aborted"
         return ok, "coupled %s: %s" % (", ".join("node %d" % n for n, _ in masters), detail)
 
     def find_center_coupled(self, nodes, params: Dict, skew_si: float, abort: threading.Event) -> Tuple[bool, str]:
@@ -430,18 +456,25 @@ class MotionRunner:
         if masters is None:
             return False, why
         results = {}
+        local = threading.Event()                               # set by a failing member or by the operator's abort
         def work(n):
             try:
-                results[n] = self.find_center(n, params, abort)
+                results[n] = self.find_center(n, params, local)
             except Exception as e:
                 results[n] = (False, "find_center raised %s: %s" % (type(e).__name__, e))
             if not results[n][0]:
-                abort.set()                                     # the others stop too
+                local.set()                                     # the others stop too; the step fails, the test is not aborted
         threads = [threading.Thread(target=work, args=(n,), daemon=True) for n, _ in masters]
         for th in threads:
             th.start()
+        while any(th.is_alive() for th in threads):
+            if abort.is_set():
+                local.set()
+            time.sleep(0.02)
         for th in threads:
             th.join()
+        if abort.is_set():
+            return False, "aborted"
         bad = [n for n, _ in masters if not results.get(n, (False, ""))[0]]
         if bad:
             for n, m in masters:
@@ -468,7 +501,7 @@ class MotionRunner:
         v_si = self._conv(float(params.get("speed", 45.0)))
         stop, th, breach = self._start_mirror(masters, skew_si, offsets, abort, "coupled Go Home", speed_si=v_si)
         try:
-            ok, detail = self.home(lead_node, params, abort)
+            ok, detail = self.home(lead_node, params, breach["abort"])
             while ok and not abort.is_set() and time.monotonic() < breach["ramp_until"] and not breach["why"]:
                 time.sleep(0.01)                            # a short move: let the followers finish easing in their delta
         finally:
