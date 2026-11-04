@@ -57,7 +57,7 @@
         "slow": 8.0,
         "slow_zone": 20.0,
         "center": 25.0,
-        "ff": 205.0,
+        "ff": 135.0,
         "gravity_nm": 0.0,
         "gravity_zero_deg": 0.0,
         "search_force": 500.0
@@ -136,7 +136,7 @@
         "slow": 8.0,
         "slow_zone": 20.0,
         "center": 25.0,
-        "ff": 225.0,
+        "ff": 102.0,
         "gravity_nm": 0.0,
         "gravity_zero_deg": 0.0,
         "search_force": 500.0

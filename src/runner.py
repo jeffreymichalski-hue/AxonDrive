@@ -200,7 +200,7 @@ class MotionRunner:
         return True, "disabled"
 
     # ---- soft release: a graceful way down before the drive goes off ----
-    def soft_release(self, m, ff: float = 0.0, kp: float = None, kd: float = None, speed_si: float = None,
+    def soft_release(self, m, ff: Optional[float] = None, kp: float = None, kd: float = None, speed_si: float = None,
                      abort: Optional[threading.Event] = None, log_tag: str = "") -> str:
         """Bring one enabled motor to rest and then off, gently:
           1 hold where it is (kp/kd, gravity ff);
@@ -218,7 +218,7 @@ class MotionRunner:
             return "%s: drive not enabled - disabled" % tag
         g = default_gains("linear" if lin else "rotary")
         kp0 = float(kp if kp is not None else (m.targets.kp or g["kp"])); kd0 = float(kd if kd is not None else (m.targets.kd or g["kd"]))
-        ff0 = float(ff or 0.0)
+        ff0 = float(m.targets.effort_nm or 0.0) if ff is None else float(ff or 0.0)    # None = keep the feed-forward on the wire
         v_rel = float(speed_si if speed_si is not None else (0.005 if lin else math.radians(5.0)))   # 5 mm/s or 5 deg/s
         v_lim = 0.030 if lin else math.radians(30.0)                                                # "moving" during the ramps
         tol = 0.004 if lin else math.radians(2.0)                                                    # lead that means "not following"
@@ -277,6 +277,22 @@ class MotionRunner:
         m.targets.mode = D.MODES["OFF"]; m.disable()
         return "%s: %s, gains ramped to zero, disabled at %s" % (tag, "; ".join(notes) if notes else "no load term", self._deg(m.position() or 0.0))
 
+    def release_on_failure(self, masters, tag: str):
+        """A step failed: every listed master comes down through the soft release (in parallel, with the gains and
+        feed-forward that were on the wire) instead of a hard disable. Logs one line per motor."""
+        live = [m for m in masters if m is not None and m.running and (m.status_word & D.SW_OPERATION_ENABLED) and m.link_lost_at is None]
+        for m in masters:
+            if m is not None and m not in live:
+                try:
+                    m.targets.mode = D.MODES["OFF"]; m.disable()
+                except Exception:
+                    pass
+        if not live:
+            return
+        self.log("%s: soft release of %d motor(s) - lowering to rest, then ramping the gains to zero" % (tag, len(live)))
+        for n in self.soft_release_many([(m, {"ff": None, "kp": None, "kd": None, "tag": "%s" % tag}) for m in live]):
+            self.log(n)
+
     def soft_release_many(self, masters_params, abort: Optional[threading.Event] = None) -> list:
         """Release several motors at once, each in its own thread: masters_params is a list of
         (master, {"ff", "kp", "kd", "tag"}). Returns the per-motor descriptions."""
@@ -285,7 +301,7 @@ class MotionRunner:
             self.homing += 1                           # the coupled-group guard stands down while members come to rest
         def work(i, m, pr):
             try:
-                out[i] = self.soft_release(m, ff=pr.get("ff", 0.0), kp=pr.get("kp"), kd=pr.get("kd"), abort=abort, log_tag=pr.get("tag", ""))
+                out[i] = self.soft_release(m, ff=pr.get("ff", None), kp=pr.get("kp"), kd=pr.get("kd"), abort=abort, log_tag=pr.get("tag", ""))
             except Exception as e:
                 try:
                     m.targets.mode = D.MODES["OFF"]; m.disable()
@@ -549,12 +565,8 @@ class MotionRunner:
                                 self._fmt(abs(d)).lstrip("+"), lead_node, n, self._fmt(skew_si).lstrip("+"), self._fmt(lp - ref[lead_node]), self._fmt(p - ref[n]))
                             break
                 if breach["why"]:
-                    for n, m in masters:
-                        try:
-                            m.targets.mode = D.MODES["OFF"]; m.disable()
-                        except Exception:
-                            pass
-                    self.log("%s: %s - every member disabled" % (tag, breach["why"]))
+                    self.log("%s: %s - every member released" % (tag, breach["why"]))
+                    threading.Thread(target=self.release_on_failure, args=([m for n, m in masters], tag), daemon=True).start()
                     local_abort.set(); stop.set(); return         # ends this move; the test decides FAIL, not ABORTED
                 if abort.is_set():
                     local_abort.set()                                # the operator's Stop reaches the leader's move too
@@ -624,12 +636,8 @@ class MotionRunner:
             return False, "aborted"
         bad = [n for n, _ in masters if not results.get(n, (False, ""))[0]]
         if bad:
-            for n, m in masters:
-                try:
-                    m.targets.mode = D.MODES["OFF"]; m.disable()
-                except Exception:
-                    pass
-            return False, "; ".join("node %d: %s" % (n, results.get(n, (False, "no result"))[1]) for n, _ in masters) + " - every member disabled"
+            self.release_on_failure([m for n, m in masters], "coupled find_center")
+            return False, "; ".join("node %d: %s" % (n, results.get(n, (False, "no result"))[1]) for n, _ in masters) + " - every member released"
         trav = {n: self.nodes[n].travel_rad for n, _ in masters}
         note = ""
         if max(trav.values()) - min(trav.values()) > skew_si:
@@ -650,12 +658,8 @@ class MotionRunner:
         try:
             ok, detail = self.home(lead_node, params, breach["abort"])
             if not ok:
-                for n_, m_ in masters:                          # one member failed to home: the whole group stands down
-                    try:
-                        m_.targets.mode = D.MODES["OFF"]; m_.disable()
-                    except Exception:
-                        pass
-                detail = detail + " - every member disabled"
+                self.release_on_failure([m_ for n_, m_ in masters], "coupled home")   # one member failed to home: the whole group comes down gently
+                detail = detail + " - every member released"
             while ok and not abort.is_set() and time.monotonic() < breach["ramp_until"] and not breach["why"]:
                 time.sleep(0.01)                            # a short move: let the followers finish easing in their delta
         finally:
@@ -909,10 +913,10 @@ class MotionRunner:
         def fail(msg):
             m.sweep_active = False
             restore()
-            m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0)
-            m.disable()
-            self.log("find_center: %s - drive disabled" % msg)
-            return False, msg + " (drive disabled)"
+            m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0, effort_nm=ff, kp=kp, kd=kd)
+            self.log("find_center: %s - releasing" % msg)
+            self.release_on_failure([m], "find_center")
+            return False, msg + " (drive released)"
         try:
             for sgn in (+1.0, -1.0):
                 pos = m.position() or 0.0

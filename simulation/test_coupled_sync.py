@@ -59,8 +59,12 @@ def test_coupled_move():
         stop.set(); th.join(1)
         assert not ok and "skew" in detail, (ok, detail)
         assert not engine_abort.is_set(), "a guard trip must fail the step, not abort the test (operator Stop is the only abort)"
-        time.sleep(0.5)
-        assert not (masters[0].status_word & D.SW_OPERATION_ENABLED) and not (masters[1].status_word & D.SW_OPERATION_ENABLED), "both members must be disabled"
+        # the members now come down through the soft release (lower, ramp Kp/ff out, ramp Kd out): a few seconds
+        for _ in range(120):
+            time.sleep(0.1)
+            if not (masters[0].status_word & D.SW_OPERATION_ENABLED) and not (masters[1].status_word & D.SW_OPERATION_ENABLED):
+                break
+        assert not (masters[0].status_word & D.SW_OPERATION_ENABLED) and not (masters[1].status_word & D.SW_OPERATION_ENABLED), "both members must be disabled (after the soft release)"
         print("skew guard: %s" % detail)
     finally:
         for m in masters:

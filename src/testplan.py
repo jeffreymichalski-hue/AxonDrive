@@ -257,7 +257,8 @@ class TestEngine:
                         self._mark_rest(i, "aborted"); break
                     self._exec(i, s, wait=True)
                     if self.results[i].status == "fail":
-                        self._mark_rest(i + 1, "skipped"); break
+                        self._mark_rest(i + 1, "skipped")
+                        self._release_nodes({x.node for x in t.steps}, "step %d failed" % (i + 1)); break
             elif t.type == "parallel":
                 # a system step (connect, configuration, select) runs first, before any node list starts
                 setup_fail = False
@@ -283,6 +284,7 @@ class TestEngine:
                         if self.results[i].status == "fail":
                             for j in idxs[idxs.index(i) + 1:]:
                                 self.results[j].status = "skipped"
+                            self._release_nodes({t.steps[j].node for j in idxs}, "step %d failed" % (i + 1))
                             break
                 threads = [threading.Thread(target=run_list, args=(idxs,), daemon=True) for idxs in by_node.values()]
                 for th in threads:
@@ -309,11 +311,15 @@ class TestEngine:
                     th = threading.Thread(target=self._exec, args=(i, s, True), daemon=True); th.start(); threads.append(th)
                 for th in threads:
                     th.join()
+                if any(r.status == "fail" for r in self.results):
+                    self._release_nodes({x.node for x in t.steps}, "a timed step failed")
         except StopIteration:
             pass                                             # the system step failed: nothing else runs
         except Exception as e:
             self.log("test engine error: %s" % e)
         finally:
+            if self.abort.is_set():
+                self._release_nodes({x.node for x in t.steps}, "test stopped")
             self.running = False
             fails = [r for r in self.results if r.status == "fail"]
             aborted = any(r.status == "aborted" for r in self.results) or self.abort.is_set()
@@ -321,6 +327,33 @@ class TestEngine:
             self.duration_s = time.monotonic() - t0
             self.log("TEST %s %s in %.1f s" % (t.test_id, self.outcome, time.monotonic() - t0))
             self._write_result(t, t0)
+
+    def _release_nodes(self, nodes, why: str):
+        """A step failed or the test was stopped: the motors of these nodes (and their coupled groups) come down
+        through the runner's soft release, in parallel. Nothing is cut; E-STOP is the only hard stop."""
+        want = set()
+        for n in nodes:
+            want.add(int(n))
+            if self.group_of is not None:
+                try:
+                    info = self.group_of(int(n))
+                    if len(info[0]) >= 2:
+                        want.update(int(x) for x in info[0])
+                except Exception:
+                    pass
+        masters = []
+        for n in sorted(want):
+            try:
+                m = self.motion.get_master(n)
+            except Exception:
+                m = None
+            if m is not None and m not in masters:
+                masters.append(m)
+        if masters and hasattr(self.motion, "release_on_failure"):
+            try:
+                self.motion.release_on_failure(masters, why)
+            except Exception as e:
+                self.log("%s: release failed (%s)" % (why, e))
 
     def _mark_rest(self, start, status, only_pending=False):
         for r in self.results[start:]:
@@ -425,7 +458,14 @@ class TestEngine:
                 members, skew = list(info[0]), info[1]
                 if len(members) >= 2:
                     if s.op == "find_center":
-                        return mo.find_center_coupled(members, params, skew, self.abort, params_by_node={n: pnode(n) for n in members})
+                        # a coupled pair shares its load: the centre is accepted within 3 mm / 1.5 deg, as the Find Home button does
+                        by_node = {}
+                        for n in members:
+                            pn = pnode(n)
+                            lin = (mo.get_master(n).motor_type == "linear") if mo.get_master(n) is not None else True
+                            pn.setdefault("center_tolerance", 3.0 if lin else 1.5)
+                            by_node[n] = pn
+                        return mo.find_center_coupled(members, params, skew, self.abort, params_by_node=by_node)
                     return mo.home_coupled(members, params, skew, self.abort, info[2] if len(info) > 2 else {})
             if s.op == "find_center":
                 return mo.find_center(s.node, params, self.abort)
