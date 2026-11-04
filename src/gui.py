@@ -26,7 +26,7 @@ from tkinter import ttk, messagebox
 from . import axon_defs as D
 from .master import AxonMaster, PysoemBackend, SimBackend, Limits
 from .gui_test import TestPagesMixin
-from .syscfg import SystemConfig, SYSCFG_DIR, SYSCFG_TEMPLATE
+from .syscfg import SystemConfig, SYSCFG_DIR, SYSCFG_TEMPLATE, MODE_GAIN_DEFAULTS
 
 STEPS = ["1  Connect", "2  Select", "3  Limits", "4  Enable", "5  Move", "6  Test", "7  Monitor"]
 CONNECT_TIMEOUT_S = 20.0
@@ -893,7 +893,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.log("system config saved to %s" % self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
-        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move"):
+        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params"):
             lab = getattr(self, name, None)
             if lab is not None:
                 lab.configure(text=msg)
@@ -902,12 +902,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _set_cfg_dirty(self, dirty=True):
         self.syscfg.dirty = dirty
         self._syscfg_status()
-        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move"):
+        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move", "btn_save_cfg_params"):
             b = getattr(self, name, None)
             if b is not None:
                 b.state(["!disabled"] if dirty and self.motors else ["disabled"])
         if dirty:
-            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move"):
+            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params"):
                 lab = getattr(self, name, None)
                 if lab is not None:
                     lab.configure(text="")
@@ -1208,9 +1208,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if hasattr(self, "grp_box"):
             self._load_group_strip()
         self._update_coupling_indicator()
+        if hasattr(self, "var_hold_on_enable") and mc is not None:
+            self.var_hold_on_enable.set(bool(getattr(mc, "hold_on_enable", False)))
         if hasattr(self, "tv"):
             lin = m.motor_type == "linear"
-            self.tv["kp"].set(20000.0 if lin else 150.0); self.tv["kd"].set(300.0 if lin else 1.25)
+            self._load_mode_gains(getattr(self, "impedance_mode_override", None) or D.MODES["ACTUATOR_IMPEDANCE"])
             self.var_jog.set(5.0 if lin else 10.0); self.var_amp.set(5.0); self.var_goto_v.set(10.0 if lin else 15.0)
             self.var_sweep_v.set(10.0 if lin else 4.5); self.var_margin.set(3.0 if lin else 5.0)
         if hasattr(self, "mv_vars"):
@@ -1293,6 +1295,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.tree_motors.heading(key, text=head, anchor="center"); self.tree_motors.column(key, width=w, anchor="w" if key == "faults" else "center")
         self.tree_motors.pack(anchor="w", fill="x", pady=6)
         self.tree_motors.bind("<<TreeviewSelect>>", self._on_motor_row)
+        hrow = ttk.Frame(f); hrow.pack(anchor="w", pady=(0, 4))
+        self.var_hold_on_enable = tk.BooleanVar(value=False)
+        ttk.Checkbutton(hrow, text="Hold position on enable for the active motor (gravity-loaded axis: holds with the mode-5 gains and the Move page gravity feed-forward instead of floating)",
+                        variable=self.var_hold_on_enable, command=self._hold_on_enable_changed).pack(side="left")
         row = ttk.Frame(f); row.pack(anchor="w")
         ttk.Button(row, text="Enable", style="BigGreen.TButton", width=12, command=self._enable).pack(side="left")
         ttk.Button(row, text="Disable", style="Red.TButton", width=12, command=self._disable).pack(side="left", padx=6)
@@ -1349,6 +1355,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.grp_box = ttk.LabelFrame(f, text="Coupled group settings", padding=4)
         self.grp_rows = ttk.Frame(self.grp_box); self.grp_rows.pack(anchor="w", fill="x")
         self._build_move_library(f)
+        self._build_move_params(f)
         top = ttk.Frame(f); top.pack(anchor="w", fill="x")
         self.var_mode = tk.StringVar(value="ACTUATOR_IMPEDANCE")     # set by the buttons, never by hand
         ttk.Label(top, text="Motion mode:").pack(side="left")
@@ -1368,6 +1375,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
             ttk.Entry(g, textvariable=v, width=10).grid(row=1, column=c, padx=4)
         ttk.Button(g, text="Apply targets", command=self._apply_targets).grid(row=1, column=6, padx=10)
         ttk.Button(g, text="Hold here", command=self._hold_here).grid(row=1, column=7)
+        ttk.Button(g, text="Save gains for this mode", command=self._save_mode_gains).grid(row=1, column=8, padx=(14, 4))
+        self.lbl_mode_gains = ttk.Label(g, text="", foreground="#5c6670"); self.lbl_mode_gains.grid(row=1, column=9, sticky="w")
         arow = ttk.Frame(f); arow.pack(anchor="w", fill="x", pady=(6, 0))
         self.var_all_motors = tk.BooleanVar(value=False)
         ttk.Checkbutton(arow, text="All motors: every manual move below (jog, sine, step, ramp, sweep) runs on every enabled motor at once; the other motors move the same percentage of their travel",
@@ -1442,11 +1451,20 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.xscroll.pack(fill="x")
         self.t_end_offset = 0.0      # seconds behind the newest sample (0 = live edge)
         self.frozen_newest = None
-        pr = ttk.LabelFrame(f, text="Read a parameter or service by name (SDO)", padding=6); pr.pack(fill="x", pady=6)
-        self.var_pname = tk.StringVar(value="Limits__Motor__Effort__Upper_a")
-        ttk.Entry(pr, textvariable=self.var_pname, width=46).pack(side="left")
-        ttk.Button(pr, text="Read", command=self._read_param).pack(side="left", padx=6)
-        self.lbl_pval = ttk.Label(pr, text=""); self.lbl_pval.pack(side="left")
+        pr = ttk.LabelFrame(f, text="Read or write a parameter or service by name (SDO)", padding=6); pr.pack(fill="x", pady=6)
+        r1 = ttk.Frame(pr); r1.pack(anchor="w", fill="x")
+        self.var_pname = tk.StringVar(value="Sensing__Joint__Pos__value_ro")
+        ttk.Entry(r1, textvariable=self.var_pname, width=46).pack(side="left")
+        ttk.Button(r1, text="Read", command=self._read_param).pack(side="left", padx=6)
+        self.lbl_pval = ttk.Label(r1, text=""); self.lbl_pval.pack(side="left")
+        r2 = ttk.Frame(pr); r2.pack(anchor="w", fill="x", pady=(4, 0))
+        ttk.Label(r2, text="value").pack(side="left")
+        self.var_pwrite = tk.StringVar(value="")
+        ttk.Entry(r2, textvariable=self.var_pwrite, width=14).pack(side="left", padx=(4, 6))
+        self.btn_pwrite = ttk.Button(r2, text="Write + parameters_updated", command=self._write_param); self.btn_pwrite.pack(side="left")
+        self.btn_psave = ttk.Button(r2, text="save_parameters (to flash)", command=self._save_params); self.btn_psave.pack(side="left", padx=6)
+        ttk.Label(r2, text="writes need the drive disabled; the value takes effect at parameters_updated and is lost at power-off unless saved", foreground="#5c6670").pack(side="left", padx=6)
+        self.dev_only_monitor_row = r2                 # hidden in user mode (see gui_test._apply_mode)
         return f
 
     def _sync_signal_menu(self, keys):
@@ -1474,16 +1492,37 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Label(bar, text="tick the signals to plot").pack(side="left")
         ttk.Button(bar, text="All off", width=7, command=lambda: self._set_plots([]) or self._fill_signal_panel()).pack(side="right", padx=2)
         ttk.Button(bar, text="Done", width=7, command=lambda: (p.destroy(), setattr(self, "signal_panel", None))).pack(side="right", padx=2)
-        canvas = tk.Canvas(outer, width=760, height=420, highlightthickness=0)
+        # the checkbox grid lives in a Canvas (for the scrollbar), and a Canvas clips its embedded
+        # window to its own width - a fixed width here cut the third column off. The Canvas is sized
+        # to the grid's requested width in _fill_signal_panel instead, with a horizontal scrollbar
+        # as the fallback for a screen too narrow for the full grid.
+        canvas = tk.Canvas(outer, height=420, highlightthickness=0)
         sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y"); canvas.pack(side="left", fill="both", expand=True)
+        hsb = ttk.Scrollbar(outer, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=sb.set, xscrollcommand=hsb.set)
+        sb.pack(side="right", fill="y"); hsb.pack(side="bottom", fill="x"); canvas.pack(side="left", fill="both", expand=True)
         self.signal_inner = ttk.Frame(canvas)
         canvas.create_window((0, 0), window=self.signal_inner, anchor="nw")
         self.signal_inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(-1 * (e.delta // 120), "units"))
-        canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
-        canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+        self.signal_canvas = canvas
+        self.signal_panel_x = x
+        # wheel scrolling only while the pointer is over this panel: a global bind_all kept firing after the
+        # window was closed (TclError: invalid command name) and hijacked the main window's wheel
+        def _wheel(e, c=canvas):
+            try:
+                if not c.winfo_exists():
+                    return
+                if getattr(e, "num", None) == 4:
+                    c.yview_scroll(-1, "units")
+                elif getattr(e, "num", None) == 5:
+                    c.yview_scroll(1, "units")
+                elif getattr(e, "delta", 0):
+                    c.yview_scroll(-1 * (e.delta // 120), "units")
+            except tk.TclError:
+                pass
+        for w in (canvas, self.signal_inner):
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                w.bind(ev, _wheel)
         self.signal_panel = p
         self._fill_signal_panel()
 
@@ -1493,9 +1532,29 @@ class AxonGui(TestPagesMixin, tk.Tk):
         for w in self.signal_inner.winfo_children():
             w.destroy()
         names = sorted(self.plot_vars)
+        p = self.signal_panel
+        screen_w = p.winfo_screenwidth()
+        avail = screen_w - 60                                        # room for the panel border and the scrollbar
         cols = 3
-        for i, k in enumerate(names):
-            ttk.Checkbutton(self.signal_inner, text=k, variable=self.plot_vars[k], command=self._plots_changed).grid(row=i // cols, column=i % cols, sticky="w", padx=6, pady=1)
+        while True:
+            for w in self.signal_inner.winfo_children():
+                w.destroy()
+            for i, k in enumerate(names):
+                ttk.Checkbutton(self.signal_inner, text=k, variable=self.plot_vars[k], command=self._plots_changed).grid(row=i // cols, column=i % cols, sticky="w", padx=6, pady=1)
+            self.signal_inner.update_idletasks()
+            need_w = self.signal_inner.winfo_reqwidth()
+            if need_w <= avail or cols == 1:
+                break
+            cols -= 1                                                # too wide for the screen: fewer, wider columns
+        c = getattr(self, "signal_canvas", None)
+        if c is not None and c.winfo_exists():
+            need_h = self.signal_inner.winfo_reqheight()
+            c.configure(width=min(need_w, avail), height=min(need_h, 420))
+            c.configure(scrollregion=(0, 0, need_w, need_h))
+            # keep the panel on screen: slide it left if the grid would run past the right edge
+            x = min(getattr(self, "signal_panel_x", p.winfo_rootx()), max(0, screen_w - min(need_w, avail) - 40))
+            yy = self.mb_signals.winfo_rooty() + self.mb_signals.winfo_height()
+            p.geometry("+%d+%d" % (x, yy))
         self._signal_panel_dirty = False
 
     def _plots_changed(self):
@@ -1827,6 +1886,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # a motor without saved limits keeps the specification defaults its master derived at select
         for mo in self.motors:
             mc = mo.get("cfg"); m = mo["master"]
+            # hold-on-enable gains: the motor's mode-5 starting gains, so an enabled axis holds where it is
+            # instead of floating (a vertical linear fell to its lower stop under gravity on Nov 3)
+            try:
+                g = mc.gains_for_mode(D.MODES["ACTUATOR_IMPEDANCE"]) if mc else MODE_GAIN_DEFAULTS.get(m.motor_type, {}).get(5, {"kp": 0.0, "kd": 0.0})
+                m.hold_gains = (float(g["kp"]), float(g["kd"]))
+            except Exception:
+                m.hold_gains = None
+            m.gravity_model = self._gravity_model(mc)          # Move parameters: constant ff / hanging-load model
             if mc and mc.limits:
                 err = self._limits_scale_error(mc.limits, m.motor_type)
                 if err:
@@ -1963,6 +2030,23 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return " + coupled group %s: %s" % (mc.group, ", ".join(lab for _, lab in targets[1:]))
         return ""
 
+    def _hold_on_enable_changed(self):
+        mc = self._active_cfg()
+        if mc is not None:
+            mc.hold_on_enable = bool(self.var_hold_on_enable.get()); self._set_cfg_dirty()
+            self.log("%s: hold on enable %s (Save System Config to keep)" % (mc.label(), "ON" if mc.hold_on_enable else "off"))
+
+    def _hold_after_enable(self, m, mc, tries=0):
+        """Once the drive is operation-enabled, hold where it is with the mode-5 gains and the home ff."""
+        if m.enable_phase == "enabled" and (m.status_word & D.SW_OPERATION_ENABLED):
+            g = mc.gains_for_mode(D.MODES["ACTUATOR_IMPEDANCE"]); ff = self._gravity_ff(m, mc)
+            m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+            m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0, effort_nm=ff, kp=g["kp"], kd=g["kd"])
+            self.log("%s: holding at enable position (Kp %g, Kd %g, gravity ff %g)" % (mc.label(), g["kp"], g["kd"], ff))
+            return
+        if tries < 100 and m.enable_requested:
+            self.after(50, self._hold_after_enable, m, mc, tries + 1)
+
     def _enable(self):
         if not self.master_ or not self.master_.running:
             messagebox.showwarning("Not ready", "Open the bus and select an Axon first"); return
@@ -1971,6 +2055,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if not m.running:
                 self.log("enable: %s skipped - its cyclic exchange is not running" % lab); continue
             m.enable()
+            mc = next((mo["cfg"] for mo in self.motors if mo["master"] is m and mo.get("cfg")), None)
+            if mc is not None and mc.hold_on_enable:
+                self.after(50, self._hold_after_enable, m, mc)
         self.log("enable requested (%s%s)" % (targets[0][1], self._group_note(targets)))
 
     def _disable(self):
@@ -2050,6 +2137,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if not all(en):
                 down = [mo for mo, e in zip(members, en) if not e]
                 up = [mo for mo, e in zip(members, en) if e]
+                if all(not mo["master"].enable_requested and mo["master"].link_lost_at is None for mo in down):
+                    # AxonDrive itself disabled or de-energized the member (a step, a button): the group simply disarms
+                    armed.pop(gname, None); self._group_armed = armed
+                    continue
                 for mo in up:
                     mo["master"].targets.mode = D.MODES["OFF"]; mo["master"].disable()
                 self.log("coupled group %s: %s left operation-enabled (%s) - %s disabled to protect the coupling" % (
@@ -2128,9 +2219,81 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     m.enable()
             self.log("fault reset (%s%s)" % (targets[0][1], self._group_note(targets)))
 
+    def _mode_names(self):
+        return self.master_.mode_names if self.master_ else D.MODE_NAMES
+
+    def _mode_desc(self):
+        return self.master_.mode_desc if self.master_ else D.MODE_DESC
+
+    def _current_mode_no(self) -> int:
+        ov = getattr(self, "impedance_mode_override", None)
+        return int(ov) if ov is not None else D.MODES["ACTUATOR_IMPEDANCE"]
+
+    def _gravity_ff(self, m, mc=None):
+        """The motor's gravity feed-forward (N / N m) from its Find Home set, 0 when none is stored."""
+        if mc is None:
+            mc = next((mo.get("cfg") for mo in self.motors if mo["master"] is m), None)
+        if mc is None or m is None:
+            return 0.0
+        gm = self._gravity_model(mc)
+        if m.motor_type != "rotary":
+            return gm["ff"]
+        # rotary: the hanging-load model at the current angle from the node center (0 until the node is homed)
+        if not gm["gravity_nm"]:
+            return gm["ff"]
+        node = next((mo["node"] for mo in self.motors if mo["master"] is m), None)
+        cal = self.runner.nodes.get(node) if (node is not None and hasattr(self, "runner")) else None
+        if cal is None or cal.center_rad is None or not self.runner._cal_valid(node):
+            return gm["ff"]
+        ang = math.degrees((m.position() or cal.center_rad) - cal.center_rad)
+        return gm["ff"] + gm["gravity_nm"] * math.sin(math.radians(ang - gm["gravity_zero_deg"]))
+
+    def _load_mode_gains(self, mode_no: int):
+        """Put the motor's saved starting gains for this mode into the manual Kp/Kd fields, and its
+        gravity ff into the effort field: the manual jog / sine / step / hold then carry the load the
+        way Find Home and hold-on-enable do (a jog with effort 0 on the arm bench asked the spring to
+        lift the arm by itself - 2 mm x 20000 N/m is 40 N, nowhere near the load)."""
+        if not hasattr(self, "tv"):
+            return
+        mc = self._active_cfg()
+        from .syscfg import MODE_GAIN_DEFAULTS
+        if mc is not None:
+            g = mc.gains_for_mode(mode_no)
+        else:
+            t = self.master_.motor_type if self.master_ else "rotary"
+            g = MODE_GAIN_DEFAULTS.get(t, {}).get(mode_no, MODE_GAIN_DEFAULTS.get(t, {}).get(5, {"kp": 0.0, "kd": 0.0}))
+        self.tv["kp"].set(g["kp"]); self.tv["kd"].set(g["kd"])
+        if "effort_nm" in self.tv:
+            self.tv["effort_nm"].set(self._gravity_ff(self.master_, mc))
+        if hasattr(self, "lbl_mode_gains"):
+            self.lbl_mode_gains.configure(text="mode %d %s: Kp %g, Kd %g%s" % (mode_no, self._mode_names().get(mode_no, "unnamed"), g["kp"], g["kd"],
+                                          "" if (mc and str(mode_no) in mc.mode_gains) else " (type default; not yet saved for this motor)"))
+
+    def _save_mode_gains(self):
+        """Keep the manual Kp/Kd as this motor's starting gains for the current mode (Save System Config persists it)."""
+        mc = self._active_cfg()
+        if mc is None:
+            self._error("Mode gains", "No system configuration motor for the active tab"); return
+        try:
+            kp, kd = float(self.tv["kp"].get()), float(self.tv["kd"].get())
+        except (tk.TclError, ValueError):
+            self._error("Mode gains", "Kp and Kd must be numbers"); return
+        n = self._current_mode_no()
+        mc.set_gains_for_mode(n, kp, kd); self._set_cfg_dirty()
+        if n == D.MODES["ACTUATOR_IMPEDANCE"] and self.master_:
+            self.master_.hold_gains = (kp, kd)
+        self._load_mode_gains(n)
+        self.log("mode %d %s: starting gains for %s saved as Kp %g, Kd %g (Save System Config to keep)" % (n, self._mode_names().get(n, "unnamed"), mc.label(), kp, kd))
+
     def _mode_changed(self):
-        if self.master_ and self.master_.set_mode(D.MODES[self.var_mode.get()]):
-            self.log("mode %s" % self.var_mode.get())
+        if not self.master_:
+            return
+        want = D.MODES[self.var_mode.get()]
+        ov = getattr(self, "impedance_mode_override", None)       # developer: use this mode wherever impedance is meant
+        if ov is not None and want == D.MODES["ACTUATOR_IMPEDANCE"]:
+            want = ov
+        if self.master_.set_mode(want):
+            self.log("mode %s" % self._mode_names().get(want, want))
 
     def _apply_targets(self):
         if not self.master_:
@@ -2239,7 +2402,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         """Impedance mode with the type's gains, target at the current position."""
         lin = mm.motor_type == "linear"
         mm.targets.mode = D.MODES["ACTUATOR_IMPEDANCE"]
-        mm.set_targets(kp=20000.0 if lin else 150.0, kd=300.0 if lin else 1.25, effort_nm=0.0, position_rad=mm.position() or 0.0, velocity_radps=0.0)
+        mc = next((mo.get("cfg") for mo in self.motors if mo["master"] is mm), None)
+        g = mc.gains_for_mode(D.MODES["ACTUATOR_IMPEDANCE"]) if mc is not None else {"kp": 20000.0 if lin else 150.0, "kd": 300.0 if lin else 1.25}
+        mm.set_targets(kp=float(g["kp"]), kd=float(g["kd"]), effort_nm=self._gravity_ff(mm, mc), position_rad=mm.position() or 0.0, velocity_radps=0.0)
 
     def _start_others(self, kind, amount_field):
         """Start the same generator on every other enabled motor; amounts converted per motor."""
@@ -2421,9 +2586,70 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return
         try:
             v = self.master_.read_param(self.var_pname.get())
+            if self.var_pname.get().strip() == "mode" and v is not None:
+                self.lbl_pval.configure(text="= %d  %s" % (int(v), self._mode_desc().get(int(v), "unnamed mode"))); return
             self.lbl_pval.configure(text="= %s" % ("not found" if v is None else repr(v)))
         except Exception as e:
             self.lbl_pval.configure(text="error: %s" % e)
+
+    def _write_param(self):
+        """Developer: write one parameter (0x8001) or service (0x8002) by name, then parameters_updated."""
+        if not self.master_:
+            return
+        name, txt = self.var_pname.get().strip(), self.var_pwrite.get().strip()
+        try:
+            value = float(txt)
+        except ValueError:
+            self.lbl_pval.configure(text="value must be a number"); return
+        m = self.master_
+        try:
+            if name in m.params_by_name:
+                if m.status_word & D.SW_OPERATION_ENABLED:
+                    self._error("Write parameter", "Disable the drive first: parameters are written with the motor off, then parameters_updated applies them."); return
+                m.write_param(name, value, commit=True)
+                rb = m.read_param(name)
+                self.lbl_pval.configure(text="= %r (written, parameters_updated sent)" % rb)
+                self.log("parameter %s <- %r, parameters_updated; reads back %r" % (name, value, rb))
+            elif name in m.services_by_name:
+                if name == "mode":
+                    # a mode written here replaces ACTUATOR_IMPEDANCE everywhere the GUI would re-send it (Hold here,
+                    # Apply targets, jog, generated moves) until the drive is disabled or the override is cleared with 5
+                    iv = int(value)
+                    nm = self._mode_names().get(iv, "")
+                    if iv not in self._mode_names():
+                        self.lbl_pval.configure(text="mode %d is not in this firmware's mode table - refused" % iv); return
+                    if nm in ("STEPPER_POSITION", "STEPPER_VELOCITY", "SYS_ID", "ACTUATOR_VELOCITY", "OFF"):
+                        self.lbl_pval.configure(text="mode %d %s: not a closed-loop control mode on this firmware - refused (%s)" % (iv, nm, self._mode_desc().get(iv, "")))
+                        self.log("mode %d %s refused as an override" % (iv, nm)); return
+                    self.impedance_mode_override = None if iv == D.MODES["ACTUATOR_IMPEDANCE"] else iv
+                    m.targets.mode = iv
+                    m.set_mode(iv)
+                    rb = m.read_param("mode")
+                    desc = self._mode_desc().get(iv, "unnamed mode")
+                    self.lbl_pval.configure(text="mode <- %d, reads back %s: %s%s" % (iv, rb, desc, "" if self.impedance_mode_override is None else "  [override on]"))
+                    self.log("mode override: %d (%s); reads back %s - %s" % (iv, self._mode_names().get(iv, "unnamed"), rb, desc))
+                    self._load_mode_gains(iv)
+                    return
+                m.write_service(name, value)
+                self.lbl_pval.configure(text="service %s <- %r" % (name, value))
+                self.log("service %s <- %r" % (name, value))
+            else:
+                self.lbl_pval.configure(text="= not found")
+        except Exception as e:
+            self.lbl_pval.configure(text="error: %s" % e); self.log("write %s failed: %s" % (name, e))
+
+    def _save_params(self):
+        """Developer: ask the drive to save its parameters to flash (service save_parameters)."""
+        if not self.master_:
+            return
+        if not messagebox.askyesno("Save parameters", "Write the drive's current parameters to its flash? They then survive a power cycle."):
+            return
+        try:
+            self.master_.write_service("save_parameters", 1)
+            self.log("service save_parameters <- 1 (parameters written to the drive's flash)")
+            self.lbl_pval.configure(text="save_parameters sent")
+        except Exception as e:
+            self.lbl_pval.configure(text="error: %s" % e); self.log("save_parameters failed: %s" % e)
 
     def estop(self):
         for mo in self.motors:
@@ -2496,7 +2722,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.btn_fault.state(["!disabled"] if (sw & D.SW_FAULT) else ["disabled"])
         self.lbl_cia.configure(text="state: %s   (phase: %s)" % (D.cia402_state_name(sw), m.enable_phase or "-"),
                                foreground=OK if sw & D.SW_OPERATION_ENABLED else (BAD if sw & D.SW_FAULT else "black"))
-        self.lbl_flags.configure(text="status: %s   mode reported: %s" % (t.get("status_flags", ""), D.MODE_NAMES.get(int(t.get("slow:diag__mode", -1)), "-")))
+        self.lbl_flags.configure(text="status: %s   mode reported: %s" % (t.get("status_flags", ""), self._mode_names().get(int(t.get("slow:diag__mode", -1)), "-")))
         txt = ("faults: " + t["fault_flags"]) if t.get("fault_flags") else ""
         if t.get("info_flags"):
             txt += ("   " if txt else "") + "info: " + t["info_flags"]
@@ -2520,12 +2746,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.lbl_cycle.configure(text="cycles %d  wkc miss %d  cycle %.0f us" % (m.cycles, m.wkc_misses, m.cycle_jitter_us), foreground="black")
         if m.cycles % 10 == 0:
             w = m.last_wire
-            cmd_mode = D.MODE_NAMES.get(int(w.get("control_mode", -1)), "?")
+            mode_no = int(w.get("control_mode", -1))
+            cmd_mode = "%s (%d)" % (self._mode_names().get(mode_no, "unnamed"), mode_no) if mode_no >= 0 else "?"
             if not (sw & D.SW_OPERATION_ENABLED):
                 st = "drive not enabled"
             elif self.move_gen:
                 st = {"sine": "sine", "step": "step", "ramp": "ramp move", "jog": "jogging", "sweep": "sweeping between end stops"}.get(self.move_gen[0], self.move_gen[0])
-            elif cmd_mode == "ACTUATOR_IMPEDANCE" and w.get("gain__actuator_impedance_kp__fxp_nmprad", 0) == 0:
+            elif mode_no in (5, 7) and w.get("gain__actuator_impedance_kp__fxp_nmprad", 0) == 0:
                 st = "floating (Kp = Kd = 0)"
             else:
                 st = "holding"
@@ -2578,9 +2805,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
                    "SEEN   mode %s  position %s " + U + " from ctr%s  velocity %s " + U + "/s  effort_des %s " + EU + "  i_des %s A  i_act %s A  vbus %s V\n"
                    "        error = cmd - pos = %s " + U + "  ->  Kp * error = %s " + EU + " expected")
             self.lbl_wire.configure(text=fmt % (
-                    (g("control_mode", "%d") if m.ctrl_profile != "sdo_mode" else D.MODE_NAMES.get(m.targets.mode, "-")), int(w.get("control_word", 0)), deg("cmd__actuator__position__rad", w), deg("cmd__actuator__velocity__fxp_radps", w),
+                    (g("control_mode", "%d") if m.ctrl_profile != "sdo_mode" else self._mode_names().get(m.targets.mode, "-")), int(w.get("control_word", 0)), deg("cmd__actuator__position__rad", w), deg("cmd__actuator__velocity__fxp_radps", w),
                     g("cmd__actuator__effort__fxp_nm"), g("gain__actuator_impedance_kp__fxp_nmprad", "%.1f"), g("gain__actuator_impedance_kd__fxp_nmsprad", "%.2f"),
-                    (D.MODE_NAMES.get(int(t.get("slow:diag__mode", -1)), "-") if m.ctrl_profile != "sdo_mode" else "%s/%s" % (D.MODE_NAMES.get(m.sdo_mode_rb, "-"), m.FSM17.get(int(t.get("fsm_state", -1)), "?"))),
+                    (self._mode_names().get(int(t.get("slow:diag__mode", -1)), "-") if m.ctrl_profile != "sdo_mode" else "%s/%s" % (self._mode_names().get(m.sdo_mode_rb, "-"), m.FSM17.get(int(t.get("fsm_state", -1)), "?"))),
                     deg("position_rad", t), (" (PDO saturated, motor-derived)" if t.get("position_saturated") else ""), deg("actuator__velocity__fxp_radps", t),
                     r("actuator__effortDes__fxp"), r("motor__effortDes__a__fxp"), r("motor__effort__a__fxp"),
                     (r("slow:bus_voltage__fxp_v", "%.1f") if m.ctrl_profile != "sdo_mode" else "?"),
@@ -2637,7 +2864,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     break
                 time.sleep(0.02)
             disabled = m.motor_confirmed_off()
-            print("axondrive: %s - %s motor %s" % (why, getattr(m, "bus_name", "") or "", "de-energized (confirmed)" if disabled else "disable sent, not confirmed"))
+            axons = [sl for sl in (getattr(m, "slaves", None) or []) if getattr(sl, "is_axon", False)]
+            if not axons or not m.running:
+                print("axondrive: %s - %s: no motor on this bus" % (why, getattr(m, "bus_name", "") or ""))
+            else:
+                print("axondrive: %s - %s motor %s" % (why, getattr(m, "bus_name", "") or "", "de-energized (confirmed)" if disabled else "disable sent, not confirmed"))
             time.sleep(0.1)                          # a few more cycles carrying the disable
         except Exception as e:
             print("axondrive: de-energize on %s failed: %s" % (why, e))

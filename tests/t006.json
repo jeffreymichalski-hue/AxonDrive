@@ -1,0 +1,59 @@
+{
+  "test_id": "t006",
+  "name": "RCM tester: rotary sine, 30 s (3-motor bench)",
+  "description": "RCM movement test fixture, rotary axis only, on the three-motor bench (mich_bench_1.json: ML_001, ML_002, MR_003): the system step connects, loads the bench configuration and selects every motor; MR_003 (node 3) enables, finds its stops, runs the +/-10 deg 4 s sine for 30 s and de-energizes. The linears stay selected but never enabled. PASS = every step passed; the sine step reports its worst tracking error.",
+  "type": "sequential",
+  "dut": {
+    "name": "RCM_TEST_001",
+    "part_number": "001",
+    "require_serial": false
+  },
+  "steps": [
+    {
+      "op": "system",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "mich_bench_1.json"
+      }
+    },
+    {
+      "op": "enable",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "find_center",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "fast": 30.0,
+        "slow": 10.0,
+        "slow_zone": 8.0
+      }
+    },
+    {
+      "op": "move",
+      "node": 3,
+      "move_id": "mR10",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "deenergize",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ]
+}

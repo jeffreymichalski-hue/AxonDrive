@@ -65,6 +65,12 @@ class TestPagesMixin:
                 w.pack(anchor="w", fill="x", pady=6)
             else:
                 w.pack_forget()
+        row = getattr(self, "dev_only_monitor_row", None)      # the parameter Write row on the Monitor page
+        if row is not None:
+            if dev:
+                row.pack(anchor="w", fill="x", pady=(4, 0))
+            else:
+                row.pack_forget()
         if not dev and self.step < 5:
             self.goto(5)
 
@@ -780,6 +786,12 @@ class TestPagesMixin:
             ttk.Entry(hrow, textvariable=v, width=7).pack(side="left")
             ul = ttk.Label(hrow, text="", foreground="#777"); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
             v.trace_add("write", lambda *a: self._home_fields_changed())
+        # the gravity feed-forward is part of the same per-motor set (key "ff") but lives in its own
+        # "Move parameters" section under the move definition (_build_move_params), because it is not a
+        # Find Home speed: it is applied on top of every command the motor gets
+        for key in ("ff", "gravity_nm", "gravity_zero_deg"):
+            v = tk.StringVar(value="0"); self.home_vars[key] = v
+            v.trace_add("write", lambda *a: self._home_fields_changed())
         self._loading_home = False
         self._move_checked_ok = False
         self._loading_grp = False                   # the group strip itself is built under the coupling bar (gui.py)
@@ -886,6 +898,12 @@ class TestPagesMixin:
             setattr(mv, key, getattr(mv, key) * k)
         if mv.motor_type == "rotary":
             mv.gravity_zero_deg *= k
+        # Gravity / Gravity zero come from the Move parameters (the motor's model), never typed per move
+        gm = self._gravity_model(self._active_cfg() if hasattr(self, "_active_cfg") else None)
+        if mv.motor_type == "rotary":
+            mv.gravity_nm, mv.gravity_zero_deg = gm["gravity_nm"], gm["gravity_zero_deg"] * k
+        else:
+            mv.gravity_nm, mv.gravity_zero_deg = 0.0, 0.0
         return mv
 
     def _fields_from_move(self, mv: Move):
@@ -901,6 +919,7 @@ class TestPagesMixin:
         finally:
             self._loading_fields = False
         self.lbl_move_id.configure(text="id: %s" % mv.move_id)
+        self._apply_type_fields()
         if self.master_ and getattr(self.master_, "motor_type", None) and mv.motor_type != self.master_.motor_type:
             self.log("move %s is a %s move; this node is %s" % (mv.move_id, mv.motor_type, self.master_.motor_type))
         self._lock_move_type()
@@ -1410,6 +1429,72 @@ class TestPagesMixin:
             self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
+    def _build_move_params(self, parent):
+        """Per-motor gravity model, kept by Save System Config and applied on top of every command the
+        motor gets (hold on enable, Find Home, Go Home, jog, generated and runner moves, manual targets):
+          linear  - Gravity feed-forward (N): the constant load on the screw at center
+          rotary  - Gravity (N m) and Gravity zero (deg): a hanging load, torque = Gravity x sin(angle - zero)
+        The move definition's Gravity fields mirror these (read-only) so Check sees the same model."""
+        ttk.Label(parent, text="Move parameters (this motor)", style="Big.TLabel").pack(anchor="w", pady=(4, 0))
+        box = ttk.LabelFrame(parent, text="Kept by Save System Config", padding=6)
+        box.pack(anchor="w", fill="x", pady=(0, 6))
+        self.move_params_box = box
+        self.param_entries = {}
+        row = ttk.Frame(box); row.pack(anchor="w", fill="x")
+        ttk.Label(row, text="Linear Gravity Feed-forward:").pack(side="left")
+        e = ttk.Entry(row, textvariable=self.home_vars["ff"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["ff"] = e
+        ul = ttk.Label(row, text="", foreground="#777"); ul.pack(side="left"); self.home_unit_labels.append(("ff", ul))
+        ttk.Label(row, text="Rotational Gravity Torque (horizontal position):").pack(side="left", padx=(24, 0))
+        e = ttk.Entry(row, textvariable=self.home_vars["gravity_nm"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_nm"] = e
+        ttk.Label(row, text="N m", foreground="#777").pack(side="left")
+        ttk.Label(row, text="Rotational Gravity Angle (horizontal):").pack(side="left", padx=(16, 0))
+        e = ttk.Entry(row, textvariable=self.home_vars["gravity_zero_deg"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_zero_deg"] = e
+        ttk.Label(row, text="deg from ctr", foreground="#777").pack(side="left")
+        self.btn_save_cfg_params = ttk.Button(row, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.btn_save_cfg_params.pack(side="left", padx=(24, 3))
+        self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_params.pack(side="left", padx=4)
+
+    def _apply_type_fields(self):
+        """Grey the fields that do not apply to the active motor's type, and mirror the gravity model into the
+        move definition's (read-only) Gravity fields."""
+        lin = self._linear() if hasattr(self, "_linear") else (getattr(self.master_, "motor_type", "rotary") == "linear")
+        if hasattr(self, "param_entries"):
+            self.param_entries["ff"].configure(state="normal" if lin else "disabled")
+            for k in ("gravity_nm", "gravity_zero_deg"):
+                self.param_entries[k].configure(state="disabled" if lin else "normal")
+        if hasattr(self, "mv_widgets"):
+            for k in ("gravity_nm", "gravity_zero_deg"):
+                w = self.mv_widgets.get(k)
+                if w is not None:
+                    w.configure(state="disabled" if lin else "readonly")
+            self._mirror_gravity_into_move()
+
+    def _mirror_gravity_into_move(self):
+        """The move definition's Gravity / Gravity zero show the motor's parameters (0 for a linear motor)."""
+        if not hasattr(self, "mv_vars") or not hasattr(self, "home_vars") or "gravity_nm" not in self.home_vars:
+            return
+        lin = self._linear() if hasattr(self, "_linear") else False
+        was = getattr(self, "_loading_fields", False)
+        self._loading_fields = True
+        try:
+            for k in ("gravity_nm", "gravity_zero_deg"):
+                val = "0" if lin else (self.home_vars[k].get() or "0")
+                if self.mv_vars[k].get() != val:
+                    self.mv_vars[k].set(val)
+        finally:
+            self._loading_fields = was
+
+    def _gravity_model(self, mc):
+        """{'ff', 'gravity_nm', 'gravity_zero_deg'} from a motor's stored home set."""
+        h = (mc.home if mc is not None else None) or {}
+        out = {}
+        for k in ("ff", "gravity_nm", "gravity_zero_deg"):
+            try:
+                out[k] = float(h.get(k, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                out[k] = 0.0
+        return out
+
     # ---- Find Home speeds, per motor ----
     def _home_params(self):
         """The active motor's Find Home speeds (deg/s or mm/s) from the fields, else its stored/default set."""
@@ -1432,15 +1517,22 @@ class TestPagesMixin:
         mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
         mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
         p = home_params(mt, mc.home if mc else None)
+        stored = (mc.home if mc else None) or {}
         self._loading_home = True
         try:
             for k, v in self.home_vars.items():
-                v.set("%g" % p[k])
+                val = p.get(k, stored.get(k, 0.0))
+                try:
+                    v.set("%g" % float(val))
+                except (TypeError, ValueError):
+                    v.set("0")
             u = "mm" if mt == "linear" else "deg"
+            uff = "N" if mt == "linear" else "N m"
             for k, ul in self.home_unit_labels:
-                ul.configure(text=(u if k == "slow_zone" else u + "/s"))
+                ul.configure(text=(uff if k == "ff" else (u if k == "slow_zone" else u + "/s")))
         finally:
             self._loading_home = False
+        self._apply_type_fields()
 
     def _home_fields_changed(self):
         if getattr(self, "_loading_home", False):
@@ -1456,6 +1548,9 @@ class TestPagesMixin:
                 return
         if vals != mc.home:
             mc.home = vals; self._set_cfg_dirty()
+        if self.master_ is not None:
+            self.master_.gravity_model = self._gravity_model(mc)
+        self._mirror_gravity_into_move()
 
     def _poll_runner_progress(self, what):
         """While a Find Home or Go Home runs, the check box shows the runner's progress, one line per motor."""
@@ -1557,7 +1652,14 @@ class TestPagesMixin:
             k = 1000.0 if lead["cfg"].type == "linear" else 180.0 / math.pi
             skew_si = self.syscfg.group_skew(g) / k
             if what == "find":
-                res = self.runner.find_center_coupled(nodes, hp, skew_si, ab)
+                # every member searches on the leader's speeds but with its own gravity ff
+                by_node = {}
+                for mo in ms:
+                    p = dict(hp)
+                    own = home_params(mo["master"].motor_type, mo["cfg"].home if mo.get("cfg") else None)
+                    p["ff"] = float(own.get("ff", 0.0) or 0.0)
+                    by_node[mo["node"]] = p
+                res = self.runner.find_center_coupled(nodes, hp, skew_si, ab, params_by_node=by_node)
             else:
                 offsets = {}
                 for mo in ms[1:]:

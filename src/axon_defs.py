@@ -24,6 +24,11 @@ IDX_TXPDO_MAP = 0x1A00
 CYCLE_PERIOD_S = 0.0025  # 400 Hz, the rate the Synapse master runs
 
 # --- control modes (interfaces/enums.hpp) -----------------------------------
+# Control modes differ between firmware generations. 3.x (and the dev 3.0 builds): the table below.
+# 1.7.x releases (axon_common_enums.csv at release_fw_1.7.3-2): 6 JOINT_TORQUE, 7 JOINT_IMPEDANCE,
+# 8 JOINT_POSITION, 9 STEPPER_POSITION, 10 STEPPER_VELOCITY, 11 SYS_ID. The same number means a
+# different thing on each: mode 10 is an open-loop stepper spin on 1.7 (it ran a joint into its stop
+# on Nov 2 2026). AxonMaster picks the table from the reported firmware_version.
 MODES = {
     "OFF": 0,
     "MOTOR_CURRENT": 1,
@@ -32,9 +37,59 @@ MODES = {
     "ACTUATOR_EFFORT": 4,
     "ACTUATOR_IMPEDANCE": 5,
     "ACTUATOR_VELOCITY": 6,
+    "STEPPER_POSITION": 7,
+    "STEPPER_VELOCITY": 8,
+    "SYS_ID": 9,
     "CASCADE_POSITION": 11,
 }
+MODES_1P7 = {
+    "OFF": 0,
+    "MOTOR_CURRENT": 1,
+    "MOTOR_POSITION": 2,
+    "MOTOR_VELOCITY": 3,
+    "ACTUATOR_EFFORT": 4,
+    "ACTUATOR_IMPEDANCE": 5,
+    "JOINT_TORQUE": 6,
+    "JOINT_IMPEDANCE": 7,
+    "JOINT_POSITION": 8,
+    "STEPPER_POSITION": 9,
+    "STEPPER_VELOCITY": 10,
+    "SYS_ID": 11,
+}
 MODE_NAMES = {v: k for k, v in MODES.items()}
+MODE_NAMES_1P7 = {v: k for k, v in MODES_1P7.items()}
+
+MODE_DESC = {
+    0:  "OFF: gate driver off, no torque; the joint is free",
+    1:  "MOTOR_CURRENT: open-loop q-axis current from cmd__motor__effort (A); no position or velocity loop",
+    2:  "MOTOR_POSITION: motor-side position loop on cmd__motor__position (motor rad, before the gear)",
+    3:  "MOTOR_VELOCITY: motor-side velocity loop on cmd__motor__velocity (motor rad/s); used by Spin",
+    4:  "ACTUATOR_EFFORT: output torque/force from cmd__actuator__effort, friction-compensated, no stiffness",
+    5:  "ACTUATOR_IMPEDANCE: output-frame spring-damper on cmd__actuator__* with the PDO gains; AxonDrive's normal mode",
+    6:  "ACTUATOR_VELOCITY: output velocity loop; refused by AxonDrive (the 6.2 driver maps it to OFF)",
+    7:  "STEPPER_POSITION: open-loop stepper-style commutation to Control__Stepper__position (bring-up only)",
+    8:  "STEPPER_VELOCITY: open-loop stepper-style rotation at Control__Stepper__velocity - runs until stopped (bring-up only)",
+    9:  "SYS_ID: system-identification excitation per Motor_drive__Sys_id_mode (do not use on a loaded joint)",
+    11: "CASCADE_POSITION: position PI -> clamped velocity reference -> velocity PI -> effort; position command only",
+}
+MODE_DESC_1P7 = {
+    0:  MODE_DESC[0], 1: MODE_DESC[1], 2: MODE_DESC[2], 3: MODE_DESC[3], 4: MODE_DESC[4],
+    5:  "ACTUATOR_IMPEDANCE: linear builds: actuator-frame spring-damper on cmd__actuator__*; ROTARY builds: the joint impedance controller on cmd__joint__* with gain__joint_impedance_* (AxonDrive maps its commands there)",
+    6:  "JOINT_TORQUE: joint-frame torque control on cmd__joint__effort through the series-elastic model",
+    7:  "JOINT_IMPEDANCE: joint-frame spring-damper on cmd__joint__* with gain__joint_impedance_*",
+    8:  "JOINT_POSITION: joint-frame position loop on cmd__joint__position",
+    9:  "STEPPER_POSITION: open-loop stepper-style commutation (bring-up only)",
+    10: "STEPPER_VELOCITY: open-loop stepper-style rotation at Control__Stepper__velocity - runs until stopped; never on a joint",
+    11: "SYS_ID: system-identification excitation (do not use on a loaded joint)",
+}
+
+def mode_tables(firmware_version: str):
+    """(MODES, MODE_NAMES, MODE_DESC) for a reported firmware_version string ('1.7', '3.0', ...)."""
+    v = str(firmware_version or "").strip()
+    if v.startswith("1.") or v.startswith("2."):
+        return MODES_1P7, MODE_NAMES_1P7, MODE_DESC_1P7
+    return MODES, MODE_NAMES, MODE_DESC
+
 
 # --- CiA 402 control word commands (cia402_fsm.hpp) --------------------------
 CW_DISABLE_VOLTAGE = 0x0000
@@ -87,6 +142,12 @@ FAULT0_BITS = ["GATE_DRIVER", "PHASE_OVERCURRENT", "PHASE_IMBALANCE", "BUS_VOLTA
 FAULT1_BITS = ["PHASE_A_OC", "PHASE_B_OC", "PHASE_C_OC", "MOSFET_A_OT", "MOSFET_B_OT", "MOSFET_C_OT",
                "DRIVER_OT", "STO_LOAD_SW_A", "STO_LOAD_SW_B", "STO_TPLD_A", "STO_TPLD_B", "PMIC",
                "WATCHDOG", "ICMU_MOTOR_CRC", "ICMU_OUTPUT_CRC", "HW_TRIP_LATCHED"]
+# 1.x releases use a different fault / warning layout (axon_common_enums.csv at release_fw_1.7.3-2: FaultTypes
+# and WarningTypes). Every set fault bit stops the motor on 1.x (the FSM goes to fault), so there is no stopping mask.
+FAULT_BITS_1P7 = ["ECAT_WATCHDOG", "DRIVER", "ESTOP", "NAN", "DRV", "", "CMP_TO", "OUT_TO",
+                  "THERMAL", "MOTOR", "ACTUATOR", "JOINT", "", "", "", ""]
+WARN_BITS_1P7 = ["", "", "APS_DATA", "INCONSISTENT_POS", "INVALID_IDX_LOC", "MTR_COMM_INCMPLT", "THERMAL", "MOTOR",
+                 "ACTUATOR", "JOINT", "BUS_VOLTAGE", "FXP_OOB", "APS_OOB", "", "", ""]
 STATUS0_FAULT_PRESENT_BIT = 1 << 8
 STATUS0_MOTOR_DISABLED_BIT = 1 << 12
 STATUS0_HARDWARE_STO_BIT = 1 << 14     # faults.c update_status0_flags: set while the E-stop input is asserted

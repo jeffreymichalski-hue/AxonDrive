@@ -160,7 +160,9 @@ class MotionRunner:
         m.limits = Limits(**vals)
         return True, str(m.limits)
 
-    def enable(self, node=None) -> Tuple[bool, str]:
+    def enable(self, node=None, hold: bool = False, kp: float = None, kd: float = None, ff: float = 0.0) -> Tuple[bool, str]:
+        """Enable; with hold=True the joint holds its current position (kp/kd, feed-forward ff) as soon as it is
+        operation-enabled instead of floating - for an axis that would otherwise fall under its load."""
         if node is not None: self.set_node(node)
         m = self._m()
         m.enable()
@@ -172,6 +174,13 @@ class MotionRunner:
                 t1 = time.monotonic()
                 while "COMMUTATION_INCOMPLETE" in m.telemetry.get("info_flags", "") and time.monotonic() - t1 < 5.0:
                     self._kick(m); time.sleep(TICK_S)
+                if hold:
+                    dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
+                    m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+                    m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0, effort_nm=float(ff or 0.0),
+                                  kp=float(kp if kp is not None else dkp), kd=float(kd if kd is not None else dkd))
+                    self._kick(m)
+                    return True, "enabled at %s and holding (Kp %g, Kd %g, ff %g)" % (self._deg(m.enable_position or 0.0), kp if kp is not None else dkp, kd if kd is not None else dkd, ff or 0.0)
                 return True, "enabled at %s" % self._deg(m.enable_position or 0.0)
             if not m.enable_requested and m.enable_phase == "":
                 return False, m.last_error or "enable refused"
@@ -235,8 +244,29 @@ class MotionRunner:
         return None
 
     # ---- feed-forward ----
-    def _ff(self, mv: Move, pos_rad: float, center_rad: float) -> float:
-        """Constant + gravity feed-forward at this position (N m at the output)."""
+    def _node_center(self, node) -> Optional[float]:
+        cal = self.nodes.get(node)
+        return cal.center_rad if (cal is not None and cal.center_rad is not None and self._cal_valid(node)) else None
+
+    def _model_ff(self, m, pos_rad: float, center_rad: Optional[float]) -> float:
+        """The motor's own gravity model (Move parameters, set on the master by the GUI): a constant
+        feed-forward plus, for a rotary, a hanging load Gravity x sin(angle from center - Gravity zero)."""
+        gm = getattr(m, "gravity_model", None)
+        if not gm:
+            return 0.0
+        out = float(gm.get("ff", 0.0) or 0.0)
+        gnm = float(gm.get("gravity_nm", 0.0) or 0.0)
+        if gnm and getattr(m, "motor_type", "") == "rotary" and center_rad is not None:
+            ang = math.degrees(pos_rad - center_rad)
+            out += gnm * math.sin(math.radians(ang - float(gm.get("gravity_zero_deg", 0.0) or 0.0)))
+        return out
+
+    def _ff(self, mv: Move, pos_rad: float, center_rad: float, m=None) -> float:
+        """Feed-forward at this position (N m / N at the output): the move's own FF torque plus the motor's
+        gravity model. A motor without a model (older configurations) falls back to the move's Gravity fields."""
+        m = m if m is not None else self._m()
+        if getattr(m, "gravity_model", None):
+            return mv.ff_torque_nm + self._model_ff(m, pos_rad, center_rad)
         ang = mv.from_rad(pos_rad - center_rad) if mv.motor_type == "rotary" else 0.0
         return mv.ff_torque_nm + mv.gravity_nm * math.sin(math.radians(ang - mv.gravity_zero_deg))
 
@@ -307,6 +337,9 @@ class MotionRunner:
                         off_since = None
                 time.sleep(TICK_S)
             m.set_targets(position_rad=m.position() or p0, velocity_radps=0.0)
+            if A > 0 and worst >= 0.9 * A:
+                return False, "motor did not follow the sine at all: worst tracking error %s of a %s amplitude (stalled, load not lifted, or disabled)" % (
+                    self._fmt(worst).lstrip("+"), self._fmt(A).lstrip("+"))
             return (not abort.is_set()), ("sine ran %.1f s, worst tracking error %s" % (time.monotonic() - t0, self._fmt(worst).lstrip("+")))
         if mv.kind == "sweep":
             return self._sweep(mv, lo, hi, abort)
@@ -385,7 +418,9 @@ class MotionRunner:
                     f = min(1.0, (now - t_start) / t_ramp[n]) if t_ramp[n] > 0 else 1.0
                     tgt = (pos - ref[lead_node]) + ref[n] + delta0[n] + (delta[n] - delta0[n]) * f
                     cmd[n] = tgt
-                    m.set_targets(position_rad=tgt, velocity_radps=vel, kp=kp, kd=kd, effort_nm=ff)
+                    # the leader's effort carries the leader's gravity model; swap it for this member's own
+                    ff_n = ff - self._model_ff(lead, pos, self._node_center(lead_node)) + self._model_ff(m, tgt, self._node_center(n))
+                    m.set_targets(position_rad=tgt, velocity_radps=vel, kp=kp, kd=kd, effort_nm=ff_n)
                     self._kick(m)                                   # the followers' deadmen are fed here
                 for n, m in masters:
                     if not (m.status_word & D.SW_OPERATION_ENABLED) or m.link_lost_at is not None:
@@ -445,7 +480,7 @@ class MotionRunner:
             return False, "aborted"
         return ok, "coupled %s: %s" % (", ".join("node %d" % n for n, _ in masters), detail)
 
-    def find_center_coupled(self, nodes, params: Dict, skew_si: float, abort: threading.Event) -> Tuple[bool, str]:
+    def find_center_coupled(self, nodes, params: Dict, skew_si: float, abort: threading.Event, params_by_node: Optional[Dict] = None) -> Tuple[bool, str]:
         """Find Home for a coupled group: every member searches for its own stops at the same time,
         on the same speeds, each in its own thread. The members are not mirrored while homing:
         mirroring would drive a follower that starts at a different point of its stroke into its
@@ -459,7 +494,9 @@ class MotionRunner:
         local = threading.Event()                               # set by a failing member or by the operator's abort
         def work(n):
             try:
-                results[n] = self.find_center(n, params, local)
+                # speeds come from the leader's set (the members search in step); the gravity ff is each
+                # member's own - a follower on the heavier end of an arm needs its own number
+                results[n] = self.find_center(n, (params_by_node or {}).get(n, params), local)
             except Exception as e:
                 results[n] = (False, "find_center raised %s: %s" % (type(e).__name__, e))
             if not results[n][0]:
@@ -610,7 +647,7 @@ class MotionRunner:
         timeout = float(params.get("timeout_s", 20.0))
         dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
-        m.set_targets(kp=float(params.get("kp", dkp)), kd=float(params.get("kd", dkd)), effort_nm=0.0)
+        m.set_targets(kp=float(params.get("kp", dkp)), kd=float(params.get("kd", dkd)), effort_nm=float(params.get("ff", 0.0) or 0.0))
         pos = m.position() or center
         sgn = 1.0 if center >= pos else -1.0
         t0 = time.monotonic(); last = t0; vc = 0.0
@@ -692,6 +729,7 @@ class MotionRunner:
         if mv is not None:
             dkp, dkd = mv.kp, mv.kd
         kp, kd = float(params.get("kp", dkp)), float(params.get("kd", dkd))
+        ff = float(params.get("ff", 0.0) or 0.0)          # gravity feed-forward (N / N m), held through the search and the return
         # the search needs its gains: if the Limits page would clamp them to a fraction (a rotary-scale
         # Max Kp on a linear motor clamps 20000 N/m to 200), the motor cannot push to a stop and the
         # search would run to its timeout - fail now with the reason instead
@@ -701,8 +739,12 @@ class MotionRunner:
                 L.max_kp, kp, L.max_spring_nm, "linear" if self._is_linear() else "rotary")
         prev = self.nodes.get(node) if self._cal_valid(node) else None
         known = {+1.0: prev.stop_pos_rad, -1.0: prev.stop_neg_rad} if (prev and prev.stop_pos_rad is not None and prev.stop_neg_rad is not None) else {}
+        applied_ff = float(getattr(m.targets, "effort_nm", 0.0) or 0.0)
+        if ff == 0.0 and abs(applied_ff) > 0.0:
+            self.log("find_center: gravity ff is 0 in this motor's Find Home set, so the %.0f %s of feed-forward applied now is dropped for the search and the return to center - "
+                     "Find Home uses only the Move page's 'Gravity feed-forward' (Move parameters), not the manual effort field or a move's FF torque" % (applied_ff, "N" if self._is_linear() else "N m"))
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
-        m.set_targets(kp=kp, kd=kd, effort_nm=0.0)
+        m.set_targets(kp=kp, kd=kd, effort_nm=ff)             # the gravity ff rides on every target of the search and the return
         m.sweep_active = True
         stops = {}
         t_all = time.monotonic()
@@ -716,9 +758,40 @@ class MotionRunner:
         window_saved = m.limits.position_window_rad
         if span > 0 and window_saved < 2.0 * span:
             m.limits.position_window_rad = 2.0 * span
+        # the stop search pushes gently: the spring clamp is lowered for the search to the gravity
+        # feed-forward plus a search force (a 1000 N clamp set for lifting hammers a stop and a cantilevered
+        # arm bounces on it, which the stall detector reads as motion), and the stall current threshold is
+        # raised by the current the feed-forward itself draws
+        spring_saved = m.limits.max_spring_nm
+        search_force = float(params.get("search_force", 300.0 if self._is_linear() else 6.0))
+        m.limits.max_spring_nm = max(min(spring_saved, abs(ff) + search_force), 1e-6)
+        stall_saved, lead_saved = m.stall_current_a, m.stall_lead_frac
+        # force per amp on the same scale as the drive's reported effort (Kt x ratio, no efficiency: the
+        # telemetry's actuator__effort is Kt x ratio x current, so an efficiency factor here put the threshold
+        # at 100 % of the clamp - 1.94 A for a 300 N clamp that draws 1.84 A - and no stop could ever trip it)
+        try:
+            k_force_per_a = (sp0.kt_nm_per_a or 0.0) * (sp0.ratio or 1.0)
+        except Exception:
+            k_force_per_a = 0.0
+        # a stop is "pushing as hard as the search allows and not moving": the current threshold sits at 90 % of
+        # the search clamp's current and the lead at 95 % of its reach, so stiction and the weight before the
+        # spring is wound up are never mistaken for a stop (they were, from the bottom stop of a loaded arm).
+        # The threshold is set from the clamp, not raised above the master's resting default, because the
+        # default may already be above what the search clamp can draw
+        if k_force_per_a > 0:
+            m.stall_current_a = max(0.2, 0.9 * m.limits.max_spring_nm / k_force_per_a)
+        m.stall_lead_frac = 0.95
+        fu = "N" if self._is_linear() else "N m"
+        self.log("find_center: search force %.0f %s above ff %.0f %s (spring clamp %.0f %s for the search); a stop is >= %.2f A or 95 %% of the reach with no motion for %.2f s" % (
+            search_force, fu, ff, fu, m.limits.max_spring_nm, fu, m.stall_current_a, m.stall_hold_s))
+        def restore():
+            m.limits.position_window_rad = window_saved
+            m.limits.max_spring_nm = spring_saved
+            m.stall_current_a = stall_saved
+            m.stall_lead_frac = lead_saved
         def fail(msg):
             m.sweep_active = False
-            m.limits.position_window_rad = window_saved
+            restore()
             m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0)
             m.disable()
             self.log("find_center: %s - drive disabled" % msg)
@@ -744,7 +817,14 @@ class MotionRunner:
                         ("   (- stop found at %s)" % self._fmt(stops[1.0])) if sgn < 0 else "")
                     if m.stalled:
                         stops[sgn] = m.position() or pos
-                        self.log("find_center: stop at %s (abs) going %s, %.1f s" % (self._fmt(stops[sgn]), "+" if sgn > 0 else "-", time.monotonic() - t0))
+                        i_now = float(getattr(m, "stall_current_now", 0.0) or 0.0)
+                        if getattr(m, "cmd_railed", False) and i_now < 0.5 * m.stall_current_a:
+                            how = " (command field at its limit and the drive not pushing: the actuator's own stroke end, not a stop of the load)"
+                        elif getattr(m, "cmd_railed", False):
+                            how = " (%.2f A against the stop; command field at its limit)" % i_now
+                        else:
+                            how = " (%.2f A against the stop)" % i_now
+                        self.log("find_center: stop at %s (abs) going %s, %.1f s%s" % (self._fmt(stops[sgn]), "+" if sgn > 0 else "-", time.monotonic() - t0, how))
                         break
                     lost = self._drive_lost(m)
                     if lost:
@@ -763,7 +843,7 @@ class MotionRunner:
                 self._dwell(0.3, abort)
         finally:
             m.sweep_active = False
-            m.limits.position_window_rad = window_saved
+            restore()
             self.progress = ""
         v = v_fast
         sp = getattr(m, "spec", None)
@@ -796,9 +876,19 @@ class MotionRunner:
             m.set_targets(position_rad=pos, velocity_radps=sgn * vc)
             self._kick(m); time.sleep(TICK_S)
         m.set_targets(position_rad=cal.center_rad, velocity_radps=0.0)
+        min_travel = 0.25 * span if span > 0 else self._conv(10.0)
+        if cal.travel_rad < min_travel:
+            return fail("stops found only %s apart (%s / %s): the axis did not move - the search force (%.0f %s above ff) cannot lift the load, the stall threshold tripped on stiction, or the axis is jammed" % (
+                self._fmt(cal.travel_rad).lstrip("+"), self._fmt(cal.stop_neg_rad), self._fmt(cal.stop_pos_rad), search_force, fu))
         self.progress = "Find Home: at the center, dwelling 2 s"
         self._dwell(2.0, abort)
         self.progress = ""
         here = m.position() or cal.center_rad
+        # the center must actually be reached: an axis that cannot lift its load (gravity against the spring
+        # clamp, an obstruction) ends up parked at a stop with a "found" center, and every later move is a lie
+        ctol = self._conv(float(params.get("center_tolerance", 2.0 if self._is_linear() else 2.0)))
+        if abs(here - cal.center_rad) > ctol:
+            return fail("stops found (%s / %s) but the axis did not return to center: %s off after the dwell - cannot lift the load (gravity vs the spring clamp or current limit) or obstructed" % (
+                self._fmt(cal.stop_neg_rad - cal.center_rad), self._fmt(cal.stop_pos_rad - cal.center_rad), self._fmt(here - cal.center_rad)))
         return True, "stops %s / %s from center, travel %s; at center (%s) and dwelt 2 s; %.1f s total" % (
             self._fmt(cal.stop_neg_rad - cal.center_rad), self._fmt(cal.stop_pos_rad - cal.center_rad), self._fmt(cal.travel_rad).lstrip("+"), self._fmt(here - cal.center_rad), time.monotonic() - t_all)

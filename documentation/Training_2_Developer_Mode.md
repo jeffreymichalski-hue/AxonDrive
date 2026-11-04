@@ -56,7 +56,7 @@ In a parallel test the engine groups the steps by node and runs each node's list
 
 | Step | Node | What it does | Params | Proven |
 |---|---|---|---|---|
-| system | any | connect every ticked interface, load a system configuration, select every motor; runs before the lists in a parallel/timed test | config (file in systems/), interfaces (optional list) | simulator; first bench run pending |
+| system | any | connect every ticked interface, load a system configuration, select every motor; runs before the lists in a parallel/timed test | config (file in systems/), interfaces (optional list) | bench (tm01, Oct 30: PASS in 56.5 s from a cold window) |
 | connect | 1 | open the bus of node 1 (single-bus tests) | - | bench (t001-t004, tL01, tL02) |
 | select | n | select the node and start its cyclic exchange | - | bench |
 | limits | n | apply limit values to the node's master | any Limits field, SI | bench (tL01, tL02) |

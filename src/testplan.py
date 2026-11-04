@@ -368,8 +368,9 @@ class TestEngine:
                 members = list(self.group_of(s.node)[0])
             nodes = [s.node] + [n for n in (members or []) if n != s.node]
             details = []
+            pr = s.params or {}
             for n in nodes:
-                ok, detail = (mo.enable(n) if s.op == "enable" else mo.disable(n))
+                ok, detail = (mo.enable(n, hold=bool(pr.get("hold", False)), kp=pr.get("kp"), kd=pr.get("kd"), ff=float(pr.get("ff", 0.0) or 0.0)) if s.op == "enable" else mo.disable(n))
                 details.append(detail if len(nodes) == 1 else "node %d: %s" % (n, detail))
                 if not ok:
                     if len(nodes) > 1:
@@ -411,9 +412,11 @@ class TestEngine:
             ok = all(r[0] for _, r in res)
             return ok, "; ".join("node %d: %s" % (n, r[1]) for n, r in res) + " (coupled group)"
         if s.op == "move":
-            mv = self.moves[s.move_id]
+            from dataclasses import replace
+            # the step's node always wins: a move file carries the node it was last edited on, which means
+            # nothing on another bench (mR10 was node 3 on the three-motor bench, node 1 on the rotary-only one)
+            mv = replace(self.moves[s.move_id], node=s.node)
             if s.duration_s and s.duration_s > 0:
-                from dataclasses import replace
                 mv = replace(mv, timeout_s=float(s.duration_s))
             return mo.run_move(mv, self.abort)
         if s.op == "coupled_move":

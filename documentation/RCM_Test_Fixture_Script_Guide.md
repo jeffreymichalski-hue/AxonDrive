@@ -91,7 +91,7 @@ A sine is always about the node's **center**, which is why every motor runs `fin
 
 | # | Node | Step | What happens |
 |---|---|---|---|
-| 1 | 1 | system (mich_bench_1.json) | connects every ticked interface, loads the configuration, selects every motor; runs before any list starts; needed only when the test starts from a cold window |
+| 1 | 1 | system (mich_bench_1.json) | connects every ticked interface, loads the configuration, selects every motor; runs before any list starts; needed when the test starts from a cold window; proven Oct 30 (PASS, 56.5 s) |
 | 2 | 1 | enable | enables ML_001 and, because it is in group A, ML_002; a member already enabled is left alone |
 | 3 | 1 | find_center (fast 40, slow 8, slow_zone 4 mm/s) | both linears search for their own end stops at the same time, record them and their centers, and return to center; the group guard watches but does not trip |
 | 4 | 1 | sync "go" (timeout 120 s) | barrier: node 1's list waits here until node 3's list arrives at its own "go" |

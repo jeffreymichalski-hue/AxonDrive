@@ -19,8 +19,12 @@ MOVE_SETTING_KEYS = ("plus_limit", "minus_limit", "target", "amplitude", "speed"
                      "completion", "timeout_s", "tolerance", "ff_torque_nm", "gravity_nm", "gravity_zero_deg")
 
 
-HOME_DEFAULTS = {"rotary": {"fast": 30.0, "slow": 10.0, "slow_zone": 8.0, "center": 45.0},     # deg/s, deg
-                 "linear": {"fast": 40.0, "slow": 8.0, "slow_zone": 4.0, "center": 50.0}}      # mm/s, mm
+HOME_DEFAULTS = {"rotary": {"fast": 30.0, "slow": 10.0, "slow_zone": 8.0, "center": 45.0, "ff": 0.0},     # deg/s, deg; ff N m
+                 "linear": {"fast": 40.0, "slow": 8.0, "slow_zone": 4.0, "center": 50.0, "ff": 0.0}}      # mm/s, mm; ff N
+# "ff" is the gravity feed-forward (N for a linear, N m for a rotary): the constant effort the axis needs to hold
+# its load. It is applied throughout Find Home, Go Home and the hold after an enable, so a loaded axis can lift
+# itself and the stall detector sees the stop rather than the weight. Measure it once: hold at Kp, read the steady
+# error, ff = Kp x error (sign: positive pushes toward + travel).
 
 
 def home_params(motor_type: str, stored: Optional[Dict] = None) -> Dict[str, float]:
@@ -49,9 +53,30 @@ class MotorCfg:
     home: Dict[str, float] = field(default_factory=dict)          # Find Home speeds: fast, slow, slow_zone, center (deg/s or mm/s)
     travel: Dict[str, float] = field(default_factory=dict)        # override of the specification stroke for this unit: working, absolute (deg or mm)
     group: str = ""                                               # coupled group letter ("" = not coupled); members move together
+    mode_gains: Dict[str, Dict[str, float]] = field(default_factory=dict)   # per control mode number (as a string): {"kp":, "kd":} safe starting gains
+    hold_on_enable: bool = False                                  # gravity-loaded axis: enable holds the current position (mode-5 gains + home ff) instead of floating
 
     def label(self) -> str:
         return self.name or self.id
+
+    def gains_for_mode(self, mode: int) -> Dict[str, float]:
+        """Starting Kp/Kd for a mode: the saved pair, else a conservative default for this motor type."""
+        g = self.mode_gains.get(str(int(mode)))
+        if g and "kp" in g and "kd" in g:
+            return {"kp": float(g["kp"]), "kd": float(g["kd"])}
+        return dict(MODE_GAIN_DEFAULTS.get(self.type, {}).get(int(mode), MODE_GAIN_DEFAULTS.get(self.type, {}).get(5, {"kp": 0.0, "kd": 0.0})))
+
+    def set_gains_for_mode(self, mode: int, kp: float, kd: float):
+        self.mode_gains[str(int(mode))] = {"kp": float(kp), "kd": float(kd)}
+
+
+# conservative starting gains per motor type and control mode (used until a pair is saved for the motor)
+# mode numbers: 5 ACTUATOR_IMPEDANCE on every generation; 7 JOINT_IMPEDANCE and 8 JOINT_POSITION on 1.x releases;
+# 11 CASCADE_POSITION on 3.x. (10 is STEPPER_VELOCITY on 1.x - never a gain target.)
+MODE_GAIN_DEFAULTS = {
+    "rotary": {5: {"kp": 150.0, "kd": 1.25}, 7: {"kp": 20.0, "kd": 1.0}, 8: {"kp": 20.0, "kd": 1.0}, 11: {"kp": 150.0, "kd": 1.25}},
+    "linear": {5: {"kp": 20000.0, "kd": 300.0}, 7: {"kp": 2000.0, "kd": 100.0}, 8: {"kp": 2000.0, "kd": 100.0}, 11: {"kp": 20000.0, "kd": 300.0}},
+}
 
 
 COUPLING_DEFAULT_SKEW = {"linear": 5.0, "rotary": 5.0}       # mm / deg: how far two coupled motors may differ (unintended skew)
@@ -155,7 +180,8 @@ class SystemConfig:
             cfg.motors.append(MotorCfg(id=m.get("id", ""), type=m.get("type", "rotary"), part=m.get("part", ""),
                                        name=m.get("name", "") or m.get("id", ""), limits=dict(m.get("limits", {})),
                                        moves={k: dict(v) for k, v in m.get("moves", {}).items()}, home=dict(m.get("home", {})), travel=dict(m.get("travel", {})),
-                                       group=str(m.get("group", "") or "")))
+                                       group=str(m.get("group", "") or ""), mode_gains={str(k): dict(v) for k, v in m.get("mode_gains", {}).items()},
+                                       hold_on_enable=bool(m.get("hold_on_enable", False))))
         cfg.couplings = {k: dict(v) for k, v in data.get("couplings", {}).items()}
         return cfg
 

@@ -351,6 +351,35 @@ master's own protections — deadman, working-counter watchdog, spring-torque cl
 velocity and current clamps — remain in force throughout a test. Nothing in a test file can raise
 them; the `limits` primitive can only set what the Limits page allows.
 
+### Control modes
+
+The mode numbering differs between firmware generations, so AxonDrive picks the table from the reported
+`firmware_version` and shows mode names from it. **The same number means different things on each**: on 1.x,
+10 is an open-loop stepper spin that runs a joint into its stop (seen on Nov 2 2026); on 3.x, 10 is unused.
+
+| # | 3.x releases and dev 3.0 builds | 1.x releases (1.7.3-2 and kin) |
+|---|---|---|
+| 0 | OFF | OFF |
+| 1 | MOTOR_CURRENT: open-loop q-axis current | same |
+| 2 | MOTOR_POSITION: motor-side position loop | same |
+| 3 | MOTOR_VELOCITY: motor-side velocity loop (Spin) | same |
+| 4 | ACTUATOR_EFFORT: output effort, friction-compensated | same |
+| 5 | ACTUATOR_IMPEDANCE: actuator-frame spring-damper on `cmd__actuator__*` | linear builds: as 3.x; **rotary builds: the joint impedance controller on `cmd__joint__*` with `gain__joint_impedance_*`** |
+| 6 | ACTUATOR_VELOCITY (refused: the 6.2 driver maps it to OFF) | JOINT_TORQUE |
+| 7 | STEPPER_POSITION (bring-up) | JOINT_IMPEDANCE: joint-frame spring-damper |
+| 8 | STEPPER_VELOCITY (bring-up; runs until stopped) | JOINT_POSITION |
+| 9 | SYS_ID | STEPPER_POSITION (bring-up) |
+| 10 | - | STEPPER_VELOCITY (bring-up; runs until stopped) |
+| 11 | CASCADE_POSITION | SYS_ID |
+
+AxonDrive drives every move, jog and hold in mode 5 and Spin in mode 3. On a rotary 1.x build it routes its
+position, velocity and effort commands to `cmd__joint__*` and reads position from `js__joint__position`, because
+that is what mode 5 closes on there (the log says so at Select). Writing `mode` from the Monitor page's Write box
+sets an override used wherever the GUI would send 5; stepper, SYS_ID, ACTUATOR_VELOCITY and OFF are refused as
+overrides. Each motor keeps **starting gains per mode** in the system configuration (`mode_gains`), loaded into the
+manual Kp/Kd fields when the mode or the tab changes and recorded by "Save gains for this mode" on the Move page;
+type defaults apply until a pair is saved (rotary 150/1.25 for 5, 20/1 for 7 and 8; linear 20000/300, 2000/100).
+
 ### Why a test fails versus aborts
 
 **ABORTED** means an operator stopped it: the Test page's Stop, E-STOP, or the window closing. Everything else is a
@@ -360,6 +389,23 @@ them; the `limits` primitive can only set what the Limits page allows.
 motor not following its sine: a sine move's `max_tracking` (units; 0 = off) is the lag behind the command, held for
 0.25 s after the first half period, that fails the move. Every sine step reports its worst tracking error, so set
 `max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy).
+
+### Gravity-loaded axes
+
+An `enable` leaves the joint floating (Kp = Kd = 0) by default. On a vertical axis that is a release, so:
+
+- `enable` takes `hold: true` (plus optional `kp`, `kd`, `ff`) to hold the current position the moment the drive is
+  operation-enabled; the Enable page has "Hold position on enable" per motor (saved in the configuration as
+  `hold_on_enable`), using the motor's mode-5 starting gains and its gravity ff.
+- The Find Home speeds row has **gravity ff** (N for a linear, N m for a rotary): a constant effort applied through
+  Find Home, Go Home and the hold after an enable, so a loaded axis lifts itself and the stall detector sees the stop,
+  not the weight. Steps take it as `ff` in `find_center` and `home` params. Measure it once: hold at Kp with ff 0,
+  read the steady error on the "command on the wire" line, ff = Kp x error, sign toward + travel.
+- Find Home now fails if the axis does not return to its center within `center_tolerance` (2 mm / 2 deg): "cannot lift
+  the load (gravity vs the spring clamp or current limit) or obstructed". Raise Max spring force and Max motor current
+  on the Limits page to what the load needs; the spring clamp caps the force at Kp x reach.
+- A sine whose worst tracking error reaches 90 % of its amplitude fails as "did not follow the sine at all" whatever
+  `max_tracking` says (seen Nov 3 2026: an arm sat on its lower stop for 30 s and the test passed).
 
 ### Multi-axis tests (tm01 and friends)
 
