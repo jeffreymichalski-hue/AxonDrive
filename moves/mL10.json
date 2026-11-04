@@ -1,6 +1,6 @@
 {
   "move_id": "mL10",
-  "name": "RCM sine +/-10 mm, 4 s period, 30 s",
+  "name": "RCM sine +/-10 mm, 4 s period, 30 s (arm gains 55000/1000)",
   "kind": "sine",
   "motor_type": "linear",
   "units": "mm",
@@ -14,8 +14,8 @@
   "period_s": 4.0,
   "phase_s": 0.0,
   "duration_s": 2.0,
-  "kp": 20000.0,
-  "kd": 300.0,
+  "kp": 55000.0,
+  "kd": 1000.0,
   "ff_torque_nm": 0.0,
   "gravity_nm": 0.0,
   "gravity_zero_deg": 0.0,

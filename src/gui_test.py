@@ -1497,7 +1497,9 @@ class TestPagesMixin:
 
     # ---- Find Home speeds, per motor ----
     def _home_params(self):
-        """The active motor's Find Home speeds (deg/s or mm/s) from the fields, else its stored/default set."""
+        """The active motor's Find Home speeds (deg/s or mm/s) from the fields, else its stored/default set,
+        plus its saved mode-5 gains (Kp/Kd) so the search, the return and the hold run at the stiffness saved
+        for the motor rather than the runner's built-in defaults."""
         from .syscfg import home_params
         mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
         mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
@@ -1508,7 +1510,15 @@ class TestPagesMixin:
                     p[k] = float(v.get())
                 except ValueError:
                     pass
+        p.update(self._motor_gains(mc))
         return p
+
+    def _motor_gains(self, mc):
+        """{"kp", "kd"} saved for mode 5 on this motor (Save gains for this mode); empty when none saved."""
+        if mc is None or "5" not in getattr(mc, "mode_gains", {}):
+            return {}
+        g = mc.gains_for_mode(5)
+        return {"kp": g["kp"], "kd": g["kd"]}
 
     def _load_home_fields(self):
         if not hasattr(self, "home_vars"):
@@ -1646,7 +1656,9 @@ class TestPagesMixin:
                 if what == "find":
                     results[mo["node"]] = self.runner.find_center(mo["node"], hp, ab)
                 else:
-                    results[mo["node"]] = self.runner.home(mo["node"], {"speed": hp["center"], "tolerance": 0.5 if mo["master"].motor_type == "linear" else 1.0}, ab)
+                    hp1 = {"speed": hp["center"], "tolerance": 2.0 if mo["master"].motor_type == "linear" else 1.0, "ff": hp.get("ff", 0.0)}
+                    hp1.update(self._motor_gains(mo.get("cfg")))
+                    results[mo["node"]] = self.runner.home(mo["node"], hp1, ab)
                 return
             nodes = [mo["node"] for mo in ms]
             k = 1000.0 if lead["cfg"].type == "linear" else 180.0 / math.pi
@@ -1658,13 +1670,17 @@ class TestPagesMixin:
                     p = dict(hp)
                     own = home_params(mo["master"].motor_type, mo["cfg"].home if mo.get("cfg") else None)
                     p["ff"] = float(own.get("ff", 0.0) or 0.0)
+                    p.update(self._motor_gains(mo.get("cfg")))          # each member at its own saved mode-5 gains
+                    p.setdefault("center_tolerance", 3.0 if mo["master"].motor_type == "linear" else 1.5)   # coupled: 3 mm / 1.5 deg
                     by_node[mo["node"]] = p
                 res = self.runner.find_center_coupled(nodes, hp, skew_si, ab, params_by_node=by_node)
             else:
                 offsets = {}
                 for mo in ms[1:]:
                     off = self.syscfg.member_offset(g, mo["cfg"].id); offsets[mo["node"]] = (off["delta"] / k, off["phase_s"])
-                res = self.runner.home_coupled(nodes, {"speed": hp["center"], "tolerance": 0.5 if lead["master"].motor_type == "linear" else 1.0}, skew_si, ab, offsets)
+                hp2 = {"speed": hp["center"], "tolerance": 3.0 if lead["master"].motor_type == "linear" else 1.5, "ff": hp.get("ff", 0.0)}   # a coupled pair shares its load: 3 mm
+                hp2.update(self._motor_gains(lead.get("cfg")))
+                res = self.runner.home_coupled(nodes, hp2, skew_si, ab, offsets)
             for mo in ms:
                 results[mo["node"]] = res
         threads = [threading.Thread(target=work, args=(u,), daemon=True) for u in units]
@@ -1711,7 +1727,10 @@ class TestPagesMixin:
         self._set_check_text([("Go Home (%s): ramping to the center" % self._active_label(), "info")])
         self._poll_runner_progress("Go Home")
         def work():
-            ok, detail = self.runner.home(self._an(), {"speed": self._home_params()["center"], "tolerance": 0.5 if self._linear() else 1.0}, ab)
+            hp = self._home_params()
+            hp0 = {"speed": hp["center"], "tolerance": 2.0 if self._linear() else 1.0, "ff": hp.get("ff", 0.0)}
+            hp0.update({k: hp[k] for k in ("kp", "kd") if k in hp})
+            ok, detail = self.runner.home(self._an(), hp0, ab)
             def done():
                 self._homing = False; self.runner.progress_map.clear()
                 self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled"))

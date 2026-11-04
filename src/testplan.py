@@ -185,6 +185,7 @@ class TestEngine:
         self.log = log
         self.group_of = group_of                 # node -> (member nodes, skew SI, offsets) for coupled steps; None = no coupling known
         self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
+        self.node_params = None                  # node -> dict: the motor's saved home set (speeds, ff) and mode-5 gains; a step's own params override
         self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
         self._barrier_lock = threading.Lock()
         self.results: List[StepResult] = []
@@ -368,8 +369,10 @@ class TestEngine:
                 members = list(self.group_of(s.node)[0])
             nodes = [s.node] + [n for n in (members or []) if n != s.node]
             details = []
-            pr = s.params or {}
             for n in nodes:
+                # the hold after an enable uses the motor's saved gains and gravity ff unless the step names its own
+                pr = dict(self.node_params(n) or {}) if (self.node_params and s.op == "enable") else {}
+                pr.update(s.params or {})
                 ok, detail = (mo.enable(n, hold=bool(pr.get("hold", False)), kp=pr.get("kp"), kd=pr.get("kd"), ff=float(pr.get("ff", 0.0) or 0.0)) if s.op == "enable" else mo.disable(n))
                 details.append(detail if len(nodes) == 1 else "node %d: %s" % (n, detail))
                 if not ok:
@@ -389,17 +392,23 @@ class TestEngine:
         if s.op == "dwell":
             return mo.dwell(s.duration_s, self.abort)
         if s.op in ("find_center", "home"):
+            # the motor's saved home set (speeds, gravity ff) and mode-5 gains come first; the step's own params win
+            def pnode(n):
+                base = dict(self.node_params(n) or {}) if self.node_params else {}
+                base.update(s.params or {})
+                return base
+            params = pnode(s.node)
             # a coupled group homes as one (see find_center_coupled / home_coupled); the step's node names it
             if self.group_of is not None:
                 info = self.group_of(s.node)
                 members, skew = list(info[0]), info[1]
                 if len(members) >= 2:
                     if s.op == "find_center":
-                        return mo.find_center_coupled(members, s.params, skew, self.abort)
-                    return mo.home_coupled(members, s.params, skew, self.abort, info[2] if len(info) > 2 else {})
+                        return mo.find_center_coupled(members, params, skew, self.abort, params_by_node={n: pnode(n) for n in members})
+                    return mo.home_coupled(members, params, skew, self.abort, info[2] if len(info) > 2 else {})
             if s.op == "find_center":
-                return mo.find_center(s.node, s.params, self.abort)
-            return mo.home(s.node, s.params, self.abort)
+                return mo.find_center(s.node, params, self.abort)
+            return mo.home(s.node, params, self.abort)
         if s.op == "deenergize":
             nodes = [s.node]
             if self.group_of is not None:

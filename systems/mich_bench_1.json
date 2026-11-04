@@ -69,7 +69,7 @@
           "kd": 1000.0
         }
       },
-      "hold_on_enable": true
+      "hold_on_enable": false
     },
     {
       "id": "ML_002",
@@ -139,7 +139,7 @@
           "kd": 1000.0
         }
       },
-      "hold_on_enable": true
+      "hold_on_enable": false
     },
     {
       "id": "MR_003",
