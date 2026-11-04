@@ -8,6 +8,7 @@ from tkinter import ttk, messagebox
 
 from . import axon_defs as D
 from .motion import Move, KINDS, MOTOR_TYPES, ActuatorModel, estimate, load_nodes, load_settings, save_settings
+from .syscfg import default_gains
 from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
 
@@ -21,6 +22,7 @@ class TestPagesMixin:
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
         self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test)
+        self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
 
@@ -87,6 +89,7 @@ class TestPagesMixin:
             b = ttk.Button(bar, text=txt, command=cmd); b.pack(side="left", padx=4); self.dev_only_widgets.append(b)
         ttk.Button(bar, text="Import ...", command=self._import_test).pack(side="left", padx=(12, 4))
         ttk.Button(bar, text="Export ...", command=self._export_test).pack(side="left", padx=4)
+        self.row_test_bar = bar
         self.lbl_test_outcome = ttk.Label(bar, text="", font=("TkDefaultFont", 12, "bold")); self.lbl_test_outcome.pack(side="left", padx=16)
         cols = (("id", "TEST ID", 80), ("name", "NAME", 240), ("dut", "DUT / P/N", 200), ("type", "TYPE", 90), ("steps", "STEPS", 60), ("notes", "DESCRIPTION", 420))
         self.tree_tests = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=7, selectmode="browse")
@@ -324,17 +327,39 @@ class TestPagesMixin:
             elif " FAIL" in line or " ABORTED" in line:
                 tb.tag_add("fail", "%d.0" % i, "%d.end" % i)
         tb.configure(state="disabled")
-        btns = ttk.Frame(w); btns.pack(pady=8)
-        ttk.Button(btns, text="Save copy ...", width=14, command=lambda: self._save_results_copy(text)).pack(side="left", padx=12)
-        ttk.Button(btns, text="Close", width=10, command=w.destroy).pack(side="left", padx=12)
+        btns = ttk.Frame(w); btns.pack(fill="x", pady=8, padx=8)
+        ttk.Button(btns, text="Save copy ...", width=14, command=lambda: self._save_results_copy(text, btns)).pack(side="left", padx=12)
+        rs = getattr(self, "result_screen", None)
+        def close():
+            try:
+                w.grab_release()
+            except Exception:
+                pass
+            w.destroy()
+            if rs is not None and rs.winfo_exists():
+                try:
+                    rs.grab_set()                     # the Result window gets its grab back
+                except Exception:
+                    pass
+        ttk.Button(btns, text="Close", width=10, command=close).pack(side="left", padx=12)
+        w.protocol("WM_DELETE_WINDOW", close)
+        # the Result window holds a modal grab; while the report is open the report must own it, or its buttons are dead
+        try:
+            if rs is not None and rs.winfo_exists():
+                rs.grab_release()
+            w.grab_set(); w.focus_set()
+        except Exception:
+            pass
 
-    def _save_results_copy(self, text):
+    def _save_results_copy(self, text, row=None):
         from tkinter import filedialog
         from .testplan import results_dir
         path = filedialog.asksaveasfilename(defaultextension=".txt", initialdir=results_dir(), initialfile="results_%s.txt" % time.strftime("%Y%m%d_%H%M%S"))
         if path:
             with open(path, "w") as fh:
                 fh.write(text + "\n")
+            self.log("results copy saved to %s" % path)
+            self._saved_note(row, path)
 
     def _import_test(self):
         """Copy a test JSON (and, if it sits beside it, any move JSON it references) into the library.
@@ -353,7 +378,7 @@ class TestPagesMixin:
         self.tests = Test.load_all()
         note = ""
         if t.test_id in self.tests:
-            new_id = Test.next_id(self.tests)
+            new_id = Test.next_id(self.tests, "tR_%s" % self._context())
             note = " (id %s was taken, saved as %s)" % (t.test_id, new_id)
             t.test_id = new_id
         # moves referenced but missing: look beside the imported file
@@ -389,9 +414,10 @@ class TestPagesMixin:
             if s.op == "move" and s.move_id in self.moves:
                 shutil.copy(self.moves[s.move_id].path(), os.path.join(folder, "%s.json" % s.move_id)); n += 1
         self.log("exported test %s and %d move(s) to %s" % (t.test_id, n, folder))
+        self._saved_note(getattr(self, "row_test_bar", None), folder, what="exported to")
 
     def _new_test(self):
-        tid = Test.next_id(self.tests)
+        tid = Test.next_id(self.tests, "tR_%s" % self._context())
         self._test_editor(Test(tid, "new test"))
 
     def _edit_test(self):
@@ -679,7 +705,7 @@ class TestPagesMixin:
             if errs:
                 self._error("Test", "\n".join(errs)); return
             if t.test_id not in self.tests:                       # a new test: its id says what it is for
-                t.test_id = Test.next_id(self.tests, Test.id_prefix(steps, self.moves))
+                t.test_id = Test.next_id(self.tests, Test.id_prefix(steps, self.moves, self._context()))
             t.save(); self._refresh_tests(); self.log("test %s saved (%d steps, %s)" % (t.test_id, len(steps), t.type)); w.destroy()
         bot = ttk.Frame(w, padding=8); bot.pack(fill="x")
         ttk.Button(bot, text="Save test", style="BigGreen.TButton", command=save).pack(side="right")
@@ -773,6 +799,7 @@ class TestPagesMixin:
         self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
         self.btn_move_delete.pack(side="left", padx=8)
         self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.row_cfg_move = row0
         self.btn_save_cfg_move.pack(side="left", padx=(16, 3))
         self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_move.pack(side="left", padx=4)
         # Find Home speeds for the active motor (stored per motor in the system configuration)
@@ -780,7 +807,7 @@ class TestPagesMixin:
         ttk.Label(hrow, text="Find Home speeds:").pack(side="left")
         self.home_vars = {}
         self.home_unit_labels = []
-        for key, label in (("fast", "fast"), ("slow", "slow approach"), ("slow_zone", "slow zone"), ("center", "return to center")):
+        for key, label in (("fast", "fast"), ("slow", "slow approach"), ("slow_zone", "slow zone"), ("center", "return to center"), ("ff", "gravity ff"), ("search_force", "search force")):
             ttk.Label(hrow, text=label).pack(side="left", padx=(10, 2))
             v = tk.StringVar(); self.home_vars[key] = v
             ttk.Entry(hrow, textvariable=v, width=7).pack(side="left")
@@ -887,7 +914,7 @@ class TestPagesMixin:
         return 1.0 if self.units == "deg" else 180.0 / math.pi           # rad -> deg
 
     def _move_from_fields(self) -> Move:
-        mv = Move(getattr(self, "_edit_move_id", None) or Move.next_id(self.moves), "")
+        mv = Move(getattr(self, "_edit_move_id", None) or Move.next_id(self.moves, "linear" if self._linear() else "rotary", self._context()), "")
         for key, label, typ, width in self.MOVE_FIELDS:
             val = self.mv_vars[key].get()
             setattr(mv, key, float(val) if typ == "f" else val)
@@ -963,15 +990,19 @@ class TestPagesMixin:
         lin = mt == "linear"
         half = (sp.half_travel * 1000.0 - 3.0) if lin else (math.degrees(sp.half_travel) - 10.0)
         half = max(1.0, round(half, 1))
-        mv = Move(Move.next_id(self.moves), "new move", motor_type=mt, units="mm" if lin else "deg",
+        mv = Move(Move.next_id(self.moves, mt, self._context()), "new move", motor_type=mt, units="mm" if lin else "deg",
                   plus_limit=half, minus_limit=half, speed=20.0 if lin else 4.5, accel=100.0 if lin else 10.0,
-                  kp=20000.0 if lin else 150.0, kd=300.0 if lin else 1.25, node=int(getattr(self, "active_node", 1) or 1))
+                  kp=(self._motor_gains(self._active_cfg()) or default_gains("linear" if lin else "rotary"))["kp"],
+                  kd=(self._motor_gains(self._active_cfg()) or default_gains("linear" if lin else "rotary"))["kd"], node=int(getattr(self, "active_node", 1) or 1))
         mc = self._active_cfg() if (use_cfg and hasattr(self, "_active_cfg")) else None
         st = mc.moves.get(mv.kind) if (mc and mc.type == mt) else None
         if st:
             for key, val in st.items():
-                if hasattr(mv, key):
+                if hasattr(mv, key) and key not in ("kp", "kd"):      # the motion fields; the gains are the motor's saved pair
                     setattr(mv, key, val)
+        g = self._motor_gains(mc) if mc is not None else {}
+        if g:
+            mv.kp, mv.kd = g["kp"], g["kd"]
         return mv
 
     def _system_setup_from_test(self, params):
@@ -1025,6 +1056,22 @@ class TestPagesMixin:
         self.after(0, start)
         done.wait(120.0)
         return out["ok"], out["detail"] or "system step timed out"
+
+    def _context(self) -> str:
+        """B / A / R from the loaded system configuration's name (bench*, arm, arm_rcm); B when none is loaded."""
+        from .motion import context_of_config
+        return context_of_config(getattr(self.syscfg, "path", "") or "")
+
+    def _node_params(self, node):
+        """A test step's base params for a node: the motor's saved home set (speeds, gravity ff) and its
+        saved mode-5 gains, so enable / find_center / home / hold steps run exactly as the Move page buttons do."""
+        from .syscfg import home_params
+        mo = next((x for x in self.motors if x["node"] == int(node)), None)
+        if mo is None:
+            return {}
+        p = home_params(mo["master"].motor_type, mo["cfg"].home if mo.get("cfg") else None)
+        p.update(self._motor_gains(mo.get("cfg")))
+        return p
 
     def _group_of_node(self, node):
         """(member nodes with the leader first, skew SI, {node: (delta SI, phase s)}) of the coupled
@@ -1216,9 +1263,14 @@ class TestPagesMixin:
         try:
             k = self._file_k(mc.type)
             for key, val in st.items():
-                if key in self.mv_vars:
+                if key in self.mv_vars and key not in ("kp", "kd"):
                     v = val / k if (key in self.DIST_FIELDS or (key == "gravity_zero_deg" and mc.type == "rotary")) and isinstance(val, (int, float)) else val
                     self.mv_vars[key].set(("%g" % v) if isinstance(v, float) else str(v))
+            g = self._motor_gains(mc)                                 # Kp/Kd for a move default come from the motor's saved mode-5 pair
+            if g:
+                for key in ("kp", "kd"):
+                    if key in self.mv_vars:
+                        self.mv_vars[key].set("%g" % g[key])
         finally:
             self._loading_fields = False
 
@@ -1451,6 +1503,7 @@ class TestPagesMixin:
         e = ttk.Entry(row, textvariable=self.home_vars["gravity_zero_deg"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_zero_deg"] = e
         ttk.Label(row, text="deg from ctr", foreground="#777").pack(side="left")
         self.btn_save_cfg_params = ttk.Button(row, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.row_cfg_params = row
         self.btn_save_cfg_params.pack(side="left", padx=(24, 3))
         self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_params.pack(side="left", padx=4)
 
@@ -1539,7 +1592,7 @@ class TestPagesMixin:
             u = "mm" if mt == "linear" else "deg"
             uff = "N" if mt == "linear" else "N m"
             for k, ul in self.home_unit_labels:
-                ul.configure(text=(uff if k == "ff" else (u if k == "slow_zone" else u + "/s")))
+                ul.configure(text=(uff if k in ("ff", "search_force") else (u if k == "slow_zone" else u + "/s")))
         finally:
             self._loading_home = False
         self._apply_type_fields()

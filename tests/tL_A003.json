@@ -1,0 +1,49 @@
+{
+  "test_id": "tL_A003",
+  "name": "Debug: coupled linear Find Home only",
+  "description": "Debug half of tL_A002: system, enable (hold), find_center on the coupled pair, deenergize. Compare its log with a Find Home from the Move page button; the effective-params lines must match.",
+  "type": "sequential",
+  "dut": {
+    "name": "RCM_TEST_001",
+    "part_number": "001",
+    "require_serial": false
+  },
+  "steps": [
+    {
+      "op": "system",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "arm.json"
+      }
+    },
+    {
+      "op": "enable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "hold",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ]
+}

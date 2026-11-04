@@ -11,18 +11,18 @@ engine reads and writes, their units and semantics, and how a test executes.
 
 ```
 <axondrive>/
-  moves/          m001.json, m002.json ...   one Move per file, named <move_id>.json
-  tests/          t001.json, t002.json ...   one Test per file, named <test_id>.json
+  moves/          mR_B001.json, mR_B002.json ...   one Move per file, named <move_id>.json
+  tests/          tR_B001.json, tR_B002.json ...   one Test per file, named <test_id>.json
   nodes.json                                 per-node calibration written by find_center
-  axddata/        20261023_101047-t001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
+  axddata/        20261023_101047-tR_B001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
 
   monitor_data/   CSV exports of the 400 Hz telemetry history
   status_logs/    saved Status Log text
 ```
 
 The GUI's **Refresh** button on the Test page re-reads `moves/` and `tests/`, so files edited by
-hand are picked up without restarting. Ids must match file names: `moves/m004.json` must contain
-`"move_id": "m004"`. The GUI allocates ids `mNNN` and `tNNN` but any string without spaces works.
+hand are picked up without restarting. Ids must match file names: `moves/mR_B004.json` must contain
+`"move_id": "mR_B004"`. The GUI allocates ids `mNNN` and `tNNN` but any string without spaces works.
 
 ## 2. Units and the center convention
 
@@ -132,7 +132,7 @@ output is 1.4 rad/s at the motor.
 
 ```json
 {
-  "move_id": "m004",
+  "move_id": "mR_B004",
   "name": "Ramp to +30 deg from center at 270 deg/min",
   "kind": "ramp",
   "motor_type": "rotary",
@@ -250,7 +250,7 @@ move that would fail them still runs, with the master clamping what it can. Writ
 
 ```json
 {
-  "test_id": "t001",
+  "test_id": "tR_B001",
   "name": "Bench smoke",
   "description": "First run on a fresh mounting: connect, enable, find center, ramps, sweep.",
   "type": "sequential",
@@ -260,11 +260,11 @@ move that would fail them still runs, with the master clamping what it can. Writ
     {"op": "select",  "node": 1},
     {"op": "limits",  "node": 1, "params": {"position_window_rad": 6.5}},
     {"op": "enable",  "node": 1},
-    {"op": "move",    "node": 1, "move_id": "m001"},
+    {"op": "move",    "node": 1, "move_id": "mR_B001"},
     {"op": "dwell",   "node": 1, "duration_s": 2.0},
-    {"op": "move",    "node": 1, "move_id": "m004"},
-    {"op": "move",    "node": 1, "move_id": "m005"},
-    {"op": "move",    "node": 1, "move_id": "m006"},
+    {"op": "move",    "node": 1, "move_id": "mR_B004"},
+    {"op": "move",    "node": 1, "move_id": "mR_B005"},
+    {"op": "move",    "node": 1, "move_id": "mR_B006"},
     {"op": "hold",    "node": 1},
     {"op": "disable", "node": 1}
   ]
@@ -390,6 +390,15 @@ motor not following its sine: a sine move's `max_tracking` (units; 0 = off) is t
 0.25 s after the first half period, that fails the move. Every sine step reports its worst tracking error, so set
 `max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy).
 
+### Per-motor Move page defaults
+
+Each motor's entry in the system configuration also carries `manual`: the Move page's manual-control defaults in
+display units - `jog` (mm/s or deg/s), `amplitude`, `period_s`, `ramp_speed`, `sweep_speed`, `margin`. They load into the
+fields when the tab or the configuration changes and follow the fields as you edit them (Save System Config keeps
+them), so a gentle jog for the arm with the fixture (2 mm/s) and a quicker one for a bare motor (10 deg/s) live
+side by side. `search_force` in the `home` set is the push Find Home uses above the gravity ff (300 N / 6 N m by
+default; 500 N and 15 N m for the arm with the RCM fixture).
+
 ### Gravity-loaded axes
 
 An `enable` leaves the joint floating (Kp = Kd = 0) by default. On a vertical axis that is a release, so:
@@ -407,7 +416,18 @@ An `enable` leaves the joint floating (Kp = Kd = 0) by default. On a vertical ax
 - A sine whose worst tracking error reaches 90 % of its amplitude fails as "did not follow the sine at all" whatever
   `max_tracking` says (seen Nov 3 2026: an arm sat on its lower stop for 30 s and the test passed).
 
-### Multi-axis tests (tm01 and friends)
+### Soft release (graceful disable)
+
+Disable, Disable all, the application closing, the coupled-group guard (a member dropping out, a skew trip) and
+the `deenergize` step (`soft: false` turns it off) no longer cut the drive while the joint carries a load. Each
+motor is brought to rest first, members of a group in parallel: 1. hold where it is with its saved gains and gravity
+ff; 2. when it has a gravity ff, walk the target in the direction gravity pulls at 5 mm/s (5 deg/s) with the gains
+intact until the joint stops following (resting on its stop or a support) or the stroke is used up; 3. ramp Kp and ff
+to zero over 2 s with the target pinned to the joint and Kd kept for damping, pausing while the joint moves faster
+than 30 mm/s (30 deg/s); 4. ramp Kd to zero over 1 s; then mode OFF and disable. The log carries one line per motor
+("lowered 31.2 mm to rest, gains ramped to zero, disabled at …"). E-STOP is unchanged: immediate quick stop and OFF.
+
+### Multi-axis tests (t_A001 and friends)
 
 A test whose steps touch more than one node (or use `coupled_move`) gets a `tm` id when it is saved from the
 editor; single-axis tests keep `t` (rotary) and `tL` (linear). For "every motor does its own thing at the
@@ -417,9 +437,9 @@ the move's own timeout for that step (how long a continuous sine or sweep runs).
 `enable`, `disable`, `deenergize`, `find_center` and `home` steps act on the whole group when any member is
 the step's node, and `coupled_move` runs the move on the group with the skew guard. A `system` step (params `config`: a file under systems/; optional `interfaces`: NIC names to tick) connects every
 ticked interface, loads the configuration and selects every motor, so a test can run from a cold window in user
-mode; in a parallel or timed test it runs before the node lists start. `tests/tm01.json` is the
-RCM tester: it opens with a `system` step for mich_bench_1.json, then group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
-(`mL10`, `mR10`) for 30 s, and de-energize; PASS means every step passed.
+mode; in a parallel or timed test it runs before the node lists start. `tests/t_A001.json` is the
+RCM tester: it opens with a `system` step for arm.json, then group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
+(`mL_A001`, `mR_A001`) for 30 s, and de-energize; PASS means every step passed.
 
 In a *timed* test every step - actions included - starts at its own `start_s` in its own thread, so two
 steps on one node with the same start time run at the same time. Stagger them.
@@ -452,7 +472,7 @@ of the same content beside it (the text shown in the Results dialog).
 
 ```json
 {
-  "test_id": "t001",
+  "test_id": "tR_B001",
   "name": "Bench smoke",
   "description": "...",
   "type": "sequential",
@@ -462,7 +482,7 @@ of the same content beside it (the text shown in the Results dialog).
   "duration_s": 97.5,
   "steps": [
     {"index": 0, "label": "connect (node 1)", "status": "pass", "detail": "1 slave(s), 1 Axon", "t_start_s": 0.0, "t_end_s": 0.4},
-    {"index": 6, "label": "move m004 (node 1)", "status": "fail", "detail": "did not reach -0.765 rad in 30.0 s (at -0.779, error 0.014)", "t_start_s": 55.1, "t_end_s": 85.1}
+    {"index": 6, "label": "move mR_B004 (node 1)", "status": "fail", "detail": "did not reach -0.765 rad in 30.0 s (at -0.779, error 0.014)", "t_start_s": 55.1, "t_end_s": 85.1}
   ]
 }
 ```
@@ -477,7 +497,7 @@ radians (the master's unit); the degree equivalent is radians × 57.3.
    pass means.
 2. Start with `connect`, `select`, `limits`, `enable` unless the test is only ever run from a
    connected GUI.
-3. Run `find_center` (m001 or the primitive) once per mounting before any `ramp` or `sweep`.
+3. Run `find_center` (mR_B001 or the primitive) once per mounting before any `ramp` or `sweep`.
 4. Keep `tolerance` at or above 1.5° unless Kp is raised; keep `timeout_s` above the calculator's
    total time with margin.
 5. Put a `dwell` of a second or two between moves so the joint settles and the telemetry shows it.
@@ -489,7 +509,7 @@ radians (the master's unit); the degree equivalent is radians × 57.3.
 from axondrive.motion import Move
 from axondrive.testplan import Test
 moves = Move.load_all()
-t = Test.load("tests/t003.json")
+t = Test.load("tests/tR_B003.json")
 print(t.validate(moves) or "ok")
 for m in moves.values():
     print(m.move_id, m.validate() or "ok")

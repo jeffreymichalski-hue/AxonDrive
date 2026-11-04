@@ -133,21 +133,20 @@ class Test:
         return out
 
     @staticmethod
-    def next_id(existing: Dict[str, "Test"], prefix: str = "t") -> str:
-        """t001 (rotary), tL01 (linear), tm01 (more than one axis): the prefix says what the test is for."""
+    def next_id(existing: Dict[str, "Test"], prefix: str = "tR_B") -> str:
+        """tR_B001 (rotary), tL_B001 (linear, a coupled pair included), t_B001 (both types): after the
+        underscore, where the test runs: B a motor alone on the bench, A the arm, R the arm with the RCM fixture."""
         n = 1
-        fmt = "%s%03d" if prefix == "t" else "%s%02d"
-        while (fmt % (prefix, n)) in existing:
+        while ("%s%03d" % (prefix, n)) in existing:
             n += 1
-        return fmt % (prefix, n)
+        return "%s%03d" % (prefix, n)
 
     @staticmethod
-    def id_prefix(steps, moves: Dict[str, Move]) -> str:
-        nodes = {s.node for s in steps}
-        if len(nodes) > 1 or any(s.op == "coupled_move" for s in steps):
-            return "tm"
+    def id_prefix(steps, moves: Dict[str, Move], context: str = "B") -> str:
+        """The id prefix for a test: motor-type letter from its moves (none when both types), then the context."""
         types = {moves[s.move_id].motor_type for s in steps if s.op in ("move", "coupled_move") and s.move_id in moves}
-        return "tL" if types == {"linear"} else "t"
+        head = "tL" if types == {"linear"} else ("tR" if types == {"rotary"} else ("t" if types else "tR"))
+        return "%s_%s" % (head, (context or "B")[0].upper())
 
     def validate(self, moves: Dict[str, Move]) -> List[str]:
         errs = []
@@ -328,6 +327,11 @@ class TestEngine:
             if not only_pending or r.status == "pending":
                 r.status = status
 
+    @staticmethod
+    def _fmt_params(p: Dict) -> str:
+        keys = ("fast", "slow", "slow_zone", "center", "ff", "kp", "kd", "hold", "tolerance", "center_tolerance", "search_force", "speed")
+        return "{" + ", ".join(("%s %g" % (k, p[k])) if isinstance(p[k], (int, float)) and not isinstance(p[k], bool) else ("%s %s" % (k, p[k])) for k in keys if k in p) + "}"
+
     def _exec(self, i: int, s: Step, wait: bool):
         r = self.results[i]
         r.status, r.t_start = "running", time.monotonic()
@@ -373,7 +377,9 @@ class TestEngine:
                 # the hold after an enable uses the motor's saved gains and gravity ff unless the step names its own
                 pr = dict(self.node_params(n) or {}) if (self.node_params and s.op == "enable") else {}
                 pr.update(s.params or {})
-                ok, detail = (mo.enable(n, hold=bool(pr.get("hold", False)), kp=pr.get("kp"), kd=pr.get("kd"), ff=float(pr.get("ff", 0.0) or 0.0)) if s.op == "enable" else mo.disable(n))
+                if s.op == "enable":
+                    self.log("enable (node %d): effective params %s" % (n, self._fmt_params(pr)))
+                ok, detail = (mo.enable(n, hold=bool(pr.get("hold", True)), kp=pr.get("kp"), kd=pr.get("kd"), ff=float(pr.get("ff", 0.0) or 0.0)) if s.op == "enable" else mo.disable(n))
                 details.append(detail if len(nodes) == 1 else "node %d: %s" % (n, detail))
                 if not ok:
                     if len(nodes) > 1:
@@ -386,7 +392,21 @@ class TestEngine:
             mo.set_node(s.node)
             return True, "; ".join(details) + (" (coupled group)" if len(nodes) > 1 else "")
         if s.op == "hold":
-            return mo.hold(s.params.get("kp"), s.params.get("kd"), s.node)
+            # every member of the node's coupled group holds, each at its own saved gains and gravity ff
+            nodes = [s.node]
+            if self.group_of is not None:
+                info = self.group_of(s.node)
+                if len(info[0]) >= 2:
+                    nodes = list(info[0])
+            outs = []
+            for n in nodes:
+                pr = dict(self.node_params(n) or {}) if self.node_params else {}
+                pr.update(s.params or {})
+                ok, detail = mo.hold(pr.get("kp"), pr.get("kd"), n, ff=float(pr.get("ff", 0.0) or 0.0))
+                outs.append("node %d: %s" % (n, detail))
+                if not ok:
+                    return False, "; ".join(outs)
+            return True, "; ".join(outs)
         if s.op == "halt":
             return mo.halt(s.node)
         if s.op == "dwell":
@@ -398,6 +418,7 @@ class TestEngine:
                 base.update(s.params or {})
                 return base
             params = pnode(s.node)
+            self.log("%s (node %d): effective params %s" % (s.op, s.node, self._fmt_params(params)))
             # a coupled group homes as one (see find_center_coupled / home_coupled); the step's node names it
             if self.group_of is not None:
                 info = self.group_of(s.node)
@@ -423,7 +444,7 @@ class TestEngine:
         if s.op == "move":
             from dataclasses import replace
             # the step's node always wins: a move file carries the node it was last edited on, which means
-            # nothing on another bench (mR10 was node 3 on the three-motor bench, node 1 on the rotary-only one)
+            # nothing on another bench (mR010 was node 3 on the three-motor bench, node 1 on the rotary-only one)
             mv = replace(self.moves[s.move_id], node=s.node)
             if s.duration_s and s.duration_s > 0:
                 mv = replace(mv, timeout_s=float(s.duration_s))

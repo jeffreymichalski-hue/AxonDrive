@@ -126,11 +126,26 @@ class Move:
         return out
 
     @staticmethod
-    def next_id(existing: Dict[str, "Move"]) -> str:
+    def next_id(existing: Dict[str, "Move"], motor_type: str = "rotary", context: str = "B") -> str:
+        """mL_B001 / mR_B001: the motor type (L linear, R rotary) and, after the underscore, where the move was
+        proven: B a motor alone on the bench, A the arm without the RCM fixture, R the arm with the RCM fixture."""
+        prefix = "%s_%s" % ("mL" if motor_type == "linear" else "mR", (context or "B")[0].upper())
         n = 1
-        while "m%03d" % n in existing:
+        while "%s%03d" % (prefix, n) in existing:
             n += 1
-        return "m%03d" % n
+        return "%s%03d" % (prefix, n)
+
+CONTEXTS = {"B": "a motor alone on the bench", "A": "the arm without the RCM fixture", "R": "the arm with the RCM fixture"}
+
+def context_of_config(path: str) -> str:
+    """The context letter a system configuration file name implies: arm_rcm -> R, arm -> A, anything else -> B."""
+    import os
+    n = os.path.basename(path or "").lower()
+    if "rcm" in n:
+        return "R"
+    if n.startswith("arm"):
+        return "A"
+    return "B"
 
 
 # --------------------------------------------------------------------------- app settings

@@ -307,6 +307,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.log_bar = bar
         ttk.Button(bar, text="Copy all", command=self._copy_log).pack(side="left")
         ttk.Button(bar, text="Save ...", command=self._save_log).pack(side="left", padx=4)
+        self.row_logbar = bar
         ttk.Button(bar, text="Clear", command=self._clear_log).pack(side="left", padx=4)
         self.btn_log_collapse = ttk.Button(bar, text="Hide log", width=11, command=self._toggle_log_collapse); self.btn_log_collapse.pack(side="left", padx=(10, 2))
         self.btn_log_size = ttk.Button(bar, text="\u25b2 Expand log", width=14, command=self._toggle_log_size); self.btn_log_size.pack(side="left", padx=2)
@@ -439,6 +440,40 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def u_ang_in(self, val):
         return val / self._k()
+
+    MANUAL_VARS = (("jog", "var_jog"), ("amplitude", "var_amp"), ("period_s", "var_per"), ("ramp_speed", "var_goto_v"), ("sweep_speed", "var_sweep_v"), ("margin", "var_margin"))
+
+    def _load_manual_fields(self):
+        """The active motor's manual-control defaults (jog speed, amplitude, period, ramp and sweep speeds, margin)
+        from its configuration entry, else the type defaults."""
+        if not hasattr(self, "var_jog"):
+            return
+        from .syscfg import manual_params
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        p = manual_params(mt, mc.manual if mc else None)
+        self._loading_manual = True
+        try:
+            for key, var in self.MANUAL_VARS:
+                getattr(self, var).set(p[key])
+        finally:
+            self._loading_manual = False
+
+    def _manual_fields_changed(self, *_):
+        """Keep the active motor's manual set in step with the fields (Save System Config persists it)."""
+        if getattr(self, "_loading_manual", False) or not hasattr(self, "var_jog"):
+            return
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None:
+            return
+        vals = {}
+        for key, var in self.MANUAL_VARS:
+            try:
+                vals[key] = float(getattr(self, var).get())
+            except (ValueError, tk.TclError):
+                return
+        if vals != mc.manual:
+            mc.manual = vals; self._set_cfg_dirty()
 
     def _apply_units(self):
         """Relabel every unit-bearing control and rescale its current value."""
@@ -611,6 +646,25 @@ class AxonGui(TestPagesMixin, tk.Tk):
         os.makedirs(d, exist_ok=True)
         return d
 
+    # ---- "saved" notes: every Save button reports the file it wrote, to the right of its row ----
+    def _saved_note(self, row, path, what="saved"):
+        """Show 'saved <relative path> at hh:mm:ss' in green at the right end of the button row `row`
+        (a ttk.Frame); the note fades after 15 s. Creating the label once per row keeps the layout stable."""
+        if row is None or not row.winfo_exists():
+            return
+        lbl = getattr(row, "_saved_lbl", None)
+        if lbl is None or not lbl.winfo_exists():
+            lbl = ttk.Label(row, text="", foreground=OK, font=("TkDefaultFont", 9, "bold"))
+            lbl.pack(side="left", padx=(14, 4))
+            row._saved_lbl = lbl
+        try:
+            rel = os.path.relpath(path)
+        except Exception:
+            rel = str(path)
+        lbl.configure(text="%s %s at %s" % (what, rel, time.strftime("%H:%M:%S")))
+        token = time.monotonic(); lbl._token = token
+        self.after(15000, lambda: lbl.configure(text="") if getattr(lbl, "_token", None) == token and lbl.winfo_exists() else None)
+
     def _save_log(self):
         """Save the status log straight to status_logs/axondrive_status_<date>_<time>.txt (no dialog;
         every save is a new, uniquely named file)."""
@@ -619,6 +673,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             with open(path, "w") as fh:
                 fh.write(self.txt_log.get("1.0", "end-1c"))
             self.log("status log saved to %s" % path)
+            self._saved_note(getattr(self, "row_logbar", None), path)
         except Exception as e:
             self._error("Save log", str(e))
 
@@ -666,6 +721,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(crow, text="Load", command=self._load_syscfg_selected).pack(side="left", padx=4)
         self.btn_save_cfg_connect = ttk.Button(crow, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=6)
         ttk.Button(crow, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
+        self.row_cfg_connect = crow
         self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground="#777"); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
         self._refresh_syscfg_files()
         self._refresh_adapters()
@@ -725,6 +781,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         srow = ttk.Frame(f); srow.pack(anchor="w", fill="x", pady=(2, 8))
         ttk.Button(srow, text="Select and Read Node Information", style="BigSel.TButton", command=self._select).pack(side="left")
         self.btn_save_cfg_select = ttk.Button(srow, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.row_cfg_select = srow
         self.btn_save_cfg_select.pack(side="left", padx=(16, 3))
         self.lbl_cfg_saved_select = ttk.Label(srow, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_select.pack(side="left", padx=4)
         # progress of Select and Read, in the style of the Connect page's "connected:" text
@@ -818,6 +875,19 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.motors:
             self._load_travel_fields(self._active_cfg())
         self.log("system config loaded from %s: %s" % (path, ", ".join(self.syscfg.labels())))
+        # the Move page shows the active motor's gains, home set and group strip: refresh them for the new file
+        try:
+            if hasattr(self, "tv"):
+                self._load_mode_gains(self._current_mode_no())
+            if hasattr(self, "_load_home_fields"):
+                self._load_home_fields()
+            self._load_manual_fields()
+            if hasattr(self, "grp_box"):
+                self._load_group_strip()
+            if hasattr(self, "lim_vars") and self._active_cfg() is not None:
+                self._load_motor_limits(self._active_cfg())
+        except Exception as e2:
+            self.log("refresh after load: %s" % e2)
         self._refresh_syscfg_files()
         self._group_armed = {}
         if hasattr(self, "chk_coupled"):
@@ -891,6 +961,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception as e:
             self._error("System configuration", "could not write %s: %s" % (self.syscfg.path, e)); return False
         self.log("system config saved to %s" % self.syscfg.path)
+        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params"):
+            self._saved_note(getattr(self, r, None), self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
         for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params"):
@@ -1210,6 +1282,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._update_coupling_indicator()
         if hasattr(self, "var_hold_on_enable") and mc is not None:
             self.var_hold_on_enable.set(bool(getattr(mc, "hold_on_enable", False)))
+        self._load_manual_fields()
         if hasattr(self, "tv"):
             lin = m.motor_type == "linear"
             self._load_mode_gains(getattr(self, "impedance_mode_override", None) or D.MODES["ACTUATOR_IMPEDANCE"])
@@ -1280,6 +1353,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
         ttk.Button(brow, text="Apply limits", command=self._apply_limits).pack(side="left")
         self.btn_save_cfg_limits = ttk.Button(brow, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.row_cfg_limits = brow
         self.btn_save_cfg_limits.pack(side="left", padx=12)
         self._load_skew_fields()
         self.lbl_cfg_saved_limits = ttk.Label(brow, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_limits.pack(side="left", padx=4)
@@ -1296,7 +1370,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.tree_motors.pack(anchor="w", fill="x", pady=6)
         self.tree_motors.bind("<<TreeviewSelect>>", self._on_motor_row)
         hrow = ttk.Frame(f); hrow.pack(anchor="w", pady=(0, 4))
-        self.var_hold_on_enable = tk.BooleanVar(value=False)
+        self.var_hold_on_enable = tk.BooleanVar(value=True)
         ttk.Checkbutton(hrow, text="Hold position on enable for the active motor (gravity-loaded axis: holds with the mode-5 gains and the Move page gravity feed-forward instead of floating)",
                         variable=self.var_hold_on_enable, command=self._hold_on_enable_changed).pack(side="left")
         row = ttk.Frame(f); row.pack(anchor="w")
@@ -1378,8 +1452,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(g, text="Save gains for this mode", command=self._save_mode_gains).grid(row=1, column=8, padx=(14, 4))
         self.lbl_mode_gains = ttk.Label(g, text="", foreground="#5c6670"); self.lbl_mode_gains.grid(row=1, column=9, sticky="w")
         arow = ttk.Frame(f); arow.pack(anchor="w", fill="x", pady=(6, 0))
+        self.var_coupled_move = tk.BooleanVar(value=True)
+        ttk.Checkbutton(arow, text="Coupled motors move together: a manual move (jog, sine, step, ramp, sweep) on a group member runs on the whole group, the followers mirroring the leader",
+                        variable=self.var_coupled_move).pack(side="left")
+        arow2 = ttk.Frame(f); arow2.pack(anchor="w", fill="x", pady=(0, 2))
         self.var_all_motors = tk.BooleanVar(value=False)
-        ttk.Checkbutton(arow, text="All motors: every manual move below (jog, sine, step, ramp, sweep) runs on every enabled motor at once; the other motors move the same percentage of their travel",
+        ttk.Checkbutton(arow2, text="Couple and move all motors: every other enabled motor runs the same manual move too, scaled to its own travel (rotary and linear alike)",
                         variable=self.var_all_motors).pack(side="left")
 
         j = ttk.LabelFrame(f, text="Jog (hold the button)", padding=6); j.pack(anchor="w", fill="x", pady=6)
@@ -1406,6 +1484,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(sw, text="Start sweep -", command=lambda: self._sweep(-1)).grid(row=0, column=4, padx=6)
         ttk.Button(sw, text="Stop sweep", command=lambda: self._sweep(0)).grid(row=0, column=5, padx=6)
         self._ulabel(sw, "margin (%(u)s)").grid(row=0, column=6, padx=(12, 2)); self.var_margin = tk.DoubleVar(value=5.0); self.unit_vars.append(self.var_margin); ttk.Entry(sw, textvariable=self.var_margin, width=6).grid(row=0, column=7, padx=2)
+        for key, var in self.MANUAL_VARS:
+            getattr(self, var).trace_add("write", self._manual_fields_changed)
         ttk.Button(sw, text="Forget limits", command=self._forget_limits).grid(row=0, column=8, padx=6)
         self.lbl_limits = ttk.Label(sw, text="end stops: not found yet", foreground="#555"); self.lbl_limits.grid(row=1, column=0, columnspan=9, sticky="w", pady=(4, 0))
         ttk.Label(sw, text="first pass finds each stop by stall (1 A, no motion for 0.25 s); later passes turn round a margin before the stop", foreground="#555").grid(row=2, column=0, columnspan=9, sticky="w", pady=(2, 0))
@@ -1426,6 +1506,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(row, text="Clear plots", command=self._clear_plots).pack(side="left", padx=6)
         ttk.Button(row, text="Default set", command=lambda: self._set_plots(self.DEFAULT_PLOTS)).pack(side="left")
         ttk.Button(row, text="Save CSV ...", command=self._save_csv).pack(side="left", padx=6)
+        self.row_monitor_save = row
         ttk.Label(row, text="   Motion mode:").pack(side="left")
         ttk.Entry(row, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
         row2 = ttk.Frame(f); row2.pack(anchor="w", fill="x", pady=(4, 0))
@@ -1673,6 +1754,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             def work():
                 n = m.save_history_csv(path)
                 self.after(0, lambda: self.log("saved %d samples (%.1f s at 400 Hz) to %s (angles in radians, absolute; the display conversion is not applied to the CSV)" % (n, n * D.CYCLE_PERIOD_S, path)))
+                self.after(0, lambda: self._saved_note(getattr(self, "row_monitor_save", None), path))
             threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------- actions
@@ -1918,9 +2000,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
         """Limits page entries -> SI: velocity and window are typed in the display unit."""
         out = {}
         for key, lab_r, lab_l, d_r, d_l, conv in self.LIMIT_ROWS:
-            v = float(self.lim_vars[key].get())
+            try:
+                v = float(str(self.lim_vars[key].get()).strip())
+            except (ValueError, tk.TclError):
+                raise ValueError("'%s' is not a number in the %s field - fix it and press Apply limits again" % (self._raw_var(key), lab_l if self._linear() else lab_r))
             out[key] = v / self._k() if conv else v
         return out
+
+    def _raw_var(self, key) -> str:
+        try:
+            return str(self.tk.globalgetvar(self.lim_vars[key]._name))
+        except Exception:
+            return "?"
 
     def _relabel_limits(self):
         """Labels and defaults follow the actuator type and the display unit."""
@@ -1982,7 +2073,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _apply_limits(self):
         if not self.master_:
             return
-        vals = self._limits_si()
+        try:
+            vals = self._limits_si()
+        except ValueError as e:
+            self._error("Limits", str(e)); return
         bad = []
         for key, (bound, what) in self._spec_bounds().items():
             if vals.get(key, 0.0) > bound * 1.0001:
@@ -2060,13 +2154,43 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self.after(50, self._hold_after_enable, m, mc)
         self.log("enable requested (%s%s)" % (targets[0][1], self._group_note(targets)))
 
+    def _release_params(self, m):
+        """Soft-release parameters for a master: its saved mode-5 gains and gravity ff, and a label."""
+        from .syscfg import home_params
+        mo = next((x for x in self.motors if x["master"] is m), None)
+        mc = mo.get("cfg") if mo else None
+        pr = {"tag": mc.label() if mc else ("node %d" % mo["node"] if mo else "motor")}
+        if mc is not None:
+            g = mc.gains_for_mode(D.MODES["ACTUATOR_IMPEDANCE"]); pr["kp"], pr["kd"] = g["kp"], g["kd"]
+            pr["ff"] = float(home_params(m.motor_type, mc.home).get("ff", 0.0) or 0.0)
+        return pr
+
+    def _soft_disable(self, masters, why):
+        """Disable the given masters gracefully (the runner's soft release, in parallel) and log it. The
+        drive goes off only after the joint has come to rest and the gains have been ramped to zero."""
+        masters = [m for m in masters if m is not None]
+        live = [m for m in masters if m.running and (m.status_word & D.SW_OPERATION_ENABLED) and m.link_lost_at is None]
+        for m in masters:
+            if m not in live:
+                try:
+                    m.targets.mode = D.MODES["OFF"]; m.disable()
+                except Exception:
+                    pass
+        if not live:
+            self.log("%s: nothing enabled to release" % why)
+            return
+        self.move_gen = None; self._stop_others()
+        self.log("%s: soft release of %d motor(s) - lowering to rest, then ramping the gains to zero" % (why, len(live)))
+        def run():
+            notes = self.runner.soft_release_many([(m, self._release_params(m)) for m in live])
+            for n in notes:
+                self.after(0, self.log, n)
+        threading.Thread(target=run, daemon=True).start()
+
     def _disable(self):
         if self.master_:
             targets = self._coupled_targets()
-            for m, lab in targets:
-                m.targets.mode = D.MODES["OFF"]
-                m.disable()
-            self.log("disable (%s%s)" % (targets[0][1], self._group_note(targets)))
+            self._soft_disable([m for m, lab in targets], "disable (%s%s)" % (targets[0][1], self._group_note(targets)))
 
     def _on_motor_row(self, e=None):
         if getattr(self, "_syncing_tabs", False):
@@ -2085,13 +2209,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if self.master_:
                 getattr(self.master_, what)()
             return
+        if what == "disable":
+            self._soft_disable([mo["master"] for mo in self.motors if mo["master"].running], "disable all")
+            return
         for mo in self.motors:
             m = mo["master"]
             if not m.running:
                 self.log("%s: %s skipped - its cyclic exchange is not running" % (what.replace("_", " "), mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]))
                 continue
-            if what == "disable":
-                m.targets.mode = D.MODES["OFF"]
             getattr(m, what)()
         self.log("%s: all %d motor(s)" % (what.replace("_", " "), len(self.motors)))
         if what == "enable":
@@ -2137,12 +2262,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if not all(en):
                 down = [mo for mo, e in zip(members, en) if not e]
                 up = [mo for mo, e in zip(members, en) if e]
-                if all(not mo["master"].enable_requested and mo["master"].link_lost_at is None for mo in down):
-                    # AxonDrive itself disabled or de-energized the member (a step, a button): the group simply disarms
+                if not up and all(not mo["master"].enable_requested and mo["master"].link_lost_at is None for mo in down):
+                    # AxonDrive itself disabled or de-energized the WHOLE group (a step, a button): the group simply disarms.
+                    # A member going down on its own, for any reason, is still a trip: the others are disabled below.
                     armed.pop(gname, None); self._group_armed = armed
                     continue
-                for mo in up:
-                    mo["master"].targets.mode = D.MODES["OFF"]; mo["master"].disable()
+                # the healthy members come down gracefully (lowered to rest, gains ramped out); the one that dropped is already off
+                self._soft_disable([mo["master"] for mo in up], "coupled group %s guard" % gname)
                 self.log("coupled group %s: %s left operation-enabled (%s) - %s disabled to protect the coupling" % (
                     gname, ", ".join(mo["cfg"].label() for mo in down),
                     "; ".join(mo["master"].stop_reason or ("link lost" if mo["master"].link_lost_at else "faults [%s]" % mo["master"].telemetry.get("fault_flags", "")) for mo in down),
@@ -2163,8 +2289,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     continue
                 d = (p - base[mo["node"]]) - (lp - base[lead["node"]])
                 if abs(d) > skew_si:
-                    for x in members:
-                        x["master"].targets.mode = D.MODES["OFF"]; x["master"].disable()
+                    # a skew trip is a mechanism problem, not a drive fault: every member comes down gracefully
+                    self._soft_disable([x["master"] for x in members], "coupled group %s skew" % gname)
                     k = 1000.0 if lead["cfg"].type == "linear" else 180.0 / math.pi
                     self.log("coupled group %s: skew %.2f %s between %s and %s exceeds the limit %.2f - every member disabled" % (
                         gname, abs(d) * k, "mm" if lead["cfg"].type == "linear" else "deg", lead["cfg"].label(), mo["cfg"].label(), skew_si * k))
@@ -2391,24 +2517,72 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return [self.motors[i]["master"] for i in idxs if i < len(self.motors) and self.motors[i]["master"] is not self.master_]
 
     def _others(self):
-        """The enabled motors other than the active one: its coupled group always, every motor when
-        "All motors" is ticked."""
-        want = list(self._group_masters())
-        if getattr(self, "var_all_motors", None) and self.var_all_motors.get():
-            want += [mo["master"] for mo in self.motors if mo["master"] is not self.master_ and mo["master"] not in want]
+        """The enabled motors other than the active one that get their OWN generator: every other motor
+        when "Couple and move all motors" is ticked, minus the active motor's coupled group, which follows
+        through the mirror (see _start_group_mirror) rather than a copy of the generator."""
+        if not (getattr(self, "var_all_motors", None) and self.var_all_motors.get()):
+            return []
+        grp = set(id(mm) for mm in self._group_masters())
+        want = [mo["master"] for mo in self.motors if mo["master"] is not self.master_ and id(mo["master"]) not in grp]
         return [mm for mm in want if mm.running and (mm.status_word & D.SW_OPERATION_ENABLED)]
+
+    def _start_group_mirror(self, tag, speed_si=0.0):
+        """Manual move on a coupled group member: the followers mirror the active motor through the runner's
+        mirror (same 5 ms leader/follower loop and skew guard as a coupled move). No-op when the active motor
+        is not in a group, coupling is off, or "Coupled motors move together" is unticked."""
+        self._stop_group_mirror()
+        if not (getattr(self, "var_coupled_move", None) and self.var_coupled_move.get()):
+            return
+        others = [mm for mm in self._group_masters() if mm.running and (mm.status_word & D.SW_OPERATION_ENABLED)]
+        if not others:
+            return
+        node = self._an()
+        members, skew, offsets = self._group_of_node(node)
+        if len(members) < 2:
+            return
+        masters = [(node, self.master_)] + [(n, mm) for n, mm in ((next(mo["node"] for mo in self.motors if mo["master"] is mm), mm) for mm in others)]
+        have_centers = all(self.runner.nodes.get(n) is not None and self.runner.nodes[n].center_rad is not None for n, _ in masters)
+        self._mirror_abort = threading.Event()
+        try:
+            stop, th, breach = self.runner._start_mirror(masters, skew, offsets, self._mirror_abort, tag, speed_si=speed_si, use_centers=have_centers)
+            self._mirror = (stop, th, breach)
+            self.log("%s: %d coupled follower(s) mirror %s" % (tag, len(others), self._active_cfg().label() if self._active_cfg() else "the leader"))
+        except Exception as e:
+            self._mirror = None
+            self.log("coupled mirror not started: %s" % e)
+
+    def _stop_group_mirror(self):
+        mr = getattr(self, "_mirror", None)
+        if not mr:
+            return
+        stop, th, breach = mr
+        try:
+            stop.set(); th.join(1.0)
+        except Exception:
+            pass
+        self._mirror = None
+        if breach.get("why"):
+            self.log("coupled mirror: %s" % breach["why"])
 
     def _prime_other(self, mm):
         """Impedance mode with the type's gains, target at the current position."""
         lin = mm.motor_type == "linear"
         mm.targets.mode = D.MODES["ACTUATOR_IMPEDANCE"]
         mc = next((mo.get("cfg") for mo in self.motors if mo["master"] is mm), None)
-        g = mc.gains_for_mode(D.MODES["ACTUATOR_IMPEDANCE"]) if mc is not None else {"kp": 20000.0 if lin else 150.0, "kd": 300.0 if lin else 1.25}
+        from .syscfg import default_gains
+        g = mc.gains_for_mode(D.MODES["ACTUATOR_IMPEDANCE"]) if mc is not None else default_gains("linear" if lin else "rotary")
         mm.set_targets(kp=float(g["kp"]), kd=float(g["kd"]), effort_nm=self._gravity_ff(mm, mc), position_rad=mm.position() or 0.0, velocity_radps=0.0)
 
     def _start_others(self, kind, amount_field):
-        """Start the same generator on every other enabled motor; amounts converted per motor."""
+        """Start the same generator on every other enabled motor; amounts converted per motor. The active
+        motor's coupled group is driven by the mirror instead."""
         self.gens = {}
+        sp = 0.0
+        try:
+            sp = self.u_ang_in(abs(float(self.var_goto_v.get()))) if kind in ("ramp", "ramp_rel") else (self.u_ang_in(abs(float(self.var_jog.get()))) if kind == "jog" else 0.0)
+        except Exception:
+            pass
+        self._start_group_mirror("manual %s" % kind, speed_si=sp)
         for mm in self._others():
             self._prime_other(mm)
             p0 = mm.position() or 0.0
@@ -2431,6 +2605,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             mm.sweep_active = False
             mm.set_targets(position_rad=mm.position() or 0.0, velocity_radps=0.0)
         self.gens = {}
+        self._stop_group_mirror()
 
     def _jog(self, sgn):
         """Press-and-hold jog. The target advances at the jog speed while the button is held and the
@@ -2842,6 +3017,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 masters.append(b["master"])
         if self.master_ is not None and self.master_ not in masters:
             masters.append(self.master_)
+        live = [m for m in masters if m.running and (m.status_word & D.SW_OPERATION_ENABLED) and m.link_lost_at is None]
+        if live and hasattr(self, "runner"):
+            try:
+                if hasattr(self, "engine") and self.engine.running:
+                    self.engine.stop()
+                params = [(m, self._release_params(m)) for m in live]
+                self.log("%s: soft release of %d motor(s) before closing" % (why, len(live)))
+                for n in self.runner.soft_release_many(params):    # synchronous: the window waits for the joints to rest
+                    print("axondrive: %s" % n)
+            except Exception as e:
+                print("axondrive: soft release failed (%s); disabling" % e)
         self.master_ = None; self.motors = []; self.buses = []
         self.move_gen = None; self.gens = {}
         for m in masters:

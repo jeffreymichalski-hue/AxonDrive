@@ -7,6 +7,7 @@ import time
 from typing import Callable, Dict, Optional, Tuple
 
 from . import axon_defs as D
+from .syscfg import default_gains
 from .master import AxonMaster, Limits
 from .motion import Move, NodeCal, load_nodes, save_nodes
 
@@ -71,6 +72,10 @@ class MotionRunner:
         if self._cal_valid(node):
             return self._fmt(pos_rad - c.center_rad)
         return self._fmt(pos_rad) + " (abs)"
+
+    def _default_gains(self):
+        g = default_gains("linear" if self._is_linear() else "rotary")
+        return g["kp"], g["kd"]
 
     def _m(self) -> AxonMaster:
         m = self.get_master()
@@ -175,7 +180,7 @@ class MotionRunner:
                 while "COMMUTATION_INCOMPLETE" in m.telemetry.get("info_flags", "") and time.monotonic() - t1 < 5.0:
                     self._kick(m); time.sleep(TICK_S)
                 if hold:
-                    dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
+                    dkp, dkd = self._default_gains()
                     m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
                     m.set_targets(position_rad=m.position() or 0.0, velocity_radps=0.0, effort_nm=float(ff or 0.0),
                                   kp=float(kp if kp is not None else dkp), kd=float(kd if kd is not None else dkd))
@@ -194,6 +199,106 @@ class MotionRunner:
         m.disable()
         return True, "disabled"
 
+    # ---- soft release: a graceful way down before the drive goes off ----
+    def soft_release(self, m, ff: float = 0.0, kp: float = None, kd: float = None, speed_si: float = None,
+                     abort: Optional[threading.Event] = None, log_tag: str = "") -> str:
+        """Bring one enabled motor to rest and then off, gently:
+          1 hold where it is (kp/kd, gravity ff);
+          2 LOWER: when a gravity ff is known, walk the target in the direction gravity pulls (opposite to ff)
+            at speed_si with the gains intact until the joint stops following (resting on a stop or a support),
+            or the stroke is used up;
+          3 SOFTEN: ramp Kp and ff to zero over 2 s, target pinned to the joint's position, Kd kept for damping;
+            the ramp pauses while the joint moves faster than the motion limit;
+          4 DAMP OUT: ramp Kd to zero over 1 s; then mode OFF and disable.
+        Returns a one-line description. Safe on a disabled or lost drive (does nothing but the disable)."""
+        tag = log_tag or ("release node %d" % getattr(m, "node_no", 0))
+        lin = m.motor_type == "linear"
+        if not (m.status_word & D.SW_OPERATION_ENABLED) or m.link_lost_at is not None or not m.running:
+            m.targets.mode = D.MODES["OFF"]; m.disable()
+            return "%s: drive not enabled - disabled" % tag
+        g = default_gains("linear" if lin else "rotary")
+        kp0 = float(kp if kp is not None else (m.targets.kp or g["kp"])); kd0 = float(kd if kd is not None else (m.targets.kd or g["kd"]))
+        ff0 = float(ff or 0.0)
+        v_rel = float(speed_si if speed_si is not None else (0.005 if lin else math.radians(5.0)))   # 5 mm/s or 5 deg/s
+        v_lim = 0.030 if lin else math.radians(30.0)                                                # "moving" during the ramps
+        tol = 0.004 if lin else math.radians(2.0)                                                    # lead that means "not following"
+        pos = m.position() or 0.0
+        m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
+        m.set_targets(position_rad=pos, velocity_radps=0.0, effort_nm=ff0, kp=kp0, kd=kd0)
+        self._kick(m)
+        notes = []
+        # 2. lower toward the resting point
+        if abs(ff0) > 0:
+            direction = -1.0 if ff0 > 0 else 1.0
+            p_start = pos; t0 = time.monotonic(); target = pos; last_move = time.monotonic(); p_last = pos
+            sp0 = getattr(m, "spec", None); stroke = (sp0.travel_abs or sp0.travel) if sp0 is not None else (0.2 if lin else math.radians(360))
+            while time.monotonic() - t0 < 40.0 and not (abort and abort.is_set()):
+                target += direction * v_rel * TICK_S
+                m.set_targets(position_rad=target, velocity_radps=direction * v_rel, effort_nm=ff0, kp=kp0, kd=kd0)
+                self._kick(m)
+                p = m.position() or target
+                if abs(p - p_last) > 0.0005 if lin else abs(p - p_last) > math.radians(0.2):
+                    last_move = time.monotonic(); p_last = p
+                lead = (target - p) * direction
+                if lead > tol and time.monotonic() - last_move > 0.4:
+                    notes.append("lowered %s to rest" % self._fmt(p - p_start).lstrip("+")); break
+                if abs(target - p_start) > stroke:
+                    notes.append("lowered the whole stroke (%s)" % self._fmt(p - p_start).lstrip("+")); break
+                if self._drive_lost(m):
+                    break
+                time.sleep(TICK_S)
+            else:
+                notes.append("lowered %s (time limit)" % self._fmt((m.position() or p_start) - p_start).lstrip("+"))
+            pos = m.position() or pos
+        # 3. soften: Kp and ff to zero, Kd stays; pause while moving
+        t0 = time.monotonic(); el = 0.0; p_prev = pos; t_prev = t0
+        while el < 2.0 and not (abort and abort.is_set()):
+            now = time.monotonic(); p = m.position() or pos
+            v = (p - p_prev) / max(now - t_prev, 1e-3); p_prev, t_prev = p, now
+            if abs(v) < v_lim:
+                el += TICK_S
+            f = max(0.0, 1.0 - el / 2.0)
+            m.set_targets(position_rad=p, velocity_radps=0.0, effort_nm=ff0 * f, kp=kp0 * f, kd=kd0)
+            self._kick(m)
+            if self._drive_lost(m):
+                break
+            time.sleep(TICK_S)
+        # 4. damp out
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 1.0 and not (abort and abort.is_set()):
+            f = max(0.0, 1.0 - (time.monotonic() - t0))
+            m.set_targets(position_rad=m.position() or pos, velocity_radps=0.0, effort_nm=0.0, kp=0.0, kd=kd0 * f)
+            self._kick(m)
+            if self._drive_lost(m):
+                break
+            time.sleep(TICK_S)
+        m.set_targets(position_rad=m.position() or pos, velocity_radps=0.0, effort_nm=0.0, kp=0.0, kd=0.0)   # exactly zero before OFF
+        self._kick(m)
+        m.targets.mode = D.MODES["OFF"]; m.disable()
+        return "%s: %s, gains ramped to zero, disabled at %s" % (tag, "; ".join(notes) if notes else "no load term", self._deg(m.position() or 0.0))
+
+    def soft_release_many(self, masters_params, abort: Optional[threading.Event] = None) -> list:
+        """Release several motors at once, each in its own thread: masters_params is a list of
+        (master, {"ff", "kp", "kd", "tag"}). Returns the per-motor descriptions."""
+        out = [None] * len(masters_params)
+        with self._homing_lock:
+            self.homing += 1                           # the coupled-group guard stands down while members come to rest
+        def work(i, m, pr):
+            try:
+                out[i] = self.soft_release(m, ff=pr.get("ff", 0.0), kp=pr.get("kp"), kd=pr.get("kd"), abort=abort, log_tag=pr.get("tag", ""))
+            except Exception as e:
+                try:
+                    m.targets.mode = D.MODES["OFF"]; m.disable()
+                except Exception:
+                    pass
+                out[i] = "%s: release failed (%s) - disabled" % (pr.get("tag", "node"), e)
+        ths = [threading.Thread(target=work, args=(i, m, pr), daemon=True) for i, (m, pr) in enumerate(masters_params)]
+        for th in ths: th.start()
+        for th in ths: th.join()
+        with self._homing_lock:
+            self.homing -= 1
+        return out
+
     def deenergize(self, params: Dict, node=None) -> Tuple[bool, str]:
         if node is not None: self.set_node(node)
         """Disable the drive (voltage off, mode OFF) and wait for the firmware to report MOTOR_DISABLED.
@@ -201,6 +306,9 @@ class MotionRunner:
         motor de-energized."""
         m = self._m()
         m.sweep_active = False
+        if params.get("soft", True) and (m.status_word & D.SW_OPERATION_ENABLED):
+            note = self.soft_release(m, ff=float(params.get("ff", 0.0) or 0.0), kp=params.get("kp"), kd=params.get("kd"), log_tag="node %d" % (node or 0))
+            self.log(note)
         m.targets.mode = D.MODES["OFF"]
         m.disable()
         timeout = float(params.get("timeout_s", 3.0))
@@ -212,15 +320,17 @@ class MotionRunner:
             time.sleep(TICK_S)
         return False, "disable sent but the firmware did not confirm within %.0f s" % timeout
 
-    def hold(self, kp=None, kd=None, node=None) -> Tuple[bool, str]:
+    def hold(self, kp=None, kd=None, node=None, ff: float = 0.0) -> Tuple[bool, str]:
+        """Hold where the joint is: the given gains (else the ones in force, else the type default) and the
+        gravity feed-forward ff, so a loaded axis stays put with the drive energized."""
         if node is not None: self.set_node(node)
         m = self._m()
         p = m.position() or 0.0
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
-        dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
-        m.set_targets(position_rad=p, velocity_radps=0.0, effort_nm=0.0,
-                      kp=float(kp if kp is not None else m.targets.kp or dkp), kd=float(kd if kd is not None else m.targets.kd or dkd))
-        return True, "holding at %s" % self._deg(p)
+        dkp, dkd = self._default_gains()
+        kp_ = float(kp if kp is not None else m.targets.kp or dkp); kd_ = float(kd if kd is not None else m.targets.kd or dkd)
+        m.set_targets(position_rad=p, velocity_radps=0.0, effort_nm=float(ff or 0.0), kp=kp_, kd=kd_)
+        return True, "holding at %s (Kp %g, Kd %g, ff %g)" % (self._deg(p), kp_, kd_, ff or 0.0)
 
     def halt(self, node=None) -> Tuple[bool, str]:
         if node is not None: self.set_node(node)
@@ -451,7 +561,7 @@ class MotionRunner:
                 time.sleep(0.005)
         for n, m in masters[1:]:
             m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
-            m.set_targets(kp=lead.targets.kp or (20000.0 if m.motor_type == "linear" else 150.0), kd=lead.targets.kd or (300.0 if m.motor_type == "linear" else 1.25),
+            m.set_targets(kp=lead.targets.kp or default_gains(m.motor_type)["kp"], kd=lead.targets.kd or default_gains(m.motor_type)["kd"],
                           effort_nm=0.0, velocity_radps=0.0, position_rad=base[n])
         if any(delta.values()) or any(phase.values()):
             self.log("%s: %s" % (tag, "; ".join("node %d delta %s, phase %.3f s" % (n, self._fmt(delta[n]), phase[n]) for n, _ in masters[1:])))
@@ -539,6 +649,13 @@ class MotionRunner:
         stop, th, breach = self._start_mirror(masters, skew_si, offsets, abort, "coupled Go Home", speed_si=v_si)
         try:
             ok, detail = self.home(lead_node, params, breach["abort"])
+            if not ok:
+                for n_, m_ in masters:                          # one member failed to home: the whole group stands down
+                    try:
+                        m_.targets.mode = D.MODES["OFF"]; m_.disable()
+                    except Exception:
+                        pass
+                detail = detail + " - every member disabled"
             while ok and not abort.is_set() and time.monotonic() < breach["ramp_until"] and not breach["why"]:
                 time.sleep(0.01)                            # a short move: let the followers finish easing in their delta
         finally:
@@ -645,7 +762,7 @@ class MotionRunner:
         accel = self._conv(float(params.get("accel", 120.0)))
         tol = self._conv(float(params.get("tolerance", 1.0)))
         timeout = float(params.get("timeout_s", 20.0))
-        dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
+        dkp, dkd = self._default_gains()
         m.set_mode(D.MODES["ACTUATOR_IMPEDANCE"])
         m.set_targets(kp=float(params.get("kp", dkp)), kd=float(params.get("kd", dkd)), effort_nm=float(params.get("ff", 0.0) or 0.0))
         pos = m.position() or center
@@ -725,7 +842,7 @@ class MotionRunner:
         if want_fast > cap or want_center > cap:
             self.log("find_center: speeds capped at %s/s by the velocity limit (%s/s) - raise it on the Limits page for a faster search" % (
                 self._fmt(cap).lstrip("+"), self._fmt(m.limits.max_velocity_radps).lstrip("+")))
-        dkp, dkd = (20000.0, 300.0) if self._is_linear() else (150.0, 1.25)
+        dkp, dkd = self._default_gains()
         if mv is not None:
             dkp, dkd = mv.kp, mv.kd
         kp, kd = float(params.get("kp", dkp)), float(params.get("kd", dkd))

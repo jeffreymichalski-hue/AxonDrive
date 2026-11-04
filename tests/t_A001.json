@@ -1,0 +1,113 @@
+{
+  "test_id": "t_A001",
+  "name": "RCM tester: three sines together, 30 s",
+  "description": "RCM movement test fixture, runnable from a cold window in user mode: the system step connects every ticked interface, loads arm.json and selects every motor; then ML_001+ML_002 (coupled group A) and MR_003 enable, find their stops, meet at barrier go, run sine waves for 30 s together (the pair kept in sync by the skew guard), and every drive is de-energized. PASS = every step passed.",
+  "type": "parallel",
+  "dut": {
+    "name": "RCM_TEST_001",
+    "part_number": "001",
+    "require_serial": false
+  },
+  "steps": [
+    {
+      "op": "system",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "arm.json"
+      }
+    },
+    {
+      "op": "enable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "sync",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "label": "go",
+        "timeout_s": 120.0
+      }
+    },
+    {
+      "op": "coupled_move",
+      "node": 1,
+      "move_id": "mL_A001",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "deenergize",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "enable",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "sync",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "label": "go",
+        "timeout_s": 120.0
+      }
+    },
+    {
+      "op": "move",
+      "node": 3,
+      "move_id": "mR_A001",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "deenergize",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ]
+}

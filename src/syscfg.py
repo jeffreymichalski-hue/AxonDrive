@@ -19,8 +19,25 @@ MOVE_SETTING_KEYS = ("plus_limit", "minus_limit", "target", "amplitude", "speed"
                      "completion", "timeout_s", "tolerance", "ff_torque_nm", "gravity_nm", "gravity_zero_deg")
 
 
-HOME_DEFAULTS = {"rotary": {"fast": 30.0, "slow": 10.0, "slow_zone": 8.0, "center": 45.0, "ff": 0.0},     # deg/s, deg; ff N m
-                 "linear": {"fast": 40.0, "slow": 8.0, "slow_zone": 4.0, "center": 50.0, "ff": 0.0}}      # mm/s, mm; ff N
+HOME_DEFAULTS = {"rotary": {"fast": 30.0, "slow": 10.0, "slow_zone": 8.0, "center": 45.0, "ff": 0.0, "search_force": 6.0},     # deg/s, deg; ff and search force N m
+                 "linear": {"fast": 40.0, "slow": 8.0, "slow_zone": 4.0, "center": 50.0, "ff": 0.0, "search_force": 300.0}}    # mm/s, mm; ff and search force N
+# "search_force" is how hard Find Home pushes above ff to find a stop (the spring clamp during the search); size it for the
+# load: the empty RCM arm searched at 300 N, with the 12 kg fixture it needs about 500 N; the rotary with the fixture 15 N m.
+
+# Manual-control defaults per motor, in display units (mm or deg): the Move page's jog speed, generated-move
+# amplitude and period, ramp speed, sweep speed and margin. Loaded into the fields with the tab, saved from them.
+MANUAL_DEFAULTS = {"rotary": {"jog": 10.0, "amplitude": 5.0, "period_s": 4.0, "ramp_speed": 15.0, "sweep_speed": 4.5, "margin": 5.0},
+                   "linear": {"jog": 5.0, "amplitude": 5.0, "period_s": 4.0, "ramp_speed": 10.0, "sweep_speed": 10.0, "margin": 3.0}}
+
+def manual_params(motor_type: str, stored: Optional[Dict] = None) -> Dict[str, float]:
+    p = dict(MANUAL_DEFAULTS["linear" if motor_type == "linear" else "rotary"])
+    if stored:
+        for k, v in stored.items():
+            try:
+                p[k] = float(v)
+            except (TypeError, ValueError):
+                pass
+    return p
 # "ff" is the gravity feed-forward (N for a linear, N m for a rotary): the constant effort the axis needs to hold
 # its load. It is applied throughout Find Home, Go Home and the hold after an enable, so a loaded axis can lift
 # itself and the stall detector sees the stop rather than the weight. Measure it once: hold at Kp, read the steady
@@ -54,10 +71,18 @@ class MotorCfg:
     travel: Dict[str, float] = field(default_factory=dict)        # override of the specification stroke for this unit: working, absolute (deg or mm)
     group: str = ""                                               # coupled group letter ("" = not coupled); members move together
     mode_gains: Dict[str, Dict[str, float]] = field(default_factory=dict)   # per control mode number (as a string): {"kp":, "kd":} safe starting gains
-    hold_on_enable: bool = False                                  # gravity-loaded axis: enable holds the current position (mode-5 gains + home ff) instead of floating
+    hold_on_enable: bool = True                                   # enable holds the current position (saved mode-5 gains + gravity ff) instead of floating; the only release is E-STOP
+    manual: Dict[str, float] = field(default_factory=dict)        # Move page manual-control defaults (jog, amplitude, period_s, ramp_speed, sweep_speed, margin), display units
 
     def label(self) -> str:
         return self.name or self.id
+
+    def ensure_gains(self) -> bool:
+        """Seed the saved mode-5 gains from the type default when a motor entry has none. Returns True if seeded."""
+        if "5" not in self.mode_gains:
+            self.mode_gains["5"] = dict(GAIN_DEFAULTS.get(self.type, GAIN_DEFAULTS["rotary"]))
+            return True
+        return False
 
     def gains_for_mode(self, mode: int) -> Dict[str, float]:
         """Starting Kp/Kd for a mode: the saved pair, else a conservative default for this motor type."""
@@ -73,10 +98,18 @@ class MotorCfg:
 # conservative starting gains per motor type and control mode (used until a pair is saved for the motor)
 # mode numbers: 5 ACTUATOR_IMPEDANCE on every generation; 7 JOINT_IMPEDANCE and 8 JOINT_POSITION on 1.x releases;
 # 11 CASCADE_POSITION on 3.x. (10 is STEPPER_VELOCITY on 1.x - never a gain target.)
+# THE gain defaults. Everything that needs a Kp/Kd (moves, holds, Find Home, Go Home, hold-on-enable, the manual
+# controls) reads the motor's saved mode-5 gains from the system configuration, and these seed that entry the
+# first time a motor is seen; nothing else in the code carries its own gain numbers.
+GAIN_DEFAULTS = {"linear": {"kp": 55000.0, "kd": 1000.0},     # PB320_03: the firmware's own impedance constants
+                 "rotary": {"kp": 150.0, "kd": 1.25}}         # RB430 bench value
 MODE_GAIN_DEFAULTS = {
-    "rotary": {5: {"kp": 150.0, "kd": 1.25}, 7: {"kp": 20.0, "kd": 1.0}, 8: {"kp": 20.0, "kd": 1.0}, 11: {"kp": 150.0, "kd": 1.25}},
-    "linear": {5: {"kp": 20000.0, "kd": 300.0}, 7: {"kp": 2000.0, "kd": 100.0}, 8: {"kp": 2000.0, "kd": 100.0}, 11: {"kp": 20000.0, "kd": 300.0}},
+    "rotary": {5: dict(GAIN_DEFAULTS["rotary"]), 7: {"kp": 20.0, "kd": 1.0}, 8: {"kp": 20.0, "kd": 1.0}, 11: dict(GAIN_DEFAULTS["rotary"])},
+    "linear": {5: dict(GAIN_DEFAULTS["linear"]), 7: {"kp": 2000.0, "kd": 100.0}, 8: {"kp": 2000.0, "kd": 100.0}, 11: dict(GAIN_DEFAULTS["linear"])},
 }
+
+def default_gains(motor_type: str) -> Dict[str, float]:
+    return dict(GAIN_DEFAULTS.get("linear" if motor_type == "linear" else "rotary"))
 
 
 COUPLING_DEFAULT_SKEW = {"linear": 5.0, "rotary": 5.0}       # mm / deg: how far two coupled motors may differ (unintended skew)
@@ -137,7 +170,8 @@ class SystemConfig:
         cfg = cls()
         for i, (mt, part) in enumerate(found, start=1):
             mid = motor_id(i, mt)
-            cfg.motors.append(MotorCfg(id=mid, type=mt, part=part or "", name=mid))
+            mc = MotorCfg(id=mid, type=mt, part=part or "", name=mid); mc.ensure_gains()
+            cfg.motors.append(mc)
         return cfg
 
     def mismatch(self, found) -> Optional[str]:
@@ -155,6 +189,8 @@ class SystemConfig:
 
     # ---- file ----
     def save(self, path: Optional[str] = None):
+        for m in self.motors:
+            m.ensure_gains()                                  # the file always carries every motor's mode-5 gains
         p = path or self.path
         if not p:
             raise ValueError("no file name for the system configuration")
@@ -181,8 +217,10 @@ class SystemConfig:
                                        name=m.get("name", "") or m.get("id", ""), limits=dict(m.get("limits", {})),
                                        moves={k: dict(v) for k, v in m.get("moves", {}).items()}, home=dict(m.get("home", {})), travel=dict(m.get("travel", {})),
                                        group=str(m.get("group", "") or ""), mode_gains={str(k): dict(v) for k, v in m.get("mode_gains", {}).items()},
-                                       hold_on_enable=bool(m.get("hold_on_enable", False))))
+                                       hold_on_enable=bool(m.get("hold_on_enable", True)), manual=dict(m.get("manual", {}))))
         cfg.couplings = {k: dict(v) for k, v in data.get("couplings", {}).items()}
+        for m in cfg.motors:
+            m.ensure_gains()
         return cfg
 
     def adopt(self, other: "SystemConfig"):
@@ -194,6 +232,10 @@ class SystemConfig:
             mine.home = dict(theirs.home)
             mine.travel = dict(theirs.travel)
             mine.group = theirs.group
+            mine.mode_gains = {k: dict(v) for k, v in theirs.mode_gains.items()}   # the file's gains, not the discovery seed
+            mine.hold_on_enable = bool(theirs.hold_on_enable)
+            mine.manual = dict(theirs.manual)
+            mine.ensure_gains()
         self.couplings = {k: dict(v) for k, v in other.couplings.items()}
         self.path = other.path
         self.dirty = False
