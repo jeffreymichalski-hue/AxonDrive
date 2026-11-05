@@ -4,6 +4,8 @@ Test types
   sequential   steps run one after another; a step completes before the next starts
   parallel     all steps start together (one per node), the test ends when all complete
   timed        every step has start_s; the engine starts it at that offset from test start
+  system       (step) connect every ticked interface, load params.config from systems/, select every motor;
+               params.interfaces (optional list of NIC names) ticks those first - the user-mode start
 
 Primitives (op)
   connect   open the bus and scan                      select    read the node interface, go OP
@@ -11,6 +13,16 @@ Primitives (op)
   move      run a saved move (move_id)                 dwell     wait duration_s
   hold      lock the joint where it is (kp/kd)         halt      stop any generator, hold
   disable   disable the drive                          find_center  sweep to both stops, store center
+  coupled_move  run a saved move on the node's coupled group (leader + mirrored followers, skew guard)
+  sync      a synchronization checkpoint (params: label, timeout_s)
+
+Synchronization across motors, two strategies
+  1  checkpoints   in a `parallel` test every node runs its own list; a `sync` step with a label is a
+                   barrier: the node waits there until every node that has a `sync` with that label
+                   has arrived (or timeout_s passes -> the step fails). The arrival spread is recorded.
+  2  one clock     in a `timed` test every step has start_s from the test start; the engine starts each
+                   at its offset, on every bus, so the nodes move to one schedule. A `sync` step there
+                   records how far from its start_s it actually began (the schedule's lateness).
 
 Every step carries `node` (ECAT node number). The master drives one node per bus today; the
 model carries the node so tests do not need to change when a second actuator arrives.
@@ -26,7 +38,7 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("connect", "select", "limits", "enable", "move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize")
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync")
 TEST_TYPES = ("sequential", "parallel", "timed")
 
 
@@ -56,8 +68,14 @@ class Step:
     params: Dict = field(default_factory=dict)
 
     def label(self) -> str:
+        if self.op == "system":
+            return "system (%s)" % (self.params.get("config") or "current configuration")
         if self.op == "move":
             return "move %s (node %d)" % (self.move_id, self.node)
+        if self.op == "coupled_move":
+            return "coupled move %s (group of node %d)" % (self.move_id, self.node)
+        if self.op == "sync":
+            return "sync '%s' (node %d)" % (self.params.get("label", ""), self.node)
         if self.op == "dwell":
             return "dwell %.1f s" % self.duration_s
         return "%s (node %d)" % (self.op, self.node)
@@ -115,11 +133,20 @@ class Test:
         return out
 
     @staticmethod
-    def next_id(existing: Dict[str, "Test"]) -> str:
+    def next_id(existing: Dict[str, "Test"], prefix: str = "tR_B") -> str:
+        """tR_B001 (rotary), tL_B001 (linear, a coupled pair included), t_B001 (both types): after the
+        underscore, where the test runs: B a motor alone on the bench, A the arm, R the arm with the RCM fixture."""
         n = 1
-        while "t%03d" % n in existing:
+        while ("%s%03d" % (prefix, n)) in existing:
             n += 1
-        return "t%03d" % n
+        return "%s%03d" % (prefix, n)
+
+    @staticmethod
+    def id_prefix(steps, moves: Dict[str, Move], context: str = "B") -> str:
+        """The id prefix for a test: motor-type letter from its moves (none when both types), then the context."""
+        types = {moves[s.move_id].motor_type for s in steps if s.op in ("move", "coupled_move") and s.move_id in moves}
+        head = "tL" if types == {"linear"} else ("tR" if types == {"rotary"} else ("t" if types else "tR"))
+        return "%s_%s" % (head, (context or "B")[0].upper())
 
     def validate(self, moves: Dict[str, Move]) -> List[str]:
         errs = []
@@ -128,8 +155,10 @@ class Test:
         for i, s in enumerate(self.steps):
             if s.op not in OPS:
                 errs.append("step %d: unknown op %r" % (i + 1, s.op))
-            if s.op == "move" and s.move_id not in moves:
+            if s.op in ("move", "coupled_move") and s.move_id not in moves:
                 errs.append("step %d: move %r not found" % (i + 1, s.move_id))
+            if s.op == "sync" and not s.params.get("label"):
+                errs.append("step %d: sync needs a label" % (i + 1))
         return errs
 
 
@@ -149,10 +178,15 @@ class TestEngine:
     The GUI supplies `motion` - a MotionRunner that knows how to execute a Move - so the engine
     stays independent of Tk."""
 
-    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None]):
+    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
+        self.group_of = group_of                 # node -> (member nodes, skew SI, offsets) for coupled steps; None = no coupling known
+        self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
+        self.node_params = None                  # node -> dict: the motor's saved home set (speeds, ff) and mode-5 gains; a step's own params override
+        self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
+        self._barrier_lock = threading.Lock()
         self.results: List[StepResult] = []
         self.running = False
         self.abort = threading.Event()
@@ -176,6 +210,10 @@ class TestEngine:
             return False
         self.test, self.moves = test, moves
         self.results = [StepResult(i, s.label()) for i, s in enumerate(test.steps)]
+        self._barriers = {}
+        for s in test.steps:                     # who is expected at each checkpoint: every node with a sync of that label
+            if s.op == "sync":
+                self._barriers.setdefault(s.params.get("label", ""), {"expected": set(), "arrived": {}})["expected"].add(s.node)
         self.abort.clear()
         self.running = True
         self.outcome = "running"
@@ -188,16 +226,27 @@ class TestEngine:
 
     # ---- execution ----
     def _kicker(self):
-        """Feed the master's deadman for the whole run, whatever a step is doing."""
+        """Feed every bus's deadman for the whole run, whatever a step is doing: the active master and
+        the master of every node the test names."""
+        nodes = sorted({s.node for s in self.test.steps}) if self.test else []
         while self.running:
+            seen = set()
             m = self.master_getter()
             if m is not None:
-                m.kick()
+                m.kick(); seen.add(id(m))
+            for n in nodes:
+                try:
+                    mm = self.motion.get_master(n)
+                except Exception:
+                    mm = None
+                if mm is not None and id(mm) not in seen:
+                    mm.kick(); seen.add(id(mm))
             time.sleep(0.1)
 
     def _run(self):
         t = self.test
         t0 = time.monotonic()
+        self._t0 = t0
         self.started_str = time.strftime("%Y-%m-%d %H:%M:%S")
         self.log("TEST %s '%s' (%s) started" % (t.test_id, t.name, t.type))
         threading.Thread(target=self._kicker, daemon=True).start()
@@ -208,11 +257,24 @@ class TestEngine:
                         self._mark_rest(i, "aborted"); break
                     self._exec(i, s, wait=True)
                     if self.results[i].status == "fail":
-                        self._mark_rest(i + 1, "skipped"); break
+                        self._mark_rest(i + 1, "skipped")
+                        self._release_nodes({x.node for x in t.steps}, "step %d failed" % (i + 1)); break
             elif t.type == "parallel":
+                # a system step (connect, configuration, select) runs first, before any node list starts
+                setup_fail = False
+                for i, s in enumerate(t.steps):
+                    if s.op == "system":
+                        self._exec(i, s, wait=True)
+                        if self.results[i].status == "fail":
+                            setup_fail = True
+                if setup_fail:
+                    self._mark_rest(0, "skipped", only_pending=True)
+                    raise StopIteration
                 # one sequential list per node, the nodes running at the same time
                 by_node = {}
                 for i, s in enumerate(t.steps):
+                    if s.op == "system":
+                        continue
                     by_node.setdefault(s.node, []).append(i)
                 def run_list(idxs):
                     for i in idxs:
@@ -222,6 +284,7 @@ class TestEngine:
                         if self.results[i].status == "fail":
                             for j in idxs[idxs.index(i) + 1:]:
                                 self.results[j].status = "skipped"
+                            self._release_nodes({t.steps[j].node for j in idxs}, "step %d failed" % (i + 1))
                             break
                 threads = [threading.Thread(target=run_list, args=(idxs,), daemon=True) for idxs in by_node.values()]
                 for th in threads:
@@ -229,7 +292,15 @@ class TestEngine:
                 for th in threads:
                     th.join()
             elif t.type == "timed":
-                order = sorted(range(len(t.steps)), key=lambda i: t.steps[i].start_s)
+                # a system step runs first; the clock for the timed steps starts after it
+                for i, s in enumerate(t.steps):
+                    if s.op == "system":
+                        self._exec(i, s, wait=True)
+                        if self.results[i].status == "fail":
+                            self._mark_rest(0, "skipped", only_pending=True)
+                            raise StopIteration
+                t0 = time.monotonic(); self._t0 = t0
+                order = sorted((i for i in range(len(t.steps)) if t.steps[i].op != "system"), key=lambda i: t.steps[i].start_s)
                 threads = []
                 for i in order:
                     s = t.steps[i]
@@ -240,9 +311,15 @@ class TestEngine:
                     th = threading.Thread(target=self._exec, args=(i, s, True), daemon=True); th.start(); threads.append(th)
                 for th in threads:
                     th.join()
+                if any(r.status == "fail" for r in self.results):
+                    self._release_nodes({x.node for x in t.steps}, "a timed step failed")
+        except StopIteration:
+            pass                                             # the system step failed: nothing else runs
         except Exception as e:
             self.log("test engine error: %s" % e)
         finally:
+            if self.abort.is_set():
+                self._release_nodes({x.node for x in t.steps}, "test stopped")
             self.running = False
             fails = [r for r in self.results if r.status == "fail"]
             aborted = any(r.status == "aborted" for r in self.results) or self.abort.is_set()
@@ -251,10 +328,63 @@ class TestEngine:
             self.log("TEST %s %s in %.1f s" % (t.test_id, self.outcome, time.monotonic() - t0))
             self._write_result(t, t0)
 
+    def _release_nodes(self, nodes, why: str):
+        """A step failed or the test was stopped: the motors of these nodes (and their coupled groups) come down
+        through the runner's soft release, in parallel. Nothing is cut; E-STOP is the only hard stop."""
+        want = set()
+        for n in nodes:
+            want.add(int(n))
+            if self.group_of is not None:
+                try:
+                    info = self.group_of(int(n))
+                    if len(info[0]) >= 2:
+                        want.update(int(x) for x in info[0])
+                except Exception:
+                    pass
+        masters = []
+        for n in sorted(want):
+            try:
+                m = self.motion.get_master(n)
+            except Exception:
+                m = None
+            if m is not None and m not in masters:
+                masters.append(m)
+        if masters and hasattr(self.motion, "release_on_failure"):
+            try:
+                self.motion.release_on_failure(masters, why)
+            except Exception as e:
+                self.log("%s: release failed (%s)" % (why, e))
+
     def _mark_rest(self, start, status, only_pending=False):
         for r in self.results[start:]:
             if not only_pending or r.status == "pending":
                 r.status = status
+
+    def _run_move_step(self, mo, s: Step):
+        """move / coupled_move with the step's node and duration (the move file's own node and timeout are only
+        defaults); coupled_move runs on the node's group."""
+        from dataclasses import replace
+        mv = replace(self.moves[s.move_id], node=s.node)
+        if s.duration_s and s.duration_s > 0:
+            mv = replace(mv, timeout_s=float(s.duration_s))
+        if s.op == "coupled_move":
+            if self.group_of is None:
+                return False, "no coupled groups are configured"
+            info = self.group_of(s.node)
+            members, skew = list(info[0]), info[1]
+            offsets = info[2] if len(info) > 2 else {}
+            if not members or len(members) < 2:
+                return False, "node %d is not in a coupled group" % s.node
+            mv_phase = float(getattr(mv, "phase_s", 0.0) or 0.0) if mv.kind in ("sine", "sweep") else 0.0
+            if mv_phase > 0:
+                offsets = {n: (d, mv_phase) for n, (d, ph) in offsets.items()}
+            return mo.run_coupled_move(replace(mv, node=members[0]), members, skew, self.abort, offsets)
+        return mo.run_move(mv, self.abort)
+
+    @staticmethod
+    def _fmt_params(p: Dict) -> str:
+        keys = ("fast", "slow", "slow_zone", "center", "ff", "kp", "kd", "hold", "tolerance", "center_tolerance", "search_force", "speed")
+        return "{" + ", ".join(("%s %g" % (k, p[k])) if isinstance(p[k], (int, float)) and not isinstance(p[k], bool) else ("%s %s" % (k, p[k])) for k in keys if k in p) + "}"
 
     def _exec(self, i: int, s: Step, wait: bool):
         r = self.results[i]
@@ -280,32 +410,138 @@ class TestEngine:
 
     def _do(self, s: Step):
         mo = self.motion
+        if s.op == "system":
+            if self.system_setup is None:
+                return False, "the system step needs the GUI (connect, load the configuration, select every motor)"
+            return self.system_setup(dict(s.params))
         if s.op == "connect":
             return mo.connect()
         if s.op == "select":
             return mo.select(s.node)
         if s.op == "limits":
-            return mo.apply_limits(s.params)
-        if s.op == "enable":
-            return mo.enable()
-        if s.op == "disable":
-            return mo.disable()
+            return mo.apply_limits(s.params, s.node)
+        if s.op in ("enable", "disable"):
+            # a coupled group is enabled and disabled as one: the step's node first, then the rest
+            members = []
+            if self.group_of is not None:
+                members = list(self.group_of(s.node)[0])
+            nodes = [s.node] + [n for n in (members or []) if n != s.node]
+            details = []
+            for n in nodes:
+                # the hold after an enable uses the motor's saved gains and gravity ff unless the step names its own
+                pr = dict(self.node_params(n) or {}) if (self.node_params and s.op == "enable") else {}
+                pr.update(s.params or {})
+                if s.op == "enable":
+                    self.log("enable (node %d): effective params %s" % (n, self._fmt_params(pr)))
+                ok, detail = (mo.enable(n, hold=bool(pr.get("hold", True)), kp=pr.get("kp"), kd=pr.get("kd"), ff=float(pr.get("ff", 0.0) or 0.0)) if s.op == "enable" else mo.disable(n))
+                details.append(detail if len(nodes) == 1 else "node %d: %s" % (n, detail))
+                if not ok:
+                    if len(nodes) > 1:
+                        # undo on failure so the group is never half enabled
+                        for d in nodes:
+                            if d != n:
+                                mo.disable(d)
+                        details.append("coupled group not left half enabled")
+                    return False, "; ".join(details)
+            mo.set_node(s.node)
+            return True, "; ".join(details) + (" (coupled group)" if len(nodes) > 1 else "")
         if s.op == "hold":
-            return mo.hold(s.params.get("kp"), s.params.get("kd"))
+            # every member of the node's coupled group holds, each at its own saved gains and gravity ff
+            nodes = [s.node]
+            if self.group_of is not None:
+                info = self.group_of(s.node)
+                if len(info[0]) >= 2:
+                    nodes = list(info[0])
+            outs = []
+            for n in nodes:
+                pr = dict(self.node_params(n) or {}) if self.node_params else {}
+                pr.update(s.params or {})
+                ok, detail = mo.hold(pr.get("kp"), pr.get("kd"), n, ff=float(pr.get("ff", 0.0) or 0.0))
+                outs.append("node %d: %s" % (n, detail))
+                if not ok:
+                    return False, "; ".join(outs)
+            return True, "; ".join(outs)
         if s.op == "halt":
-            return mo.halt()
+            return mo.halt(s.node)
         if s.op == "dwell":
             return mo.dwell(s.duration_s, self.abort)
-        if s.op == "find_center":
-            return mo.find_center(s.node, s.params, self.abort)
-        if s.op == "home":
-            return mo.home(s.node, s.params, self.abort)
+        if s.op in ("find_center", "home"):
+            # the motor's saved home set (speeds, gravity ff) and mode-5 gains come first; the step's own params win
+            def pnode(n):
+                base = dict(self.node_params(n) or {}) if self.node_params else {}
+                base.update(s.params or {})
+                return base
+            params = pnode(s.node)
+            self.log("%s (node %d): effective params %s" % (s.op, s.node, self._fmt_params(params)))
+            # a coupled group homes as one (see find_center_coupled / home_coupled); the step's node names it
+            if self.group_of is not None:
+                info = self.group_of(s.node)
+                members, skew = list(info[0]), info[1]
+                if len(members) >= 2:
+                    if s.op == "find_center":
+                        # a coupled pair shares its load: the centre is accepted within 3 mm / 1.5 deg, as the Find Home button does
+                        by_node = {}
+                        for n in members:
+                            pn = pnode(n)
+                            lin = (mo.get_master(n).motor_type == "linear") if mo.get_master(n) is not None else True
+                            pn.setdefault("center_tolerance", 3.0 if lin else 1.5)
+                            by_node[n] = pn
+                        return mo.find_center_coupled(members, params, skew, self.abort, params_by_node=by_node)
+                    return mo.home_coupled(members, params, skew, self.abort, info[2] if len(info) > 2 else {})
+            if s.op == "find_center":
+                return mo.find_center(s.node, params, self.abort)
+            return mo.home(s.node, params, self.abort)
         if s.op == "deenergize":
-            return mo.deenergize(s.params)
+            nodes = [s.node]
+            if self.group_of is not None:
+                members = list(self.group_of(s.node)[0])
+                if len(members) >= 2:
+                    nodes = [s.node] + [n for n in members if n != s.node]
+            if len(nodes) == 1:
+                return mo.deenergize(s.params, s.node)
+            res = [(n, mo.deenergize(s.params, n)) for n in nodes]        # the whole coupled group
+            ok = all(r[0] for _, r in res)
+            return ok, "; ".join("node %d: %s" % (n, r[1]) for n, r in res) + " (coupled group)"
         if s.op == "move":
-            mv = self.moves[s.move_id]
-            return mo.run_move(mv, self.abort)
+            return self._run_move_step(mo, s)
+        if s.op in ("move", "coupled_move") and not (s.params or {}).get("must_reach", True):
+            # a park against a hard stop: the ramp runs, wherever it ends is fine, and the joint keeps holding there
+            ok, detail = self._run_move_step(mo, s)
+            if not ok and ("did not reach" in detail or "outside" in detail):
+                return True, "parked (not judged on position): %s" % detail
+            return ok, detail
+        if s.op == "coupled_move":
+            return self._run_move_step(mo, s)
+        if s.op == "sync":
+            return self._sync(s)
         return False, "unknown op %s" % s.op
+
+    def _sync(self, s: Step):
+        """Strategy 1 (barrier) in a parallel test; a timestamped checkpoint (strategy 2) otherwise."""
+        label = s.params.get("label", "")
+        t_now = time.monotonic() - self._t0
+        if self.test.type != "parallel":
+            late = t_now - s.start_s if self.test.type == "timed" else 0.0
+            return True, "checkpoint '%s' at %.3f s%s" % (label, t_now, (" (%.3f s after its start_s)" % late) if self.test.type == "timed" else "")
+        b = self._barriers.get(label)
+        if not b:
+            return False, "unknown sync label %r" % label
+        with self._barrier_lock:
+            b["arrived"][s.node] = t_now
+        timeout = float(s.params.get("timeout_s", 30.0))
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if self.abort.is_set():
+                return False, "aborted at sync '%s'" % label
+            with self._barrier_lock:
+                if b["expected"] <= set(b["arrived"]):
+                    ts = [b["arrived"][n] for n in b["expected"]]
+                    return True, "sync '%s': %d node(s) met, spread %.3f s (node %d first at %.3f s)" % (
+                        label, len(ts), max(ts) - min(ts), min(b["arrived"], key=b["arrived"].get), min(ts))
+            time.sleep(0.005)
+        with self._barrier_lock:
+            missing = sorted(b["expected"] - set(b["arrived"]))
+        return False, "sync '%s': node(s) %s did not arrive within %.1f s" % (label, ", ".join(str(n) for n in missing), timeout)
 
     def _write_result(self, t: Test, t0: float):
         stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))

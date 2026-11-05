@@ -1,0 +1,131 @@
+{
+  "test_id": "t_R001",
+  "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture)",
+  "description": "The RCM test on the arm WITH the 12 kg fixture (arm_rcm.json): the coupled linears (node 1) and the rotary (node 3) enable holding, find their stops, meet at barrier go, run their sines (mL_R002 coupled, mR_R002) for 30 s together, then the rotary returns to center and the linears park leaned all the way forward (against the - stop) and every drive holds energized. The RCM barcode (serial) is asked for before each DUT and goes into the report name. PASS = every step passed.",
+  "type": "parallel",
+  "dut": {
+    "name": "RCM",
+    "part_number": "001",
+    "require_serial": true
+  },
+  "steps": [
+    {
+      "op": "system",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "arm_rcm.json"
+      }
+    },
+    {
+      "op": "enable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "sync",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "label": "go",
+        "timeout_s": 120.0
+      }
+    },
+    {
+      "op": "coupled_move",
+      "node": 1,
+      "move_id": "mL_R002",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "coupled_move",
+      "node": 1,
+      "move_id": "mL_R003",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "must_reach": false
+      }
+    },
+    {
+      "op": "hold",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "enable",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "sync",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "label": "go",
+        "timeout_s": 120.0
+      }
+    },
+    {
+      "op": "move",
+      "node": 3,
+      "move_id": "mR_R002",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "home",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "hold",
+      "node": 3,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ]
+}

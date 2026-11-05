@@ -1,0 +1,92 @@
+# AxonDrive Training, Part 1 - Running Tests (User Mode)
+
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.7.2, October 2026.*
+
+## 1. What AxonDrive is
+
+AxonDrive is a laptop program that talks EtherCAT to Apptronik Axon actuators and runs **tests**: fixed sequences of enable, home, move and check steps written down in files, so the same test runs the same way every time. In user mode you see two pages: **Test**, where tests are run, and **Monitor**, where the motors' signals are plotted. Everything else is hidden.
+
+## 2. Before you start
+
+- The bench is cabled: one Ethernet interface per motor on this fixture, no switches in the EtherCAT path, E-stop wired and released.
+- Power is on (32 V bench supply) and each motor's link light is lit.
+- The laptop user can open raw Ethernet (AxonDrive is normally launched with that already arranged).
+- Launch: `python run_axondrive.py` from the AxonDrive folder. The window title shows the version.
+
+If the header button says **Mode: Developer**, click it once; it toggles to **Mode: User** and the window shows only Test and Monitor. The setting is remembered.
+
+## 3. The header
+
+Across the top: the active motor and its bus state (green when the cyclic exchange is running), the number of motors on how many buses, the cycle count, **wkc miss** (lost frames - the number to watch on a cable fixture), the cycle time, the motor's position, and the **E-STOP** button, which quick-stops every motor and turns every drive off. E-STOP is always available.
+
+## 4. Running a test
+
+![The Test page in user mode](images/user_test_page.png)
+
+1. **Mode: User.** Click to toggle to developer mode; the setting is remembered. In user mode only Test and Monitor exist.
+2. **The sidebar:** 6 Test and 7 Monitor. Back / Next step between them.
+3. **Bus line:** the active motor and its state. Here "no bus - plug in the next DUT and press Run" because the last run de-energized everything; the test's system step reconnects.
+4. **cycles, wkc miss, cycle time** of the active bus. wkc miss counts lost or late frames: the number to watch on a cable fixture. Then the motor's position (abs / rel / delta).
+5. **ESTOP OFF** shows the E-stop input is clear; **E-STOP** quick-stops every motor and turns every drive off. Always available.
+6. **Run** starts the selected test; **Stop** aborts it (every motor stopped, drives disabled); **Refresh** re-reads tests/ and moves/.
+7. **Import ... / Export ...** copy a test file in or out with its moves. New / Edit / Delete exist only in developer mode.
+8. **Outcome:** running, then PASS, FAIL or ABORTED.
+9. **The test table:** id (t rotary, tL linear, tm multi-axis), name, DUT and part number, type, step count, description. Click a row to select it.
+10. **Progress:** one row per step with STATUS (pending, running, pass, fail, skipped, aborted) and DETAIL (what was measured). tm01: a system step, then node 1's list and node 3's list.
+11. **Status log:** Show log / Expand log reveal it; Copy all and Save ... keep it. Save it with every report.
+
+### The sequence
+
+1. **Test page.** The table lists every test in `tests/`. Click one. Its id tells you what it is for: `t…` rotary single-axis, `tL…` linear single-axis, `tm…` multi-axis.
+2. If the test starts with a **system** step it will connect, load the bench configuration and select every motor by itself. If it does not, an engineer has to connect first (that is a developer-mode page); `tm01` has one.
+3. Press **Run**. The Progress table fills in: one row per step with STATUS (running, pass, fail, skipped, aborted) and DETAIL (what was measured). The outcome label next to the buttons shows RUNNING, then PASS, FAIL or ABORTED.
+4. **Stop** aborts the run: every motor is told to stop and the drives are disabled.
+5. At the end a result window appears: PASS in green or FAIL in red, the DUT and serial, test time, and for a FAIL the failed steps with what was measured. **Show Report** opens the CSV. **Test Next DUT** restarts the same test for the next unit; **Close** returns to the Test page.
+
+Serial numbers: a test can require a serial. If it does, a prompt asks for it before the run starts and it goes into the report file name and header.
+
+## 5. Reading the result
+
+![The result window after a PASS](images/user_result_pass.png)
+
+1. **PASS** in green (FAIL in red, ABORTED in amber): every step on every node passed. On a FAIL the failed steps are listed with the measured value and the pass criterion.
+2. **DUT** name and part number from the test, the serial if one was entered, and node 1's identity as read from the firmware (Axon Linear, HW 6.2, firmware 1.7, PB320_03).
+3. **Test time, result and timestamp.** tm01 took 56.5 s: about 17 s to home the rotary, 30 s of sine, and the de-energize confirmations.
+4. **Test Next DUT** closes this window and runs the same test again for the next unit (asks for a serial if the test requires one).
+5. **Show Report** opens the CSV: a header block (test, DUT, serial, start, duration) and one row per step with timing and detail.
+6. **Close** returns to the Test page with the Progress table still showing this run.
+7. **The report path:** axddata/<date_time>-<test id>-<test name>[-SN<serial>].csv, with a .json beside it carrying the raw step results.
+
+
+- Every step must pass. One failure fails the test; the remaining steps of that motor's list are skipped, other motors finish their own lists.
+- **ABORTED** means an operator stopped the run (Stop, E-STOP, or the window closed). A drive fault, a lost link, the coupled-group guard, a supply sag below the configured floor, or a motor that stops following its sine is a **FAIL** of that step, with the reason in its DETAIL.
+- The DETAIL column is the measurement: for Find Home the stops and travel, for a move whether it reached its target and in how long, for a sync how far apart the motors arrived.
+- Reports are in `axddata/`, named by date, test id and test name (and serial). The CSV has a header block and one row per step; the JSON has the same plus the raw step results.
+- The status log at the bottom of the window (Show log) has the full story, line by line, with timestamps; Save ... writes it to `status_logs/`. Attach both when reporting a problem.
+
+## 6. What the RCM tester (tm01) does
+
+Three motors: ML_001 and ML_002 (two coupled linears) and MR_003 (a rotary). The test connects and configures the bench, enables all three, has each find its end stops, waits until all three are ready, then runs a 30-second sine wave on all three at once with the two linears kept in step, and finally turns every drive off. PASS means every motor did every step. The sines are +/-10 mm and +/-10 deg with a 4 s period. See the RCM Test Fixture Script Guide for the details.
+
+## 7. The Monitor page
+
+The Monitor page plots the active motor's signals at 400 Hz (one tab per motor, plus "All motors" to overlay them): position, velocity, effort, or any PDO field you choose with **Signals to plot**. Use it while a test runs to see the sine waves and the effort they take. **Save CSV ...** writes the last two minutes of every signal to `monitor_data/` for analysis. **Read** (parameter or service by name) reads one value from the drive over SDO.
+
+## 8. If something goes wrong
+
+| You see | It means | Do |
+|---|---|---|
+| wkc miss counting up during a test | frames are being lost on that bus | the cable or connector under test is the suspect; note the count in the report |
+| "a coupled motor is not enabled" | one of the pair dropped out of operation-enabled | check faults in the log; run again |
+| "drive left operation-enabled: faults [...]" | the firmware faulted | the fault name says why (over-current, position, E-stop) |
+| "Find Home cannot push" | the motor's limits are wrong for its type | an engineer must fix the configuration (developer mode) |
+| "skew ... exceeds the coupling limit" | the two linears moved apart more than allowed | check the mechanism; the drives are already off |
+| test says ABORTED | Stop or E-STOP was pressed, or the window was closed | re-run |
+
+Anything else: Save the status log and the report and hand both to the test developer.
+
+## 9. Do not
+
+- Do not switch to developer mode to "fix" a test during production runs; the pages there move motors by hand.
+- Do not change files in `tests/`, `moves/` or `systems/`; that is the developer's job, under git.
+- Do not pull EtherCAT cables while a drive is enabled; use Stop or E-STOP first.

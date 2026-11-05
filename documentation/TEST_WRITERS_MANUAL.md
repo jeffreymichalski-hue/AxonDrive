@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.4.17.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.7.2.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -11,18 +11,18 @@ engine reads and writes, their units and semantics, and how a test executes.
 
 ```
 <axondrive>/
-  moves/          m001.json, m002.json ...   one Move per file, named <move_id>.json
-  tests/          t001.json, t002.json ...   one Test per file, named <test_id>.json
+  moves/          mR_B001.json, mR_B002.json ...   one Move per file, named <move_id>.json
+  tests/          tR_B001.json, tR_B002.json ...   one Test per file, named <test_id>.json
   nodes.json                                 per-node calibration written by find_center
-  axddata/        20261023_101047-t001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
+  axddata/        20261023_101047-tR_B001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
 
   monitor_data/   CSV exports of the 400 Hz telemetry history
   status_logs/    saved Status Log text
 ```
 
 The GUI's **Refresh** button on the Test page re-reads `moves/` and `tests/`, so files edited by
-hand are picked up without restarting. Ids must match file names: `moves/m004.json` must contain
-`"move_id": "m004"`. The GUI allocates ids `mNNN` and `tNNN` but any string without spaces works.
+hand are picked up without restarting. Ids must match file names: `moves/mR_B004.json` must contain
+`"move_id": "mR_B004"`. The GUI allocates ids `mNNN` and `tNNN` but any string without spaces works.
 
 ## 2. Units and the center convention
 
@@ -41,11 +41,83 @@ changes what the operator types and reads (Move page, Limits page, Monitor plots
 is remembered per type. Move files are always degrees (rotary) or mm (linear) and reports are always
 degrees or mm from center, whatever the display setting.
 
+## Actuator specifications
+
+AxonDrive carries the published specification of each actuator family (`src/motion.py`, `SPECS`): the
+RB430 rotary (845-000097: Harmonic Drive 80:1, Kt 0.049 N m/A, no-load 8.5 rad/s, 96 N m peak,
+34.6 A peak, 200 deg range) and the PB320 linear (845-000096: Eichenberger FGR 10x2, 3141.59 rad/m,
+Kt 0.052 N m/A, no-load 0.23 m/s, 4000 N peak, 30 A peak, 69.1 mm working / 74.1 mm absolute stroke).
+The spec is selected from the firmware's `actuator_type` string at Select and drives: the Limits page
+defaults and its upper bounds (Apply refuses a value above the no-load speed, peak effort, peak current
+or absolute travel), the calculator model, a new move's default limits (half the travel minus a
+margin), checks C-14 to C-16, and the find_center guard: a search that travels more than 110 % of the
+absolute travel without a stop, or finds a travel larger than that, fails and disables the drive.
+
 AxonDrive detects the actuator type from the names the firmware publishes (rotary fields carry
 `rad`/`radps`/`nm`, linear fields `m`/`mps`/`n`), and a move written for one type is refused on
 the other (`move L02 is for a linear actuator; node 1 is rotary`). Linear moves use mm, mm/s, N,
 N/m; the find_center / home parameters (`fast`, `slow`, `speed`, `tolerance`) are in mm and mm/s on
 a linear node. Reports use the node's units from its center.
+
+**All motors, mixed view.** On the Move page the All motors box runs every manual move (jog, sine,
+step, ramp, sweep) on every enabled motor at once, the other motors moving the same percentage of
+their travel as the active one. On the Monitor page the last tab, All motors, overlays the selected
+signals from every motor, one band per motor and signal, each on its own bus clock.
+
+**Several buses.** With more than one NIC ticked on the Connect page, each gets its own EtherCAT
+master. The Select page lists every Axon on every bus; the ticked ones are numbered node 1, 2, 3 ...
+in list order across the buses, and each gets a tab. A move's or step's `node` is that number, so a
+test can mix motors on different NICs (and different types) freely; a `parallel` test runs each
+node's list on its own bus at the same time. The Enable page lists every selected motor with
+per-motor and all-motor Enable, Disable and Fault reset.
+
+**Motor numbers, names and the system configuration.** At Connect every Axon found gets a motor
+number in bus order: `ML_###` for a linear, `MR_###` for a rotary, with ### counting across both
+types (three motors are 001, 002, 003). The number is the default name; a name can be typed on the
+Connect page (Apply names) and then appears on every tab, table and dropdown in place of the NIC.
+A configuration file stores the names, each motor's Limits page values and its
+Move page settings per move kind. The application starts blank every time - the discovery ids and
+the specification defaults - and loads a file only when one is picked from the Connect page's
+dropdown of `systems/`; a file is accepted only when its motors match the discovery (count, order,
+type), else an error says what differs and the discovery numbers and names stand. Save system
+config writes back to the loaded file, or asks for a name under `systems/` for a new one.
+`templates/systemcfg.json` is the blank, read-only template and is never written to. The Limits and Move pages have one tab per motor; the showing tab
+is the motor the values belong to. Any change enables Save System Config, which checks the Move page
+values first and lists what fails rather than storing a bad setting.
+
+**Coupled motors.** Motors that are mechanically linked are put in a coupled group on the Select
+page (click the COUPLED column: A, B, C; a group is one actuator type) and the group is saved in the
+system configuration with a skew limit (default 5 mm or 5 deg; Move page strip under the coupling bar, and the Limits page). A group's members always move
+together on the Move page's manual moves, and a `coupled_move` test step runs a saved move on the
+whole group: the step's node names the group, the group's leader (its first member) runs the move,
+and the others mirror the leader's targets every 5 ms. Each follower has two settings of its own,
+edited on the Move page while a group member is the active motor and kept by Save System Config:
+*position delta* (mm or deg), a constant difference the follower holds ahead of the leader measured
+from each motor's center (approached at the move's speed, never stepped), and *time delta / phase*
+(s), how long after the leader the follower repeats each target, which is what shifts a sine or a
+sweep between the two. A sine or sweep move also carries its own `phase_s` (the Move page's Phase field, live only for a sine or sweep on a coupled motor): when non-zero it replaces the group's configured phase for that move. The strip with the skew limit, delta and phase sits directly under the coupling bar at the top of the Move page. The bar under the Move page heading shows the coupling state: grey when the system has no coupled motors, green while the groups are active, yellow when it is clicked off - then every member is driven, homed, enabled and tested as an independent motor and the skew guard is off, which is for freeing a jammed mechanism, not for normal use. Check
+and Test on the Move page act on every member: Check runs the move against each member's limits and
+travel, and Test runs it as a coupled move. Find Home on a member homes the whole group together: every member searches for its own stops at the same time on the same speeds (members of a linked mechanism push into the shared stop together; separate actuators find their own), and a member that fails takes the group down. Go Home returns the leader to its center while the followers mirror it to their centers plus their delta. Find Home All and Go Home All treat a group the same way. Enable, Disable and Fault reset act on the whole group when any member is the active motor, and an `enable` or `disable` step on a member node does the same (an enable that fails on one member disables the others again, so a group is never half enabled). Once every member is enabled the group is *armed*; from then on a
+member that leaves operation-enabled (fault, Disable, E-stop, link lost) takes the rest down with
+it, and an unintended skew between members (the difference of their tracking errors, so delta and phase do not count) beyond the skew limit disables them all - in a test the step fails
+with the reason, on the bench a dialog says which two drifted and by how much.
+
+**Multi-motor tests and synchronization.** Steps address motors by node number across the buses.
+Two strategies keep motors in step:
+
+1. *Checkpoints (barriers)* in a `parallel` test. Each node has its own list; a `sync` step with a
+   label is a barrier: the node waits there until every node that has a `sync` with that label has
+   arrived, then all leave together (the report records the spread and who arrived first). A node
+   that never arrives fails the step after `timeout_s`. Use this when the motors run different
+   sequences but must meet at known points - "both at home before the lift", "lift done before the
+   reach".
+2. *One clock* in a `timed` test. Every step has `start_s` from the test start and the engine starts
+   it at that offset on its bus, so the motors follow one schedule; a `sync` step there is a
+   timestamped checkpoint and records how late it actually started. Use this when the motion is a
+   choreography - a step on one motor 0.5 s into a sine on another.
+
+The engine feeds every bus's deadman for the whole run, and the per-step results carry each node's
+start and end times so the two strategies can be checked from the report.
 
 **Positions in a move are relative to the node's center**, the midpoint between the two mechanical
 end stops. The center is found by a `find_center` move (or primitive) and stored in `nodes.json`;
@@ -60,7 +132,7 @@ output is 1.4 rad/s at the motor.
 
 ```json
 {
-  "move_id": "m004",
+  "move_id": "mR_B004",
   "name": "Ramp to +30 deg from center at 270 deg/min",
   "kind": "ramp",
   "motor_type": "rotary",
@@ -169,13 +241,16 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | C-9 / C-10 | `kp` / `kd` above the Kp / Kd limit |
 | C-11 | `speed` above the velocity clamp |
 | C-12 | larger of the ± limits does not fit the position window |
+| C-14 | Limits within travel | +/- limits inside half the specified range of motion (RB430: 100 deg) or working stroke (PB320: 34.5 mm) |
+| C-15 | Speed within no-load | peak output speed below the specified no-load speed (8.5 rad/s; 0.23 m/s) |
+| C-16 | Current within peak | estimated peak current below the specified peak current (34.6 A; 30 A) |
 | C-13 | constant feed-forward above the effort clamp |
 
 ## 4. Test file
 
 ```json
 {
-  "test_id": "t001",
+  "test_id": "tR_B001",
   "name": "Bench smoke",
   "description": "First run on a fresh mounting: connect, enable, find center, ramps, sweep.",
   "type": "sequential",
@@ -185,11 +260,11 @@ move that would fail them still runs, with the master clamping what it can. Writ
     {"op": "select",  "node": 1},
     {"op": "limits",  "node": 1, "params": {"position_window_rad": 6.5}},
     {"op": "enable",  "node": 1},
-    {"op": "move",    "node": 1, "move_id": "m001"},
+    {"op": "move",    "node": 1, "move_id": "mR_B001"},
     {"op": "dwell",   "node": 1, "duration_s": 2.0},
-    {"op": "move",    "node": 1, "move_id": "m004"},
-    {"op": "move",    "node": 1, "move_id": "m005"},
-    {"op": "move",    "node": 1, "move_id": "m006"},
+    {"op": "move",    "node": 1, "move_id": "mR_B004"},
+    {"op": "move",    "node": 1, "move_id": "mR_B005"},
+    {"op": "move",    "node": 1, "move_id": "mR_B006"},
     {"op": "hold",    "node": 1},
     {"op": "disable", "node": 1}
   ]
@@ -276,6 +351,104 @@ master's own protections — deadman, working-counter watchdog, spring-torque cl
 velocity and current clamps — remain in force throughout a test. Nothing in a test file can raise
 them; the `limits` primitive can only set what the Limits page allows.
 
+### Control modes
+
+The mode numbering differs between firmware generations, so AxonDrive picks the table from the reported
+`firmware_version` and shows mode names from it. **The same number means different things on each**: on 1.x,
+10 is an open-loop stepper spin that runs a joint into its stop (seen on Nov 2 2026); on 3.x, 10 is unused.
+
+| # | 3.x releases and dev 3.0 builds | 1.x releases (1.7.3-2 and kin) |
+|---|---|---|
+| 0 | OFF | OFF |
+| 1 | MOTOR_CURRENT: open-loop q-axis current | same |
+| 2 | MOTOR_POSITION: motor-side position loop | same |
+| 3 | MOTOR_VELOCITY: motor-side velocity loop (Spin) | same |
+| 4 | ACTUATOR_EFFORT: output effort, friction-compensated | same |
+| 5 | ACTUATOR_IMPEDANCE: actuator-frame spring-damper on `cmd__actuator__*` | linear builds: as 3.x; **rotary builds: the joint impedance controller on `cmd__joint__*` with `gain__joint_impedance_*`** |
+| 6 | ACTUATOR_VELOCITY (refused: the 6.2 driver maps it to OFF) | JOINT_TORQUE |
+| 7 | STEPPER_POSITION (bring-up) | JOINT_IMPEDANCE: joint-frame spring-damper |
+| 8 | STEPPER_VELOCITY (bring-up; runs until stopped) | JOINT_POSITION |
+| 9 | SYS_ID | STEPPER_POSITION (bring-up) |
+| 10 | - | STEPPER_VELOCITY (bring-up; runs until stopped) |
+| 11 | CASCADE_POSITION | SYS_ID |
+
+AxonDrive drives every move, jog and hold in mode 5 and Spin in mode 3. On a rotary 1.x build it routes its
+position, velocity and effort commands to `cmd__joint__*` and reads position from `js__joint__position`, because
+that is what mode 5 closes on there (the log says so at Select). Writing `mode` from the Monitor page's Write box
+sets an override used wherever the GUI would send 5; stepper, SYS_ID, ACTUATOR_VELOCITY and OFF are refused as
+overrides. Each motor keeps **starting gains per mode** in the system configuration (`mode_gains`), loaded into the
+manual Kp/Kd fields when the mode or the tab changes and recorded by "Save gains for this mode" on the Move page;
+type defaults apply until a pair is saved (rotary 150/1.25 for 5, 20/1 for 7 and 8; linear 20000/300, 2000/100).
+
+A `move` or `coupled_move` step with `"must_reach": false` in its params is a **park**: the ramp runs, and ending
+short of (or past) its target does not fail the step, which reports "parked (not judged on position): ...". Use
+it to leave an arm against a hard stop (the RCM test ends with the linears parked at the top this way); the joint
+keeps holding where the ramp ended.
+
+### Why a test fails versus aborts
+
+**ABORTED** means an operator stopped it: the Test page's Stop, E-STOP, or the window closing. Everything else is a
+**FAIL** of the step that saw it, with the reason in the step's detail: a firmware fault (`faults [PHASE_IMBALANCE]`,
+`[OVER_CURRENT]` ...), a link loss, the coupled-group guard (skew, a member dropping out), a bus voltage below the
+`min_bus_voltage_v` limit (supply droop or a supply in current limit; set it on the Limits page, 0 = not checked), or a
+motor not following its sine: a sine move's `max_tracking` (units; 0 = off) is the lag behind the command, held for
+0.25 s after the first half period, that fails the move. Every sine step reports its worst tracking error, so set
+`max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy).
+
+### Per-motor Move page defaults
+
+Each motor's entry in the system configuration also carries `manual`: the Move page's manual-control defaults in
+display units - `jog` (mm/s or deg/s), `amplitude`, `period_s`, `ramp_speed`, `sweep_speed`, `margin`. They load into the
+fields when the tab or the configuration changes and follow the fields as you edit them (Save System Config keeps
+them), so a gentle jog for the arm with the fixture (2 mm/s) and a quicker one for a bare motor (10 deg/s) live
+side by side. `search_force` in the `home` set is the push Find Home uses above the gravity ff (300 N / 6 N m by
+default; 500 N and 15 N m for the arm with the RCM fixture).
+
+### Gravity-loaded axes
+
+An `enable` leaves the joint floating (Kp = Kd = 0) by default. On a vertical axis that is a release, so:
+
+- `enable` takes `hold: true` (plus optional `kp`, `kd`, `ff`) to hold the current position the moment the drive is
+  operation-enabled; the Enable page has "Hold position on enable" per motor (saved in the configuration as
+  `hold_on_enable`), using the motor's mode-5 starting gains and its gravity ff.
+- The Find Home speeds row has **gravity ff** (N for a linear, N m for a rotary): a constant effort applied through
+  Find Home, Go Home and the hold after an enable, so a loaded axis lifts itself and the stall detector sees the stop,
+  not the weight. Steps take it as `ff` in `find_center` and `home` params. Measure it once: hold at Kp with ff 0,
+  read the steady error on the "command on the wire" line, ff = Kp x error, sign toward + travel.
+- Find Home now fails if the axis does not return to its center within `center_tolerance` (2 mm / 2 deg): "cannot lift
+  the load (gravity vs the spring clamp or current limit) or obstructed". Raise Max spring force and Max motor current
+  on the Limits page to what the load needs; the spring clamp caps the force at Kp x reach.
+- A sine whose worst tracking error reaches 90 % of its amplitude fails as "did not follow the sine at all" whatever
+  `max_tracking` says (seen Nov 3 2026: an arm sat on its lower stop for 30 s and the test passed).
+
+### Soft release (graceful disable)
+
+Disable, Disable all, the application closing, the coupled-group guard (a member dropping out, a skew trip) and
+the `deenergize` step (`soft: false` turns it off) no longer cut the drive while the joint carries a load. Each
+motor is brought to rest first, members of a group in parallel: 1. hold where it is with its saved gains and gravity
+ff; 2. when it has a gravity ff, walk the target in the direction gravity pulls at 5 mm/s (5 deg/s) with the gains
+intact until the joint stops following (resting on its stop or a support) or the stroke is used up; 3. ramp Kp and ff
+to zero over 2 s with the target pinned to the joint and Kd kept for damping, pausing while the joint moves faster
+than 30 mm/s (30 deg/s); 4. ramp Kd to zero over 1 s; then mode OFF and disable. The log carries one line per motor
+("lowered 31.2 mm to rest, gains ramped to zero, disabled at …"). E-STOP is unchanged: immediate quick stop and OFF.
+
+### Multi-axis tests (t_A001 and friends)
+
+A test whose steps touch more than one node (or use `coupled_move`) gets a `tm` id when it is saved from the
+editor; single-axis tests keep `t` (rotary) and `tL` (linear). For "every motor does its own thing at the
+same time" use the *parallel* type: one step list per node, and a `sync` step with the same label in each
+list is a barrier they all leave together. Give a `move` or `coupled_move` step a duration and it overrides
+the move's own timeout for that step (how long a continuous sine or sweep runs). On a coupled group the
+`enable`, `disable`, `deenergize`, `find_center` and `home` steps act on the whole group when any member is
+the step's node, and `coupled_move` runs the move on the group with the skew guard. A `system` step (params `config`: a file under systems/; optional `interfaces`: NIC names to tick) connects every
+ticked interface, loads the configuration and selects every motor, so a test can run from a cold window in user
+mode; in a parallel or timed test it runs before the node lists start. `tests/t_A001.json` is the
+RCM tester: it opens with a `system` step for arm.json, then group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
+(`mL_A001`, `mR_A001`) for 30 s, and de-energize; PASS means every step passed.
+
+In a *timed* test every step - actions included - starts at its own `start_s` in its own thread, so two
+steps on one node with the same start time run at the same time. Stagger them.
+
 ## 5. Node calibration file
 
 Written by `find_center`; read before any ramp or sweep.
@@ -304,7 +477,7 @@ of the same content beside it (the text shown in the Results dialog).
 
 ```json
 {
-  "test_id": "t001",
+  "test_id": "tR_B001",
   "name": "Bench smoke",
   "description": "...",
   "type": "sequential",
@@ -314,7 +487,7 @@ of the same content beside it (the text shown in the Results dialog).
   "duration_s": 97.5,
   "steps": [
     {"index": 0, "label": "connect (node 1)", "status": "pass", "detail": "1 slave(s), 1 Axon", "t_start_s": 0.0, "t_end_s": 0.4},
-    {"index": 6, "label": "move m004 (node 1)", "status": "fail", "detail": "did not reach -0.765 rad in 30.0 s (at -0.779, error 0.014)", "t_start_s": 55.1, "t_end_s": 85.1}
+    {"index": 6, "label": "move mR_B004 (node 1)", "status": "fail", "detail": "did not reach -0.765 rad in 30.0 s (at -0.779, error 0.014)", "t_start_s": 55.1, "t_end_s": 85.1}
   ]
 }
 ```
@@ -329,7 +502,7 @@ radians (the master's unit); the degree equivalent is radians × 57.3.
    pass means.
 2. Start with `connect`, `select`, `limits`, `enable` unless the test is only ever run from a
    connected GUI.
-3. Run `find_center` (m001 or the primitive) once per mounting before any `ramp` or `sweep`.
+3. Run `find_center` (mR_B001 or the primitive) once per mounting before any `ramp` or `sweep`.
 4. Keep `tolerance` at or above 1.5° unless Kp is raised; keep `timeout_s` above the calculator's
    total time with margin.
 5. Put a `dwell` of a second or two between moves so the joint settles and the telemetry shows it.
@@ -341,7 +514,7 @@ radians (the master's unit); the degree equivalent is radians × 57.3.
 from axondrive.motion import Move
 from axondrive.testplan import Test
 moves = Move.load_all()
-t = Test.load("tests/t003.json")
+t = Test.load("tests/tR_B003.json")
 print(t.validate(moves) or "ok")
 for m in moves.values():
     print(m.move_id, m.validate() or "ok")

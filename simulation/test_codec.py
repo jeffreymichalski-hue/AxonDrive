@@ -85,3 +85,17 @@ if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn(); print("ok", name)
+
+# every method the GUI calls on itself must exist (a half-applied patch once left _soft_disable undefined);
+# read the source files, no Tk needed
+import os as _os, re as _re
+_here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+_src = "".join(open(_os.path.join(_here, "src", f)).read() for f in ("gui.py", "gui_test.py"))
+_called = set(_re.findall(r"self\.(_[a-zA-Z0-9_]+)\(", _src))
+_defined = set(_re.findall(r"def (_[a-zA-Z0-9_]+)\(", _src))
+_tk_attrs = {"_w", "_root", "_register", "_bind", "_configure", "_options", "_nametowidget", "_report_exception", "_getints", "_getdoubles",
+             "_getboolean", "_displayof", "_grid_configure", "_gridconvvalue", "_substitute", "_do", "_windowingsystem", "_loadtk", "_setup",
+             "_create", "_getconfigure", "_getconfigure1", "_subst_format", "_subst_format_str", "_tclCommands"}
+_missing = sorted(c for c in _called if c not in _defined and c not in _tk_attrs)
+assert not _missing, "GUI calls undefined methods: %s" % _missing
+print("ok gui methods defined")

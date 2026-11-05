@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.4.23"
+__version__ = "0.7.2"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -66,6 +66,7 @@ class Limits:
     position_window_rad: float = 6.5     # from the position at enable time (one full turn; the sweep needs the whole range)
     max_motor_current_a: float = 3.0
     max_spring_nm: float = 8.0           # Kp x |position error| is clamped to this: protects a bench supply
+    min_bus_voltage_v: float = 0.0       # a move fails when the bus sags below this (0 = not checked); catches supply droop and current-limit
 
 
 @dataclass
@@ -163,13 +164,15 @@ class PysoemBackend(Backend):
         """Read a VISIBLE_STRING service (the firmware declares them 512 bits = 64 bytes).
         Tries the declared size, then lets SOEM size the transfer; failures are kept in sdo_errors."""
         last = None
-        for sz in (size, 0):
-            try:
-                raw = self.master.slaves[pos].sdo_read(index, sub, sz)
-                return bytes(raw).split(b"\0", 1)[0].decode(errors="replace").strip()
-            except Exception as e:
-                last = e
-        self.sdo_errors.append("0x%04X:%02X %s" % (index, sub, last))
+        for attempt in range(3):                      # the first mailbox exchange right after the scan fails now and then on 1.7 firmware
+            for sz in (size, 0):
+                try:
+                    raw = self.master.slaves[pos].sdo_read(index, sub, sz)
+                    return bytes(raw).split(b"\0", 1)[0].decode(errors="replace").strip()
+                except Exception as e:
+                    last = e
+            time.sleep(0.05 * (attempt + 1))
+        self.sdo_errors.append("0x%04X:%02X %s (after 3 attempts)" % (index, sub, last))
         return ""
 
     @staticmethod
@@ -432,7 +435,7 @@ class SimBackend(Backend):
                                 "cmd__actuator__effort__n__fxp": FxpScale(0.0, 4000.0 / 65536), "actuator__effort__n__fxp": FxpScale(0.0, 4000.0 / 65536),
                                 "gain__actuator_impedance_kp__npm__fxp": FxpScale(40000.0, 100000.0 / 65536),
                                 "gain__actuator_impedance_kd__nspm__fxp": FxpScale(1000.0, 2500.0 / 65536)})
-            self.pos, self.STOP_POS, self.STOP_NEG = 0.010, 0.050, -0.050     # metres: +/-50 mm stroke
+            self.pos, self.STOP_POS, self.STOP_NEG = 0.010, 0.0345, -0.0345   # metres: the PB320's 69 mm working stroke about 0
             self.KT_N = 0.046 * 4000.0      # N per A at the output (Kt x lead ratio, rad/m)
             self.J, self.B = 2.0, 50.0      # kg, N s/m
         else:
@@ -615,6 +618,7 @@ class AxonMaster:
         self.stall_current_a = 1.0
         self.stall_hold_s = 0.25
         self.stall_pos_tol_rad = 0.004
+        self.stall_lead_frac = 0.75      # "pushing" when the command leads the joint by this much of the spring-clamp reach
         self._stall_since = None
         self._stall_pos_ref = None
         self.stalled = False
@@ -624,9 +628,22 @@ class AxonMaster:
         self.HIST_S = 120.0                                   # seconds of full-rate history kept
         self.hist_n = int(self.HIST_S / D.CYCLE_PERIOD_S)
         self.hist_t = deque(maxlen=self.hist_n)               # monotonic time of each sample
+        # repeated-frame watch: the slave's packet_counter should step every cycle; a repeat means our
+        # frame did not reach the slave before it refreshed its data (frames arriving in bunches, a
+        # USB adapter trait) and the slave counts the same event in ecat_miss_count
+        self._pc_last = None
+        self._dup_win = 0; self._frames_win = 0
+        self.dup_frame_rate = 0.0                              # fraction of repeated frames, last 10 s window
+        self._dup_warned_t = 0.0
         self.hist: Dict[str, deque] = {}                      # field -> values, same length as hist_t
         self.gear_ratio = 80.0          # rotary: motor rad per output rad; linear: motor rad per output metre
         self.motor_type = "rotary"      # "rotary" | "linear" - set at select from the field names
+        self.multi_bus = False          # set by the GUI when this master is one of several (one per NIC)
+        self.bus_name = ""              # the NIC (or simulator flavour) this master runs on
+        self.spec = None                # ActuatorSpec for the connected part (motion.spec_for)
+        self.modes, self.mode_names, self.mode_desc = D.MODES, D.MODE_NAMES, D.MODE_DESC   # per firmware generation, set at select
+        self.joint_frame = False        # rotary 1.7 builds: commands go to cmd__joint__*, position from js__joint__position
+        self.hold_gains = None          # (kp, kd) to close the loop at enable; set by the GUI from the motor's mode-5 starting gains
         self.ctrl_profile = "cia402_pdo"   # "cia402_pdo" (3.0) | "sdo_mode" (1.7)
         self.sdo_mode_rb = None            # last read-back of the mode service (sdo_mode profile)
         self.sdo_mode_want = 0             # mode last written to the service
@@ -689,6 +706,25 @@ class AxonMaster:
             self.motor_type = "linear" if t == "Linear" else "rotary"
             self.stall_pos_tol_rad = 0.0005 if self.motor_type == "linear" else 0.004     # 0.5 mm vs 0.23 deg
             self.log("actuator type: %s (from the published field names)" % self.motor_type)
+            from .motion import spec_for
+            at = self.slaves[pos].actuator_type if (self.slaves and 0 <= pos < len(self.slaves)) else ""
+            self.spec = spec_for(at, self.motor_type)
+            fwv = self.slaves[pos].fw_version if (self.slaves and 0 <= pos < len(self.slaves)) else ""
+            self.modes, self.mode_names, self.mode_desc = D.mode_tables(fwv)      # the mode numbering of this firmware generation
+            self.log("control modes: %s table (firmware_version %s)" % ("1.x/2.x" if self.modes is D.MODES_1P7 else "3.x", fwv or "unknown"))
+            # the type's own limit ceilings from the moment the part is known: a linear motor must
+            # never run on the rotary-scale defaults of Limits() (Kp clamped to 200 N/m cannot move it)
+            try:
+                from .motion import ActuatorModel
+                am = ActuatorModel.from_spec(self.spec)
+                self.limits = Limits(max_velocity_radps=am.max_velocity_radps, max_effort_nm=am.max_effort_nm, max_kp=am.max_kp, max_kd=am.max_kd,
+                                     position_window_rad=am.position_window_rad, max_motor_current_a=am.max_current_a, max_spring_nm=am.max_spring_nm)
+            except Exception as e:
+                self.log("limits: could not derive the %s defaults from the specification: %s" % (self.motor_type, e))
+            self.log("specification: %s (%s) - %s, ratio %g, Kt %.3f N m/A, no-load %g %s, peak %g %s, peak current %g A, %s %s" % (
+                self.spec.part, at or "by type", self.spec.drivetrain, self.spec.ratio, self.spec.kt_nm_per_a, self.spec.no_load_speed,
+                "rad/s" if self.spec.kind == "rotary" else "m/s", self.spec.peak_effort, "N m" if self.spec.kind == "rotary" else "N", self.spec.peak_current_a,
+                ("range %.0f deg" % math.degrees(self.spec.travel)) if self.spec.kind == "rotary" else ("stroke %.1f mm" % (self.spec.travel * 1000)), ""))
             self.services_by_name = {n: s for (i, s), (n, _) in self.od.items() if i == D.IDX_SERVICES}
             self.services_subs = {}
             for (i, s), (n, _) in self.od.items():
@@ -805,6 +841,27 @@ class AxonMaster:
                 self.log("note: field name '%s' is at SOEM's 40-char limit and may be truncated" % f.name)
         self.alias_out = self._match(self.CANON_OUT_LINEAR if self.motor_type == "linear" else self.CANON_OUT, [f.name for f in self.layout_out.fields])
         self.alias_in = self._match(self.CANON_IN, [f.name for f in self.layout_in.fields])
+        # Release 1.7.x ROTARY builds: ACTUATOR_IMPEDANCE (5) runs the joint impedance controller (axon.cpp:
+        # JointImpControl.servo() under #else of ACTUATOR_TYPE_LINEAR), which reads cmd__joint__position /
+        # velocity / torque and gain__joint_impedance_* and compares against output_joint_position. The
+        # cmd__actuator__* fields are ignored in that mode, so AxonDrive's commands go to the joint fields
+        # and the position it closes on is js__joint__position. (Linear 1.7 builds run ActImpControl on the
+        # actuator fields; 3.x builds have no joint fields.)
+        out_names = [f.name for f in self.layout_out.fields]; in_names = [f.name for f in self.layout_in.fields]
+        self.joint_frame = False
+        if self.motor_type != "linear" and any(n.startswith("cmd__joint__position") for n in out_names) and any("joint_impedance_kp" in n for n in out_names):
+            jp = next(n for n in out_names if n.startswith("cmd__joint__position"))
+            jv = next((n for n in out_names if n.startswith("cmd__joint__velocity")), None)
+            je = next((n for n in out_names if n.startswith("cmd__joint__effort")), None)
+            self.alias_out["cmd__actuator__position__rad"] = jp
+            if jv: self.alias_out["cmd__actuator__velocity__fxp_radps"] = jv
+            if je: self.alias_out["cmd__actuator__effort__fxp_nm"] = je
+            jsp = next((n for n in in_names if n.startswith("js__joint__position") and n.endswith("fxp")), None)
+            jsv = next((n for n in in_names if n.startswith("js__joint__velocity") and n.endswith("fxp")), None)
+            if jsp: self.alias_in["actuator__position__fxp_rad"] = jsp
+            if jsv: self.alias_in["actuator__velocity__fxp_radps"] = jsv
+            self.joint_frame = True
+            self.log("rotary 1.7 build: ACTUATOR_IMPEDANCE is the joint impedance controller here - commands go to cmd__joint__*, position from js__joint__position")
         for canon, real in sorted(self.alias_out.items()):
             if canon != real:
                 self.log("out %-44s -> %s" % (canon, real))
@@ -1022,6 +1079,9 @@ class AxonMaster:
             self.log("mode service write failed (%s): %s" % (why, e))
 
     def enable(self):
+        if self.enable_phase == "enabled" and (self.status_word & D.SW_OPERATION_ENABLED):
+            self.log("enable: already operation enabled - nothing to do")
+            return                                       # never re-run the handshake on a live drive: the 1.7 OFF step drops it
         if self.ctrl_profile == "sdo_mode":
             if self.enable_phase == "sdo":
                 return                                   # a sequence is already running
@@ -1032,6 +1092,7 @@ class AxonMaster:
             self.targets.mode = D.MODES["ACTUATOR_IMPEDANCE"]
             self.targets.kp = 0.0; self.targets.kd = 0.0; self.targets.effort_nm = 0.0
             self.targets.position_rad = self.position() or 0.0
+            self._sdo_mode_written = False               # set by the sequence once the mode (not the OFF) has been applied
             threading.Thread(target=self._sdo_enable_sequence, daemon=True).start()
             return
         if int(self.telemetry.get("diag__status_0__x", 0)) & D.STATUS0_HARDWARE_STO_BIT:
@@ -1055,9 +1116,25 @@ class AxonMaster:
                     self.enable_requested = False; self.enable_phase = ""
                     return
                 self.log("enable: faults cleared (fsm_state %s, faults 0x%04X)" % (self.FSM17.get(fsm(), fsm()), int(self.telemetry.get("diag__faults__x", 0))))
-            self.write_service("mode", 0); self._sdo_apply()          # the legacy acknowledgement
-            self._sdo_wait(lambda: fsm() == 1, 0.5)
-            self._sdo_set_mode(self.targets.mode, "enable: floating impedance")
+            # the handshake, retried: on the bench the first attempt after power-up often leaves the FSM in
+            # 'init' or 'idle' (the OFF acknowledgement lands before the firmware is ready for it) and only a
+            # second Enable ran; so OFF+apply -> wait idle -> mode+apply -> wait running, up to three times
+            for attempt in range(1, 4):
+                self.write_service("mode", 0); self._sdo_apply()          # the legacy acknowledgement
+                if not self._sdo_wait(lambda: fsm() == 1, 1.5):
+                    self.log("enable: attempt %d - fsm_state %s after OFF, expected idle; %s" % (
+                        attempt, self.FSM17.get(fsm(), fsm()), "retrying" if attempt < 3 else "giving up"))
+                    if fsm() == 0:                                             # init: nudge the parameter path
+                        self.write_service("parameters_updated", 1)
+                    time.sleep(0.4)
+                    continue
+                self._sdo_set_mode(self.targets.mode, "enable: floating impedance (attempt %d)" % attempt)
+                self._sdo_mode_written = True
+                if self._sdo_wait(lambda: fsm() == 2, 1.5):
+                    break
+                self.log("enable: attempt %d - fsm_state %s after the mode write, expected running; %s" % (
+                    attempt, self.FSM17.get(fsm(), fsm()), "retrying" if attempt < 3 else "giving up"))
+                time.sleep(0.4)
         except Exception as e:
             self.log("enable sequence failed: %s" % e)
             self.enable_requested = False; self.enable_phase = ""
@@ -1268,17 +1345,30 @@ class AxonMaster:
             "control_word": self.cw,
         }
 
+
+    def _hold_on_enable(self):
+        """Close the loop at the enable position with hold_gains, so a loaded (vertical) axis does not fall
+        when it is enabled. hold_gains = (kp, kd) or None (then the joint floats, the old behaviour)."""
+        g = getattr(self, "hold_gains", None)
+        if g and g[0] > 0:
+            self.targets.kp, self.targets.kd = float(g[0]), float(g[1])
+            self.targets.velocity_radps = 0.0; self.targets.effort_nm = 0.0
+            self.targets.position_rad = self.enable_position
+            self.log("holding at the enable position with Kp %g, Kd %g" % (g[0], g[1]))
+        else:
+            self.log("joint is floating (impedance, Kp = Kd = 0); apply targets or Hold here to close the loop")
+
     def _sequence_enable(self, sw: int):
         if self.ctrl_profile == "sdo_mode":
             if self.enable_phase == "sdo":
-                if sw & D.SW_OPERATION_ENABLED:
+                if (sw & D.SW_OPERATION_ENABLED) and getattr(self, "_sdo_mode_written", True) and int(self.telemetry.get("fsm_state", 2)) == 2:
                     self.enable_phase = "enabled"
                     self.stop_reason = ""
                     self.enable_position = self.position() or 0.0
                     self.targets.position_rad = self.enable_position
                     self.log("operation enabled (SDO mode) at %.3f %s" % (self.enable_position, self.pos_unit))
-                    self.log("joint is floating (impedance, Kp = Kd = 0); apply targets or Hold here to close the loop")
-                elif time.monotonic() - self.enable_phase_t > 5.0:
+                    self._hold_on_enable()
+                elif time.monotonic() - self.enable_phase_t > 12.0:
                     self.enable_requested = False
                     self.enable_phase = ""
                     self.last_error = "enable timed out (SDO mode): mode reads %s, fsm_state %s, faults [%s]" % (
@@ -1343,7 +1433,7 @@ class AxonMaster:
                 self.log("operation enabled at %.3f rad" % self.enable_position)
                 if "COMMUTATION_INCOMPLETE" in self.telemetry.get("info_flags", ""):
                     self.log("encoder alignment running: expect the rotor to pull to electrical zero for ~2 s; COMMUTATION_INCOMPLETE clears when done")
-                self.log("joint is floating (impedance, Kp = Kd = 0); apply targets or Hold here to close the loop")
+                self._hold_on_enable()
             elif dt > ENABLE_STEP_TIMEOUT_S:
                 self.last_error = "enable timed out: status %s faults [%s]" % (self.telemetry.get("status_flags", ""), self.telemetry.get("fault_flags", ""))
                 self.log(self.last_error)
@@ -1368,6 +1458,7 @@ class AxonMaster:
                     self.log("deadman: GUI stopped kicking, disabling")
                     self.estop()
                 vals = self._clamped_outputs()
+                self._cmd_pos_req = vals.get("cmd__actuator__position__rad")   # before fixed-point encoding, for the rail check
                 self.last_wire = decode_pdo(self.layout_out, encode_pdo(self.layout_out, {self.alias_out.get(k, k): v for k, v in vals.items()}, self.scales), self.scales)
                 # canonical keys for the GUI, whatever this firmware calls the fields
                 for canon, real in self.alias_out.items():
@@ -1394,6 +1485,7 @@ class AxonMaster:
                     tele.update(self._derived(tele))
                     self._fuse_position(tele)
                     self.telemetry = tele
+                    self._watch_frames(tele)
                     self._record(tele)
                     self._detect_stall(tele)
                     sw = int(tele.get("status_word", 0))
@@ -1449,10 +1541,19 @@ class AxonMaster:
         # pushing = the current threshold is met, OR the commanded position leads the joint by most of the
         # spring-clamp reach (the clamp caps the force, so a stage with a weak force constant never reaches
         # stall_current_a even hard against its stop - the linear unit extended to its end and sat there)
-        lead = abs(w("cmd__actuator__position__rad") - (pos if pos is not None else 0.0))
+        wire_cmd = w("cmd__actuator__position__rad")
+        lead = abs(wire_cmd - (pos if pos is not None else 0.0))
         kp = max(w("gain__actuator_impedance_kp__fxp_nmprad"), 1e-6)
         reach = self.limits.max_spring_nm / kp
-        pushing = (i >= self.stall_current_a) or (lead >= 0.75 * reach)
+        # the command field is int16 fixed point: past its rail the target cannot be sent any further, the
+        # lead stops growing and the firmware (which also caps the command at its stroke) stops pushing. A
+        # railed command with no motion is therefore an end of stroke, not a search still under way (the
+        # linear's field rails at 352.6 mm abs; the arm bench ran to it and the search timed out there)
+        req = getattr(self, "_cmd_pos_req", None)
+        railed = req is not None and abs(req - wire_cmd) > (0.0005 if self.motor_type == "linear" else 0.005)
+        self.cmd_railed = railed
+        self.stall_current_now = i
+        pushing = (i >= self.stall_current_a) or (lead >= self.stall_lead_frac * reach) or railed
         if cmd < 1.0 or not pushing or pos is None or pos != pos:
             self._stall_since, self._stall_pos_ref, self.stalled = None, None, False
             return
@@ -1462,11 +1563,35 @@ class AxonMaster:
         if now - self._stall_since >= self.stall_hold_s:
             self.stalled = True
 
+    def _watch_frames(self, tele: Dict[str, float]):
+        """Count cycles in which the slave handed back the data of the previous cycle (its
+        packet_counter did not step). Over 10 % is reported once a minute: it is frame delivery
+        timing, not lost data, but it adds jitter to every tracking-error figure."""
+        pc = tele.get("packet_counter")
+        if pc is None:
+            return
+        self._frames_win += 1
+        if pc == self._pc_last:
+            self._dup_win += 1
+        self._pc_last = pc
+        if self._frames_win >= 4000:                           # 10 s at 400 Hz
+            self.dup_frame_rate = self._dup_win / float(self._frames_win)
+            self._dup_win = 0; self._frames_win = 0
+            now = time.monotonic()
+            if self.dup_frame_rate > 0.10 and now - self._dup_warned_t > 60.0:
+                self._dup_warned_t = now
+                self.log("%s: %.0f%% of the last 10 s of frames repeated the slave's previous data (frames reaching the slave in bunches, "
+                         "typical of a USB adapter; the slave counts them in ecat_miss_count) - readings and forces are right, "
+                         "tracking-error figures carry the extra jitter" % (getattr(self, "bus_name", "") or "bus", 100.0 * self.dup_frame_rate))
+
     def _record(self, tele: Dict[str, float]):
-        """Append every numeric field to the 400 Hz history (the Monitor page plots from here)."""
+        """Append every numeric field to the 400 Hz history (the Monitor page plots from here).
+        Every column gets exactly one value per cycle (NaN for a field that did not arrive), so
+        the columns stay aligned with hist_t however long the ring has been full."""
         now = time.monotonic()
         self.hist_t.append(now)
         n = len(self.hist_t)
+        seen = set()
         for k, v in tele.items():
             if isinstance(v, (int, float)) and not k.endswith("_raw"):
                 d = self.hist.get(k)
@@ -1474,7 +1599,12 @@ class AxonMaster:
                     d = deque([float("nan")] * (n - 1), maxlen=self.hist_n)   # back-fill so lengths stay aligned
                     self.hist[k] = d
                 d.append(float(v))
-        # outgoing command fields too, so cause and effect sit on the same time base
+                seen.add(k)
+        # outgoing command fields too, so cause and effect sit on the same time base. Appended
+        # unconditionally like the telemetry: the old "if len(d) < n" guard stopped appending the
+        # moment the ring was full (len(d) == n == hist_n from then on), so every cmd: column froze
+        # 120 s after connect and a saved CSV showed the first two minutes of commands beside the
+        # latest two minutes of telemetry.
         for k, v in self.last_wire.items():
             if isinstance(v, (int, float)) and not k.endswith("_raw"):
                 key = "cmd:" + k
@@ -1482,10 +1612,10 @@ class AxonMaster:
                 if d is None:
                     d = deque([float("nan")] * (n - 1), maxlen=self.hist_n)
                     self.hist[key] = d
-                if len(d) < n:
-                    d.append(float(v))
+                d.append(float(v))
+                seen.add(key)
         for k, d in self.hist.items():
-            if len(d) < n:
+            if k not in seen:
                 d.append(float("nan"))
 
     def history_window(self, names, t_end_offset_s, window_s, max_points=1200):
@@ -1579,7 +1709,13 @@ class AxonMaster:
             faults = int(tele.get("diag__faults__x", 0))
             warns = int(tele.get("diag__warnings__x", 0))
             fsm = int(tele.get("fsm_state", -1))
-            stopping = faults & D.FAULT0_STOPPING_MASK
+            old_gen = self.modes is D.MODES_1P7            # 1.x: its own fault/warning layout; every fault bit stops the motor
+            fbits = D.FAULT_BITS_1P7 if old_gen else D.FAULT0_BITS
+            wbits = D.WARN_BITS_1P7 if old_gen else D.STATUS1_BITS
+            if old_gen:
+                stopping = faults & ~(0x0002 if fsm in (0, 1) else 0)   # the DRIVER bit reads set while idle
+            else:
+                stopping = faults & D.FAULT0_STOPPING_MASK
             if fsm == 3:
                 stopping = stopping or faults            # the FSM is latched faulted: whatever is set is what holds it
             running = (fsm == 2)
@@ -1589,13 +1725,13 @@ class AxonMaster:
                 out["status_word"] = D.SW_READY_TO_SWITCH_ON | D.SW_SWITCHED_ON | D.SW_OPERATION_ENABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
             else:
                 out["status_word"] = D.SW_SWITCH_ON_DISABLED | D.SW_VOLTAGE_ENABLED | D.SW_QUICK_STOP
-            out["status_flags"] = "fsm %s(%d) mode=%s%s" % (self.FSM17.get(fsm, "?"), fsm, D.MODE_NAMES.get(self.sdo_mode_rb, self.sdo_mode_rb),
-                                                             (" warnings=" + ",".join(D.bits_set(warns, D.STATUS1_BITS))) if warns else "")
-            out["fault_flags"] = ",".join(D.bits_set(stopping, D.FAULT0_BITS)) if stopping else ""
-            info = faults & ~D.FAULT0_STOPPING_MASK
+            out["status_flags"] = "fsm %s(%d) mode=%s%s" % (self.FSM17.get(fsm, "?"), fsm, self.mode_names.get(self.sdo_mode_rb, self.sdo_mode_rb),
+                                                             (" warnings=" + ",".join(D.bits_set(warns, wbits))) if warns else "")
+            out["fault_flags"] = ",".join(D.bits_set(stopping, fbits)) if stopping else ""
+            info = 0 if old_gen else (faults & ~D.FAULT0_STOPPING_MASK)
             if fsm in (0, 1):
                 info &= ~0x0002                          # the gate driver's idle over-current reading
-            out["info_flags"] = ",".join(D.bits_set(info, D.FAULT0_BITS))
+            out["info_flags"] = ",".join(D.bits_set(info, fbits))
             return out
         st0 = int(tele.get("diag__status_0__x", 0))
         f0 = int(tele.get("diag__faults_0__x", 0))

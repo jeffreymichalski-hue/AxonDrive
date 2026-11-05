@@ -1,0 +1,57 @@
+{
+  "test_id": "tL_R001",
+  "name": "RCM fixture: coupled linear sine, 30 s (12 kg fixture)",
+  "description": "The arm WITH the 12 kg RCM fixture (arm_rcm.json): system, enable (hold), coupled find_center at the fixture ff and search force, coupled mL_A001 sine for 30 s, then hold energized.",
+  "type": "sequential",
+  "dut": {
+    "name": "RCM_TEST_001",
+    "part_number": "001",
+    "require_serial": false
+  },
+  "steps": [
+    {
+      "op": "system",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "arm_rcm.json"
+      }
+    },
+    {
+      "op": "enable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "coupled_move",
+      "node": 1,
+      "move_id": "mL_R001",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "hold",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ]
+}

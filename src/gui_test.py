@@ -8,6 +8,7 @@ from tkinter import ttk, messagebox
 
 from . import axon_defs as D
 from .motion import Move, KINDS, MOTOR_TYPES, ActuatorModel, estimate, load_nodes, load_settings, save_settings
+from .syscfg import default_gains
 from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
 
@@ -19,21 +20,25 @@ class TestPagesMixin:
     def _init_test_support(self):
         self.moves = Move.load_all()
         self.tests = Test.load_all()
-        self.runner = MotionRunner(lambda: self.master_, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log)
+        self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test)
+        self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
 
     def _make_master_for_runner(self):
         """connect primitive: build a master with the backend chosen on the Connect page."""
         from .master import AxonMaster, PysoemBackend, SimBackend
+        if self.buses:                     # the GUI already opened the buses: the first one is node 1
+            return self.buses[0]["master"]
         if self.master_:
             try:
                 self.master_.stop()
             except Exception:
                 pass
-        backend = SimBackend(linear=self.var_sim_type.get().startswith("linear"), legacy=(self.var_sim_type.get() == "linear17")) if self.var_sim.get() else PysoemBackend(self.ifname or self._native_ethernet(self.adapters))
-        self.master_ = AxonMaster(backend, log=self.log)
+        name = self.ifname or next((n for n, v in self.if_vars.items() if v.get()), None) or self._native_ethernet(self.adapters)
+        backend = self._backend_for(name) if name else SimBackend()
+        self.master_ = AxonMaster(backend, log=self.log); self.master_.bus_name = name or "sim"
         return self.master_
 
     # ------------------------------------------------------------------ mode toggle
@@ -62,6 +67,12 @@ class TestPagesMixin:
                 w.pack(anchor="w", fill="x", pady=6)
             else:
                 w.pack_forget()
+        row = getattr(self, "dev_only_monitor_row", None)      # the parameter Write row on the Monitor page
+        if row is not None:
+            if dev:
+                row.pack(anchor="w", fill="x", pady=(4, 0))
+            else:
+                row.pack_forget()
         if not dev and self.step < 5:
             self.goto(5)
 
@@ -78,6 +89,7 @@ class TestPagesMixin:
             b = ttk.Button(bar, text=txt, command=cmd); b.pack(side="left", padx=4); self.dev_only_widgets.append(b)
         ttk.Button(bar, text="Import ...", command=self._import_test).pack(side="left", padx=(12, 4))
         ttk.Button(bar, text="Export ...", command=self._export_test).pack(side="left", padx=4)
+        self.row_test_bar = bar
         self.lbl_test_outcome = ttk.Label(bar, text="", font=("TkDefaultFont", 12, "bold")); self.lbl_test_outcome.pack(side="left", padx=16)
         cols = (("id", "TEST ID", 80), ("name", "NAME", 240), ("dut", "DUT / P/N", 200), ("type", "TYPE", 90), ("steps", "STEPS", 60), ("notes", "DESCRIPTION", 420))
         self.tree_tests = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=7, selectmode="browse")
@@ -241,16 +253,23 @@ class TestPagesMixin:
         w.grab_set(); w.focus_set()
 
     def _next_dut(self):
-        """Close the result, drop the bus so the next actuator can be plugged in, and return to the
-        Test page ready to Run (the test's own connect step reconnects)."""
+        """Close the result and return to the Test page ready to Run. The motors stay exactly as the test
+        left them (holding, energized): on the RCM arm the fixture is swapped with the arm parked at the top.
+        The old behaviour (E-stop and drop the bus so the next bare actuator can be plugged in) applies only
+        when no motor is enabled; the test's own system step reconnects in either case."""
         self._hide_result_screen()
-        if self.master_:
-            try:
-                self.master_.estop("test next DUT"); time.sleep(0.05); self.master_.stop()
-            except Exception:
-                pass
-            self.master_ = None
-        self.lbl_state.configure(text="no bus - plug in the next DUT and press Run", foreground=WARN)
+        live = [mo for mo in self.motors if mo["master"].running and (mo["master"].status_word & D.SW_OPERATION_ENABLED)]
+        if live:
+            self.log("test next DUT: %d motor(s) left holding; swap the DUT and press Run" % len(live))
+            self.lbl_state.configure(text="holding - swap the DUT and press Run", foreground=OK)
+        else:
+            if self.master_:
+                try:
+                    self.master_.stop()
+                except Exception:
+                    pass
+                self.master_ = None
+            self.lbl_state.configure(text="no bus - plug in the next DUT and press Run", foreground=WARN)
         self.tree_prog.delete(*self.tree_prog.get_children())
         self.lbl_test_outcome.configure(text="")
         self.goto(5)
@@ -315,17 +334,39 @@ class TestPagesMixin:
             elif " FAIL" in line or " ABORTED" in line:
                 tb.tag_add("fail", "%d.0" % i, "%d.end" % i)
         tb.configure(state="disabled")
-        btns = ttk.Frame(w); btns.pack(pady=8)
-        ttk.Button(btns, text="Save copy ...", width=14, command=lambda: self._save_results_copy(text)).pack(side="left", padx=12)
-        ttk.Button(btns, text="Close", width=10, command=w.destroy).pack(side="left", padx=12)
+        btns = ttk.Frame(w); btns.pack(fill="x", pady=8, padx=8)
+        ttk.Button(btns, text="Save copy ...", width=14, command=lambda: self._save_results_copy(text, btns)).pack(side="left", padx=12)
+        rs = getattr(self, "result_screen", None)
+        def close():
+            try:
+                w.grab_release()
+            except Exception:
+                pass
+            w.destroy()
+            if rs is not None and rs.winfo_exists():
+                try:
+                    rs.grab_set()                     # the Result window gets its grab back
+                except Exception:
+                    pass
+        ttk.Button(btns, text="Close", width=10, command=close).pack(side="left", padx=12)
+        w.protocol("WM_DELETE_WINDOW", close)
+        # the Result window holds a modal grab; while the report is open the report must own it, or its buttons are dead
+        try:
+            if rs is not None and rs.winfo_exists():
+                rs.grab_release()
+            w.grab_set(); w.focus_set()
+        except Exception:
+            pass
 
-    def _save_results_copy(self, text):
+    def _save_results_copy(self, text, row=None):
         from tkinter import filedialog
         from .testplan import results_dir
         path = filedialog.asksaveasfilename(defaultextension=".txt", initialdir=results_dir(), initialfile="results_%s.txt" % time.strftime("%Y%m%d_%H%M%S"))
         if path:
             with open(path, "w") as fh:
                 fh.write(text + "\n")
+            self.log("results copy saved to %s" % path)
+            self._saved_note(row, path)
 
     def _import_test(self):
         """Copy a test JSON (and, if it sits beside it, any move JSON it references) into the library.
@@ -344,7 +385,7 @@ class TestPagesMixin:
         self.tests = Test.load_all()
         note = ""
         if t.test_id in self.tests:
-            new_id = Test.next_id(self.tests)
+            new_id = Test.next_id(self.tests, "tR_%s" % self._context())
             note = " (id %s was taken, saved as %s)" % (t.test_id, new_id)
             t.test_id = new_id
         # moves referenced but missing: look beside the imported file
@@ -380,9 +421,10 @@ class TestPagesMixin:
             if s.op == "move" and s.move_id in self.moves:
                 shutil.copy(self.moves[s.move_id].path(), os.path.join(folder, "%s.json" % s.move_id)); n += 1
         self.log("exported test %s and %d move(s) to %s" % (t.test_id, n, folder))
+        self._saved_note(getattr(self, "row_test_bar", None), folder, what="exported to")
 
     def _new_test(self):
-        tid = Test.next_id(self.tests)
+        tid = Test.next_id(self.tests, "tR_%s" % self._context())
         self._test_editor(Test(tid, "new test"))
 
     def _edit_test(self):
@@ -397,8 +439,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize")   # no start, no duration
-    PALETTE_ORDER = ("connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move")   # no duration of their own
+    PALETTE_ORDER = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -427,9 +469,11 @@ class TestPagesMixin:
         lb_pal = tk.Listbox(pal, width=46, height=26, font=("TkFixedFont", 10), activestyle="none", exportselection=False)
         sb_pal = ttk.Scrollbar(pal, orient="vertical", command=lb_pal.yview); lb_pal.configure(yscrollcommand=sb_pal.set)
         sb_pal.pack(side="right", fill="y"); lb_pal.pack(side="left", fill="both", expand=True)
-        pal_items = [("action", op, op) for op in self.PALETTE_ORDER]
+        pal_items = [("action", op, op) for op in self.PALETTE_ORDER if op != "coupled_move"]
         for mid, mv in self.moves.items():
             pal_items.append(("move", mid, "move  %s  %s  [%s]" % (mid, mv.name, mv.kind)))
+        for mid, mv in self.moves.items():
+            pal_items.append(("cmove", mid, "coupled move  %s  %s  [%s]" % (mid, mv.name, mv.kind)))
         for kind_, key, label in pal_items:
             lb_pal.insert("end", ("  " if kind_ == "action" else "") + label)
         mid_ = ttk.Frame(body); mid_.pack(side="left", fill="y", padx=6)
@@ -465,7 +509,9 @@ class TestPagesMixin:
         def dur_of(s):
             if s.op == "dwell":
                 return "%.1f" % s.duration_s
-            if s.op == "move":
+            if s.op in ("move", "coupled_move"):
+                if s.duration_s and s.duration_s > 0:
+                    return "%.1f" % s.duration_s
                 mv = self.moves.get(s.move_id)
                 return ("%.0f" % mv.timeout_s) if mv else "?"
             return "-"
@@ -510,14 +556,16 @@ class TestPagesMixin:
                     return float(var.get())
                 except (ValueError, TypeError):
                     return default
-            s = Step("move" if kind_ == "move" else key, node=node, move_id=key if kind_ == "move" else "")
+            s = Step({"move": "move", "cmove": "coupled_move"}.get(kind_, key), node=node, move_id=key if kind_ in ("move", "cmove") else "")
+            if s.op == "sync":
+                s.params = {"label": v_sync.get().strip() or "A", "timeout_s": 30.0}
             if s.op == "dwell":
                 s.duration_s = num(v_dur, 2.0) if v_dur.get() not in ("", "-") else 2.0
             if s.op == "limits":
                 s.params = {"position_window_rad": 6.5}
             if s.op == "find_center":
                 s.params = {"fast": 45.0, "slow": 12.0, "slow_zone": 10.0}
-            if v_type.get() == "timed" and s.op not in self.ACTIONS:
+            if v_type.get() == "timed" and (s.op not in self.ACTIONS or s.op == "sync"):
                 s.start_s = num(v_start, 0.0)
             idx = len(steps) if at is None else at
             steps.insert(idx, s); redraw(tv, idx)
@@ -547,7 +595,10 @@ class TestPagesMixin:
         ttk.Label(fld, text="node").grid(row=0, column=0); v_node = tk.StringVar(value="1"); e_node = ttk.Entry(fld, textvariable=v_node, width=5); e_node.grid(row=0, column=1, padx=4)
         ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
         ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
-        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=7, padx=12)
+        ttk.Label(fld, text="sync label").grid(row=0, column=6, padx=(10, 0)); v_sync = tk.StringVar(value="A"); e_sync = ttk.Entry(fld, textvariable=v_sync, width=6); e_sync.grid(row=0, column=7, padx=4)
+        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=9, padx=12)
+        self.lbl_node_map = ttk.Label(fld, text="", foreground="#666"); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
+        self._refresh_node_choices()
         def apply_fields():
             tv = current_tree(); i = selected_index(tv)
             if i is None:
@@ -558,12 +609,18 @@ class TestPagesMixin:
                     s.node = int(v_node.get() or s.node)
                 if s.op == "dwell":
                     s.duration_s = float(v_dur.get() or s.duration_s)
-                if v_type.get() == "timed" and s.op not in self.ACTIONS:
-                    s.start_s = float(v_start.get() or 0.0)
+                if s.op in ("move", "coupled_move"):
+                    mv_ = self.moves.get(s.move_id)
+                    d = float(v_dur.get() or 0.0)
+                    s.duration_s = 0.0 if (mv_ is not None and abs(d - mv_.timeout_s) < 1e-9) else d
+                if s.op == "sync":
+                    s.params = {"label": v_sync.get().strip() or "A", "timeout_s": float(s.params.get("timeout_s", 30.0))}
+                if v_type.get() == "timed":
+                    s.start_s = float(v_start.get() or 0.0)      # every step, actions included: the engine starts each at its start_s
             except ValueError as e:
                 self._error("Step", "bad number: %s" % e); return
             redraw(tv, i)
-        ttk.Button(fld, text="Apply to step", command=apply_fields).grid(row=0, column=6, padx=10)
+        ttk.Button(fld, text="Apply to step", command=apply_fields).grid(row=0, column=8, padx=10)
         def show_fields(tv):
             i = selected_index(tv)
             if i is None:
@@ -571,10 +628,16 @@ class TestPagesMixin:
             s = steps[i]
             v_node.set(str(s.node)); v_start.set("%.1f" % s.start_s); v_dur.set("%.1f" % s.duration_s if s.op == "dwell" else dur_of(s))
             is_action = s.op in self.ACTIONS
-            e_start.state(["!disabled"] if (v_type.get() == "timed" and not is_action) else ["disabled"])
-            e_dur.state(["!disabled"] if s.op == "dwell" else ["disabled"])
+            e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
+            e_dur.state(["!disabled"] if s.op in ("dwell", "move", "coupled_move") else ["disabled"])
             e_node.state(["disabled"] if v_type.get() == "parallel" else ["!disabled"])
-            lbl_hint.configure(text={"dwell": "a dwell always has a duration", "move": "a move's duration is its timeout (edit the move)"}.get(s.op, "actions have no start time or duration"))
+            v_sync.set(s.params.get("label", "A") if s.op == "sync" else v_sync.get())
+            e_sync.state(["!disabled"] if s.op == "sync" else ["disabled"])
+            e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
+            lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connect page unless the step names one), select every motor",
+                                     "dwell": "a dwell always has a duration", "move": "duration: how long a sine or sweep runs, or the timeout of a ramp/step; it overrides the move's own timeout for this step",
+                                     "sync": "parallel: a barrier every node with this label waits at; timed: a timestamped checkpoint",
+                                     "coupled_move": "runs the move on the node's coupled group with the skew guard; duration as for a move"}.get(s.op, "actions have no duration; in a timed test every step starts at its start time, so give actions their own"))
 
         # ---- parallel: one tab per actuator
         pr = ttk.Frame(lists); pr.pack(fill="x", pady=(6, 0))
@@ -648,6 +711,8 @@ class TestPagesMixin:
             errs = t.validate(self.moves)
             if errs:
                 self._error("Test", "\n".join(errs)); return
+            if t.test_id not in self.tests:                       # a new test: its id says what it is for
+                t.test_id = Test.next_id(self.tests, Test.id_prefix(steps, self.moves, self._context()))
             t.save(); self._refresh_tests(); self.log("test %s saved (%d steps, %s)" % (t.test_id, len(steps), t.type)); w.destroy()
         bot = ttk.Frame(w, padding=8); bot.pack(fill="x")
         ttk.Button(bot, text="Save test", style="BigGreen.TButton", command=save).pack(side="right")
@@ -655,12 +720,14 @@ class TestPagesMixin:
         rebuild_tabs()
 
     # ------------------------------------------------------------------ move definition (Move page)
-    MOVE_FIELDS = [("name", "Name", "str", 28), ("kind", "Kind", KINDS, 12), ("motor_type", "Motor", MOTOR_TYPES, 8),
+    MOVE_FIELDS = [("name", "Name", "str", 28), ("kind", "Type", KINDS, 12), ("motor_type", "Motor", MOTOR_TYPES, 8),
                    ("plus_limit", "+limit", "f", 7), ("minus_limit", "-limit", "f", 7), ("target", "Target", "f", 7), ("amplitude", "Amplitude", "f", 7),
+                   ("phase_s", "Phase s", "f", 7),
                    ("speed", "Speed", "f", 7), ("accel", "Accel", "f", 7), ("period_s", "Period s", "f", 7), ("kp", "Kp", "f", 7), ("kd", "Kd", "f", 7),
                    ("completion", "Completion", ("timed", "continuous"), 11), ("timeout_s", "Timeout s", "f", 7), ("tolerance", "Tolerance", "f", 7),
+                   ("max_tracking", "Max tracking", "f", 7),
                    ("ff_torque_nm", "FF torque N m", "f", 7), ("gravity_nm", "Gravity N m", "f", 7), ("gravity_zero_deg", "Gravity zero deg", "f", 7)]
-    FIELDS_PER_ROW = 15
+    FIELDS_PER_ROW = 15                     # Name .. Tolerance on the first row; FF torque, Gravity and Gravity zero on the second
 
     def _icon(self, name, dim=False):
         """Button icon; the dim variant is shown while the button is disabled (a plain ttk button
@@ -714,6 +781,7 @@ class TestPagesMixin:
         return f
 
     def _build_move_library(self, parent):
+        self.mv_strip = self._motor_strip(parent); self.mv_strip.pack(anchor="w", fill="x", pady=(0, 4))
         box = ttk.LabelFrame(parent, text="Move definition (saved as JSON in moves/; limits are +/- from the node center, degrees for rotary)", padding=6)
         box.pack(anchor="w", fill="x", pady=(0, 6))
         self.move_library_box = box
@@ -726,33 +794,70 @@ class TestPagesMixin:
         self.move_buttons = {}
         for icon, text, cmd, st in (("clear", "Clear", self._clear_move_fields, "TButton"),
                                     ("calc", "Calc", lambda: self._calculator(mv_from=self._move_from_fields), "TButton"),
-                                    ("check", "Check", self._check_move_fields, "TButton"), ("play", "Test", self._run_move_fields, "TButton"),
+                                    ("check", "Check", self._check_move_fields, "TButton"), ("play", "Test", self._run_move_fields, "Green.TButton"),
+                                    ("stop", "Stop", self._stop_move_fields, "Red.TButton"),
                                     ("save", "Save", self._save_move_fields, "Green.TButton"), ("cancel", "Cancel", self._load_move_fields, "TButton")):  # noqa
             fr = self._ibutton(row0, icon, text, cmd, st); fr.pack(side="left", padx=3)
             self.move_buttons[icon] = fr.winfo_children()[0]
         self.btn_find_home = ttk.Button(row0, text="Find Home", style="BigSel.TButton", command=self._find_center_now); self.btn_find_home.pack(side="left", padx=(16, 3))
         self.btn_go_home = ttk.Button(row0, text="Go Home", style="BigGreen.TButton", command=self._go_home_now, state="disabled"); self.btn_go_home.pack(side="left", padx=3)
+        self.btn_find_home_all = ttk.Button(row0, text="Find Home All", style="BigSel.TButton", command=lambda: self._home_all("find")); self.btn_find_home_all.pack(side="left", padx=(12, 3))
+        self.btn_go_home_all = ttk.Button(row0, text="Go Home All", style="BigGreen.TButton", command=lambda: self._home_all("go"), state="disabled"); self.btn_go_home_all.pack(side="left", padx=3)
         self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
         self.btn_move_delete.pack(side="left", padx=8)
+        self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.row_cfg_move = row0
+        self.btn_save_cfg_move.pack(side="left", padx=(16, 3))
+        self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_move.pack(side="left", padx=4)
+        # Find Home speeds for the active motor (stored per motor in the system configuration)
+        hrow = ttk.Frame(box); hrow.pack(anchor="w", fill="x", pady=(6, 0))
+        ttk.Label(hrow, text="Find Home speeds:").pack(side="left")
+        self.home_vars = {}
+        self.home_unit_labels = []
+        for key, label in (("fast", "fast"), ("slow", "slow approach"), ("slow_zone", "slow zone"), ("center", "return to center"), ("ff", "gravity ff"), ("search_force", "search force")):
+            ttk.Label(hrow, text=label).pack(side="left", padx=(10, 2))
+            v = tk.StringVar(); self.home_vars[key] = v
+            ttk.Entry(hrow, textvariable=v, width=7).pack(side="left")
+            ul = ttk.Label(hrow, text="", foreground="#777"); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
+            v.trace_add("write", lambda *a: self._home_fields_changed())
+        # the gravity feed-forward is part of the same per-motor set (key "ff") but lives in its own
+        # "Move parameters" section under the move definition (_build_move_params), because it is not a
+        # Find Home speed: it is applied on top of every command the motor gets
+        for key in ("ff", "gravity_nm", "gravity_zero_deg"):
+            v = tk.StringVar(value="0"); self.home_vars[key] = v
+            v.trace_add("write", lambda *a: self._home_fields_changed())
+        self._loading_home = False
         self._move_checked_ok = False
+        self._loading_grp = False                   # the group strip itself is built under the coupling bar (gui.py)
         grid = ttk.Frame(box); grid.pack(anchor="w", fill="x", pady=(6, 0))
         self.mv_vars = {}
         self.mv_unit_labels = {}
-        for i, (key, label, typ, width) in enumerate(self.MOVE_FIELDS):
+        self.mv_widgets = {}
+        shown = 0
+        for key, label, typ, width in self.MOVE_FIELDS:
+            v = tk.StringVar()
+            if key == "motor_type":                      # follows the motor tab; no widget
+                v.trace_add("write", lambda *a: self._move_fields_changed())
+                self.mv_vars[key] = v; self.mv_unit_labels[key] = ttk.Label(grid, text="")
+                continue
+            i = shown; shown += 1
             r, col = (i // self.FIELDS_PER_ROW) * 3, i % self.FIELDS_PER_ROW
             ttk.Label(grid, text=label).grid(row=r, column=col, sticky="w", padx=(0 if col == 0 else 6, 0), pady=(8 if r else 0, 0))
-            v = tk.StringVar()
             if isinstance(typ, tuple):
-                ttk.Combobox(grid, textvariable=v, values=typ, state="readonly", width=width).grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
+                w = ttk.Combobox(grid, textvariable=v, values=typ, state="readonly", width=width)
             else:
-                ttk.Entry(grid, textvariable=v, width=width).grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
+                w = ttk.Entry(grid, textvariable=v, width=width)
+            w.grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
+            self.mv_widgets[key] = w
             ul = ttk.Label(grid, text="", foreground="#777", font=("TkDefaultFont", 8))
             ul.grid(row=r + 2, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
             self.mv_unit_labels[key] = ul
             v.trace_add("write", lambda *a: self._move_fields_changed())
             self.mv_vars[key] = v
         self.mv_vars["motor_type"].trace_add("write", lambda *a: self._update_move_units())
-        self.mv_type_widget = next((w for w in grid.winfo_children() if isinstance(w, ttk.Combobox) and str(w.cget("textvariable")) == str(self.mv_vars["motor_type"])), None)
+        self.mv_vars["kind"].trace_add("write", lambda *a: self._on_move_kind_changed())
+        self.mv_vars["kind"].trace_add("write", lambda *a: self._update_phase_state())
+        self.mv_type_widget = None
         self._update_move_units()
         rb = ttk.LabelFrame(box, text="Check result", padding=4); rb.pack(anchor="w", fill="x", pady=(6, 2))
         self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg="#fbfbfb")
@@ -775,23 +880,33 @@ class TestPagesMixin:
         """Unit captions under the fields follow the motor type: degrees for rotary, mm for linear."""
         u = self.units_linear if self.mv_vars["motor_type"].get() == "linear" else self.units
         units = {"name": "", "kind": "", "motor_type": "", "plus_limit": u + " from ctr", "minus_limit": u + " from ctr", "target": u + " from ctr",
-                 "amplitude": u, "speed": u + "/s", "accel": u + "/s\u00b2", "period_s": "s", "kp": "N m/rad", "kd": "N m s/rad",
+                 "amplitude": u, "speed": u + "/s", "accel": u + "/s\u00b2", "period_s": "s", "phase_s": "s (followers lag)", "max_tracking": u + " (sine lag; 0 = report only)", "kp": "N m/rad", "kd": "N m s/rad",
                  "completion": "", "timeout_s": "s", "tolerance": u, "ff_torque_nm": "N m" if u in ("deg", "rad") else "N", "gravity_nm": "N m (m g r)" if u in ("deg", "rad") else "N", "gravity_zero_deg": u + " from ctr" if u in ("deg", "rad") else "-"}
         for key, lbl in self.mv_unit_labels.items():
             lbl.configure(text=units.get(key, ""))
 
+    def _alive(self) -> bool:
+        """False once the window is gone; callbacks scheduled from worker threads check this."""
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
     def _refresh_moves(self):
         self.moves = Move.load_all()
+        if not self._alive():
+            return
         vals = ["%s  %s  [%s]" % (m.move_id, m.name, m.kind) for m in self.moves.values()]
         self.cmb_moves["values"] = vals
-        c = self.runner.nodes.get(1) if hasattr(self, "runner") else None
-        if c and c.center_rad is not None and self.runner._cal_valid(1):
+        n = self._an()
+        c = self.runner.nodes.get(n) if hasattr(self, "runner") else None
+        if c and c.center_rad is not None and self.runner._cal_valid(n):
             k, u = (1000.0, "mm") if self._linear() else (180.0 / math.pi, "deg")
-            self.lbl_center.configure(text="node 1 center %.2f %s (abs), stops %.2f / %.2f %s, travel %.2f %s" % (c.center_rad * k, u, c.stop_neg_rad * k, c.stop_pos_rad * k, u, c.travel_rad * k, u))
+            self.lbl_center.configure(text="%s center %.2f %s (abs), stops %.2f / %.2f %s, travel %.2f %s" % (self._active_label(), c.center_rad * k, u, c.stop_neg_rad * k, c.stop_pos_rad * k, u, c.travel_rad * k, u))
         elif c and c.center_rad is not None:
             self.lbl_center.configure(text="stored center is for a %s actuator - press Find Home on this %s node" % (c.motor_type, getattr(self.master_, "motor_type", "?")))
         else:
-            self.lbl_center.configure(text="node 1 center not found yet - press Find Home before ramps, sweeps or Go Home")
+            self.lbl_center.configure(text="%s center not found yet - press Find Home before ramps, sweeps or Go Home" % self._active_label())
 
     def _selected_move(self):
         s = self.v_move_sel.get()
@@ -806,16 +921,23 @@ class TestPagesMixin:
         return 1.0 if self.units == "deg" else 180.0 / math.pi           # rad -> deg
 
     def _move_from_fields(self) -> Move:
-        mv = Move(getattr(self, "_edit_move_id", None) or Move.next_id(self.moves), "")
+        mv = Move(getattr(self, "_edit_move_id", None) or Move.next_id(self.moves, "linear" if self._linear() else "rotary", self._context()), "")
         for key, label, typ, width in self.MOVE_FIELDS:
             val = self.mv_vars[key].get()
             setattr(mv, key, float(val) if typ == "f" else val)
         mv.units = "deg" if mv.motor_type == "rotary" else "mm"
+        mv.node = int(getattr(self, "active_node", 1) or 1)
         k = self._file_k(mv.motor_type)
         for key in self.DIST_FIELDS:
             setattr(mv, key, getattr(mv, key) * k)
         if mv.motor_type == "rotary":
             mv.gravity_zero_deg *= k
+        # Gravity / Gravity zero come from the Move parameters (the motor's model), never typed per move
+        gm = self._gravity_model(self._active_cfg() if hasattr(self, "_active_cfg") else None)
+        if mv.motor_type == "rotary":
+            mv.gravity_nm, mv.gravity_zero_deg = gm["gravity_nm"], gm["gravity_zero_deg"] * k
+        else:
+            mv.gravity_nm, mv.gravity_zero_deg = 0.0, 0.0
         return mv
 
     def _fields_from_move(self, mv: Move):
@@ -831,6 +953,7 @@ class TestPagesMixin:
         finally:
             self._loading_fields = False
         self.lbl_move_id.configure(text="id: %s" % mv.move_id)
+        self._apply_type_fields()
         if self.master_ and getattr(self.master_, "motor_type", None) and mv.motor_type != self.master_.motor_type:
             self.log("move %s is a %s move; this node is %s" % (mv.move_id, mv.motor_type, self.master_.motor_type))
         self._lock_move_type()
@@ -840,16 +963,16 @@ class TestPagesMixin:
         self._update_delete_state()
 
     def _lock_move_type(self):
-        """With a node selected, the move definition's motor type is the node's and cannot be changed;
-        a saved move of the other type is shown but will not check or run on this node."""
-        w = getattr(self, "mv_type_widget", None)
-        if w is None:
+        """The move definition's motor type is the active motor's (there is no control for it); a
+        saved move of the other type is shown, with a note, but will not check or run on this motor."""
+        if not hasattr(self, "mv_vars"):
             return
         if self.master_ and getattr(self.master_, "motor_type", None):
-            self.mv_vars["motor_type"].set(self.master_.motor_type)
-            w.state(["disabled"])
-        else:
-            w.state(["!disabled", "readonly"])
+            if self.mv_vars["motor_type"].get() != self.master_.motor_type and not self._editing_saved():
+                self._fields_from_move(self._new_move_defaults())       # an unsaved move takes the motor's defaults
+                return
+            if not self._editing_saved():
+                self.mv_vars["motor_type"].set(self.master_.motor_type)
 
     def _update_delete_state(self):
         import os
@@ -862,14 +985,308 @@ class TestPagesMixin:
         if mv:
             self._fields_from_move(mv)
 
+    def _new_move_defaults(self, use_cfg=True) -> Move:
+        """A fresh move for the connected actuator: limits at half the specified travel minus a margin
+        (10 deg rotary, 3 mm linear), gains and speeds suited to the type; with use_cfg the motor's
+        stored settings for the kind (from the system configuration) replace those defaults."""
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        sp = getattr(self.master_, "spec", None) if self.master_ else None
+        if sp is None:
+            from .motion import spec_for
+            sp = spec_for("", mt)
+        lin = mt == "linear"
+        half = (sp.half_travel * 1000.0 - 3.0) if lin else (math.degrees(sp.half_travel) - 10.0)
+        half = max(1.0, round(half, 1))
+        mv = Move(Move.next_id(self.moves, mt, self._context()), "new move", motor_type=mt, units="mm" if lin else "deg",
+                  plus_limit=half, minus_limit=half, speed=20.0 if lin else 4.5, accel=100.0 if lin else 10.0,
+                  kp=(self._motor_gains(self._active_cfg()) or default_gains("linear" if lin else "rotary"))["kp"],
+                  kd=(self._motor_gains(self._active_cfg()) or default_gains("linear" if lin else "rotary"))["kd"], node=int(getattr(self, "active_node", 1) or 1))
+        mc = self._active_cfg() if (use_cfg and hasattr(self, "_active_cfg")) else None
+        st = mc.moves.get(mv.kind) if (mc and mc.type == mt) else None
+        if st:
+            for key, val in st.items():
+                if hasattr(mv, key) and key not in ("kp", "kd"):      # the motion fields; the gains are the motor's saved pair
+                    setattr(mv, key, val)
+        g = self._motor_gains(mc) if mc is not None else {}
+        if g:
+            mv.kp, mv.kd = g["kp"], g["kd"]
+        return mv
+
+    def _system_setup_from_test(self, params):
+        """The `system` test step, run from the engine thread: on the Tk thread connect every ticked
+        interface (params["interfaces"] ticks those first), load params["config"] from systems/,
+        and select every motor. Returns (ok, detail) once the motors are running, or on failure."""
+        done = threading.Event(); out = {"ok": False, "detail": ""}
+        def finish(ok, detail):
+            out["ok"], out["detail"] = ok, detail; done.set()
+        def stage_select():
+            try:
+                cfg = params.get("config") or ""
+                if cfg:
+                    import os
+                    from .syscfg import SYSCFG_DIR
+                    if not self._try_load_syscfg(os.path.join(SYSCFG_DIR, cfg), quiet=True):
+                        finish(False, "system configuration %s was not accepted (see the log)" % cfg); return
+                for i, r in enumerate(self.select_rows):          # every Axon ticked
+                    r["on"] = bool(r["slave"].is_axon)
+                    try:
+                        vals = list(self.tree_nodes.item(str(i), "values")); vals[0] = "\u2611" if r["on"] else "\u2610"; self.tree_nodes.item(str(i), values=vals)
+                    except Exception:
+                        pass
+                self._select()
+                if not self.motors or any(not mo["master"].running for mo in self.motors):
+                    finish(False, "select did not start every motor (see the log)"); return
+                finish(True, "%d bus(es), %d motor(s) running%s: %s" % (len(self.buses), len(self.motors), (" with " + cfg) if cfg else "",
+                       ", ".join(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"] for mo in self.motors)))
+            except Exception as e:
+                finish(False, "system step failed: %s" % e)
+        def poll_connect(t0):
+            txt = self.lbl_connect.cget("text")
+            if txt.startswith("connected"):
+                stage_select(); return
+            if txt.startswith(("failed", "timed out")) or time.monotonic() - t0 > 60:
+                finish(False, "connect %s" % txt); return
+            self.after(100, poll_connect, t0)
+        def start():
+            try:
+                for n in params.get("interfaces") or []:
+                    if n in self.if_vars:
+                        self.if_vars[n].set(True)
+                if self.motors and all(mo["master"].running for mo in self.motors) and not params.get("reconnect"):
+                    stage_select(); return                      # already connected and selected: just (re)load the configuration
+                self._open()
+                if not self.buses:
+                    finish(False, "no interface is ticked on the Connect page; tick them or give params.interfaces"); return
+                poll_connect(time.monotonic())
+            except Exception as e:
+                finish(False, "system step failed: %s" % e)
+        self.after(0, start)
+        done.wait(120.0)
+        return out["ok"], out["detail"] or "system step timed out"
+
+    def _context(self) -> str:
+        """B / A / R from the loaded system configuration's name (bench*, arm, arm_rcm); B when none is loaded."""
+        from .motion import context_of_config
+        return context_of_config(getattr(self.syscfg, "path", "") or "")
+
+    def _node_params(self, node):
+        """A test step's base params for a node: the motor's saved home set (speeds, gravity ff) and its
+        saved mode-5 gains, so enable / find_center / home / hold steps run exactly as the Move page buttons do."""
+        from .syscfg import home_params
+        mo = next((x for x in self.motors if x["node"] == int(node)), None)
+        if mo is None:
+            return {}
+        p = home_params(mo["master"].motor_type, mo["cfg"].home if mo.get("cfg") else None)
+        p.update(self._motor_gains(mo.get("cfg")))
+        return p
+
+    def _group_of_node(self, node):
+        """(member nodes with the leader first, skew SI, {node: (delta SI, phase s)}) of the coupled
+        group that holds this node; ([], 0, {}) when none."""
+        mo = next((x for x in self.motors if x["node"] == int(node)), None)
+        mc = mo.get("cfg") if mo else None
+        if not mc or not mc.group or not self.coupling_on():
+            return [], 0.0, {}
+        idxs = [i for i in self.syscfg.group_members(mc.group) if i < len(self.motors)]
+        members = [self.motors[i]["node"] for i in idxs]
+        k = 1000.0 if mc.type == "linear" else 180.0 / math.pi
+        skew = self.syscfg.group_skew(mc.group) / k
+        offsets = {}
+        for i in idxs[1:]:
+            off = self.syscfg.member_offset(mc.group, self.motors[i]["cfg"].id)
+            offsets[self.motors[i]["node"]] = (off["delta"] / k, off["phase_s"])
+        return members, skew, offsets
+
+    def _editing_saved(self) -> bool:
+        """True while a move that exists on disk is loaded in the fields (a new, unsaved move is not)."""
+        mid = getattr(self, "_edit_move_id", None)
+        return mid is not None and mid in getattr(self, "moves", {})
+
+    # ---- coupled group settings on the Move page ----
+    def _group_info(self):
+        """(group, leader index, member indexes) for the active motor, or (None, None, []) when
+        it is not in a coupled group."""
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if not mc or not mc.group or not self.motors or not self.coupling_on():
+            return None, None, []
+        idx = [i for i in self.syscfg.group_members(mc.group) if i < len(self.motors)]
+        if len(idx) < 2:
+            return None, None, []
+        return mc.group, idx[0], idx
+
+    def _group_offsets_si(self, mv=None):
+        """{node: (delta_si, phase_s)} for the followers of the active motor's group. A move's own
+        Phase (sine, sweep) replaces the group's configured phase when it is non-zero."""
+        g, lead, idx = self._group_info()
+        out = {}
+        if g is None:
+            return out
+        mv_phase = float(getattr(mv, "phase_s", 0.0) or 0.0) if mv is not None and getattr(mv, "kind", "") in ("sine", "sweep") else 0.0
+        for i in idx[1:]:
+            mc = self.motors[i]["cfg"]; off = self.syscfg.member_offset(g, mc.id)
+            k = 1000.0 if mc.type == "linear" else 180.0 / math.pi
+            out[self.motors[i]["node"]] = (off["delta"] / k, mv_phase if mv_phase > 0 else off["phase_s"])
+        return out
+
+    def _update_phase_state(self):
+        """The Phase field is live only for a sine or sweep on a coupled motor; greyed otherwise."""
+        w = getattr(self, "mv_widgets", {}).get("phase_s")
+        if w is None:
+            return
+        g, lead, idx = self._group_info()
+        live = g is not None and self.mv_vars["kind"].get() in ("sine", "sweep")
+        w.state(["!disabled"] if live else ["disabled"])
+        ul = self.mv_unit_labels.get("phase_s")
+        if ul is not None:
+            ul.configure(text="s (followers lag)" if live else ("s (sine/sweep only)" if g is not None else "s (coupled only)"))
+
+    def _load_group_strip(self):
+        """Show the group's skew limit and each follower's delta and phase; hide when not coupled."""
+        self._update_phase_state()
+        if not hasattr(self, "grp_box"):
+            return
+        for w in self.grp_rows.winfo_children():
+            w.destroy()
+        g, lead, idx = self._group_info()
+        if g is None:
+            self.grp_box.pack_forget(); return
+        self._loading_grp = True
+        try:
+            lead_cfg = self.motors[lead]["cfg"]; unit = "mm" if lead_cfg.type == "linear" else "deg"
+            self.grp_box.configure(text="Coupled group %s settings - leader %s; the followers hold their delta and lag the leader by their phase" % (g, lead_cfg.label()))
+            r0 = ttk.Frame(self.grp_rows); r0.pack(anchor="w", fill="x")
+            ttk.Label(r0, text="Skew limit (unintended difference that disables the group)").pack(side="left")
+            self.var_grp_skew = tk.StringVar(value="%g" % self.syscfg.group_skew(g))
+            ttk.Entry(r0, textvariable=self.var_grp_skew, width=7).pack(side="left", padx=(6, 2))
+            ttk.Label(r0, text=unit, foreground="#777").pack(side="left")
+            self.var_grp_skew.trace_add("write", lambda *a: self._group_strip_changed())
+            self.grp_vars = {}
+            for i in idx[1:]:
+                mc = self.motors[i]["cfg"]; off = self.syscfg.member_offset(g, mc.id)
+                r = ttk.Frame(self.grp_rows); r.pack(anchor="w", fill="x", pady=(3, 0))
+                ttk.Label(r, text="%s:" % mc.label(), width=14).pack(side="left")
+                ttk.Label(r, text="position delta").pack(side="left")
+                vd = tk.StringVar(value="%g" % off["delta"]); ttk.Entry(r, textvariable=vd, width=8).pack(side="left", padx=(4, 2))
+                ttk.Label(r, text="%s ahead of the leader (from each center)" % unit, foreground="#777").pack(side="left")
+                ttk.Label(r, text="time delta / phase").pack(side="left", padx=(14, 0))
+                vp = tk.StringVar(value="%g" % off["phase_s"]); ttk.Entry(r, textvariable=vp, width=7).pack(side="left", padx=(4, 2))
+                ttk.Label(r, text="s behind the leader (sine, sweep, ramps)", foreground="#777").pack(side="left")
+                self.grp_vars[mc.id] = (vd, vp)
+                vd.trace_add("write", lambda *a: self._group_strip_changed()); vp.trace_add("write", lambda *a: self._group_strip_changed())
+            ttk.Label(self.grp_rows, text="Kept by Save System Config", foreground="#777", font=("TkDefaultFont", 8)).pack(anchor="w", pady=(3, 0))
+        finally:
+            self._loading_grp = False
+        if not self.grp_box.winfo_ismapped():
+            self.grp_box.pack(anchor="w", fill="x", pady=(0, 6), after=self.chk_coupled)
+
+    def _group_strip_changed(self):
+        if getattr(self, "_loading_grp", False):
+            return
+        g, lead, idx = self._group_info()
+        if g is None:
+            return
+        try:
+            sk = float(self.var_grp_skew.get())
+            if sk > 0 and self.syscfg.couplings.get(g, {}).get("skew") != sk:
+                self.syscfg.couplings.setdefault(g, {})["skew"] = sk; self._set_cfg_dirty()
+                if hasattr(self, "var_skew") and not getattr(self, "_loading_skew", False):
+                    self._load_skew_fields()
+        except ValueError:
+            pass
+        for mid, (vd, vp) in getattr(self, "grp_vars", {}).items():
+            try:
+                d, ph = float(vd.get() or 0.0), float(vp.get() or 0.0)
+            except ValueError:
+                continue
+            cur = self.syscfg.member_offset(g, mid)
+            if cur["delta"] != d or cur["phase_s"] != ph:
+                self.syscfg.set_member_offset(g, mid, d, ph); self._set_cfg_dirty()
+
+    def _an(self) -> int:
+        """The active motor's node number (1 when a single motor is selected the old way)."""
+        return int(getattr(self, "active_node", 1) or 1)
+
+    def _refresh_node_choices(self):
+        """The editor's node numbers, named: 1 = MR_001 shoulder, 2 = ML_002 ..."""
+        if not hasattr(self, "lbl_node_map"):
+            return
+        if self.motors:
+            txt = "nodes: " + "   ".join("%d = %s (%s)" % (mo["node"], mo["cfg"].label() if mo.get("cfg") else "?", mo["master"].motor_type) for mo in self.motors)
+        else:
+            txt = "nodes: 1 = the selected motor (select motors on page 2 to name them)"
+        self.lbl_node_map.configure(text=txt)
+
+    def _stash_active_move(self, check=False):
+        """Keep the Move page fields as the active motor's settings for the current kind (file units).
+        With check=True the values are validated first and the failures are returned (nothing stored)."""
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None or not hasattr(self, "mv_vars"):
+            return []
+        if not check and self._editing_saved():
+            return []                    # a saved move being edited is not the motor's default setting
+        try:
+            mv = self._move_from_fields()
+        except ValueError as e:
+            return ["bad number: %s" % e] if check else []
+        if mv.motor_type != mc.type:
+            # the form still shows another type's numbers (build-time defaults, or a move of the other type):
+            # never store them under this motor
+            return ["the move is for a %s actuator; %s is %s" % (mv.motor_type, mc.label(), mc.type)] if check else []
+        if check:
+            errs = list(mv.validate())
+            est = estimate(mv, self._actuator_model())
+            errs += ["%s %s: %s vs limit %s" % (c.cid, c.name, c.value, c.limit) for c in est.checks if not c.passed]
+            if errs:
+                return errs
+        from .syscfg import MOVE_SETTING_KEYS
+        st = {k: getattr(mv, k) for k in MOVE_SETTING_KEYS}
+        if mc.moves.get(mv.kind) != st:
+            mc.moves[mv.kind] = st; self._set_cfg_dirty()
+        return []
+
+    def _load_motor_move_settings(self):
+        """Move page fields <- the active motor's stored settings for the current kind (or its defaults),
+        unless a saved move is being edited."""
+        if not hasattr(self, "mv_vars"):
+            return
+        if self._editing_saved():
+            self._load_home_fields(); return
+        self._fields_from_move(self._new_move_defaults())
+        self.lbl_move_id.configure(text="id: %s (new)" % Move.next_id(self.moves))
+        self._load_home_fields()
+        self._set_cfg_dirty(self.syscfg.dirty)
+
+    def _on_move_kind_changed(self):
+        if getattr(self, "_loading_fields", False) or self._editing_saved():
+            return
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None:
+            return
+        kind = self.mv_vars["kind"].get()
+        st = mc.moves.get(kind)
+        if not st:
+            return
+        self._loading_fields = True
+        try:
+            k = self._file_k(mc.type)
+            for key, val in st.items():
+                if key in self.mv_vars and key not in ("kp", "kd"):
+                    v = val / k if (key in self.DIST_FIELDS or (key == "gravity_zero_deg" and mc.type == "rotary")) and isinstance(val, (int, float)) else val
+                    self.mv_vars[key].set(("%g" % v) if isinstance(v, float) else str(v))
+            g = self._motor_gains(mc)                                 # Kp/Kd for a move default come from the motor's saved mode-5 pair
+            if g:
+                for key in ("kp", "kd"):
+                    if key in self.mv_vars:
+                        self.mv_vars[key].set("%g" % g[key])
+        finally:
+            self._loading_fields = False
+
     def _clear_move_fields(self):
+        """Clear: the type's own defaults, not the stored settings (so a stored setting can be reset;
+        Save System Config then keeps the reset)."""
         self.v_move_sel.set("")
         self._edit_move_id = None
-        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
-        self._fields_from_move(Move(Move.next_id(self.moves), "new move", motor_type=mt, units="mm" if mt == "linear" else "deg",
-                                    plus_limit=40.0 if mt == "linear" else 90.0, minus_limit=40.0 if mt == "linear" else 90.0,
-                                    speed=20.0 if mt == "linear" else 4.5, accel=100.0 if mt == "linear" else 10.0,
-                                    kp=20000.0 if mt == "linear" else 150.0, kd=300.0 if mt == "linear" else 1.25))
+        self._fields_from_move(self._new_move_defaults(use_cfg=False))
         self.lbl_move_id.configure(text="id: %s (new)" % Move.next_id(self.moves))
 
     def _set_check_text(self, lines):
@@ -890,6 +1307,8 @@ class TestPagesMixin:
         if hasattr(self, "move_buttons"):
             self._set_move_button("save", False); self._set_move_button("play", False)
             self._set_check_text([("fields changed - press Check before Test or Save", "info")])
+        if hasattr(self, "_set_cfg_dirty") and self.motors:
+            self._set_cfg_dirty()
 
     def _check_move_fields(self, quiet=False):
         try:
@@ -899,8 +1318,10 @@ class TestPagesMixin:
         errs = mv.validate()
         est = estimate(mv, self._actuator_model())
         self.tree_checks.delete(*self.tree_checks.get_children())
+        g, lead, gidx = self._group_info()
+        who = (" [%s]" % self._active_label()) if g else ""
         for c in est.checks:
-            self.tree_checks.insert("", "end", values=(c.cid, c.name, c.description, c.value, c.limit, "PASS" if c.passed else "FAIL"), tags=("pass" if c.passed else "fail",))
+            self.tree_checks.insert("", "end", values=(c.cid, c.name + who, c.description, c.value, c.limit, "PASS" if c.passed else "FAIL"), tags=("pass" if c.passed else "fail",))
         for i, e in enumerate(errs):
             self.tree_checks.insert("", "end", values=("E-%d" % (i + 1), "Definition", e, "", "", "FAIL"), tags=("fail",))
         # line 1: parameter limits (C-8 .. C-13 and definition errors); line 2: calculated quantities (C-1 .. C-7)
@@ -909,6 +1330,22 @@ class TestPagesMixin:
         calc_fail = [c for c in est.checks if c.cid not in limit_ids and not c.passed]
         all_ok = not errs and not lim_fail and not calc_fail
         lines = []
+        # a coupled group: the same move is checked against every other member's limits and spec
+        if g:
+            for i in gidx:
+                mo = self.motors[i]
+                if mo["master"] is self.master_:
+                    continue
+                est_m = estimate(mv, self._actuator_model(mo["master"]))
+                fails = [c for c in est_m.checks if not c.passed]
+                lab = mo["cfg"].label()
+                for c in est_m.checks:
+                    self.tree_checks.insert("", "end", values=(c.cid, "%s [%s]" % (c.name, lab), c.description, c.value, c.limit, "PASS" if c.passed else "FAIL"), tags=("pass" if c.passed else "fail",))
+                if fails:
+                    all_ok = False
+                    lines.append(("GROUP %s (%s): FAIL - " % (g, lab) + "; ".join("%s %s (%s vs %s)" % (c.cid, c.name, c.value, c.limit) for c in fails), "fail"))
+                else:
+                    lines.append(("GROUP %s (%s): PASS - the move is within this member's limits and travel" % (g, lab), "pass"))
         if errs:
             lines.append(("DEFINITION: FAIL - " + "; ".join(errs), "fail"))
         if lim_fail:
@@ -924,27 +1361,33 @@ class TestPagesMixin:
         self._set_check_text(lines)
         if self.master_ and mv.motor_type != self.master_.motor_type:
             all_ok = False
-            self.lbl_check.configure(text=self.lbl_check.cget("text") + "\nMOVE: for a %s actuator; the connected node is %s - change 'motor type' or select the other node" % (mv.motor_type, self.master_.motor_type))
+            lines.append(("MOVE: for a %s actuator; the connected node is %s - change 'motor type' or select the other node" % (mv.motor_type, self.master_.motor_type), "fail"))
+            self._set_check_text(lines)
         self._move_checked_ok = all_ok
         self._set_move_button("save", all_ok); self._set_move_button("play", all_ok)
         return mv if all_ok else None
 
-    def _actuator_model(self) -> ActuatorModel:
-        mt = getattr(self.master_, "motor_type", None) or self.mv_vars["motor_type"].get() if hasattr(self, "mv_vars") else "rotary"
-        model = ActuatorModel.for_type(mt)
+    def _actuator_model(self, master=None) -> ActuatorModel:
+        master = master or self.master_
+        mt = getattr(master, "motor_type", None) or self.mv_vars["motor_type"].get() if hasattr(self, "mv_vars") else "rotary"
+        sp = getattr(master, "spec", None) if master else None
+        if sp is None:
+            from .motion import spec_for
+            sp = spec_for("", mt)
+        model = ActuatorModel.from_spec(sp)
         try:   # Limits page entries (SI), even before a connection
             lv = self._limits_si()
             model.max_current_a, model.max_spring_nm, model.max_velocity_radps = lv["max_motor_current_a"], lv["max_spring_nm"], lv["max_velocity_radps"]
             model.max_effort_nm, model.max_kp, model.max_kd, model.position_window_rad = lv["max_effort_nm"], lv["max_kp"], lv["max_kd"], lv["position_window_rad"]
         except Exception:
             pass
-        if self.master_:
-            if self.master_.motor_type != "linear":
-                model.gear_ratio = self.master_.gear_ratio
-            L = self.master_.limits
+        if master:
+            if master.motor_type != "linear":
+                model.gear_ratio = master.gear_ratio
+            L = master.limits
             model.max_current_a, model.max_spring_nm, model.max_velocity_radps, model.max_effort_nm = L.max_motor_current_a, L.max_spring_nm, L.max_velocity_radps, L.max_effort_nm
             model.max_kp, model.max_kd, model.position_window_rad = L.max_kp, L.max_kd, L.position_window_rad
-            vb = self.master_.telemetry.get("slow:bus_voltage__fxp_v")
+            vb = master.telemetry.get("slow:bus_voltage__fxp_v")
             if vb and 10.0 < float(vb) < 100.0:
                 model.bus_voltage_v = float(vb)
         return model
@@ -973,55 +1416,402 @@ class TestPagesMixin:
             self._error("Test move", "Connect, select and enable the drive first"); return
         self.move_gen = None
         ab = threading.Event(); self._move_abort = ab
-        self.log("testing move %s '%s'" % (mv.move_id, mv.name))
+        g, lead, gidx = self._group_info()
+        if g:
+            from dataclasses import replace
+            members = [self.motors[i]["node"] for i in gidx]
+            lead_cfg = self.motors[lead]["cfg"]
+            skew_si = self.syscfg.group_skew(g) / (1000.0 if lead_cfg.type == "linear" else 180.0 / math.pi)
+            offsets = self._group_offsets_si(mv)
+            mv = replace(mv, node=members[0])
+            self.log("testing move %s '%s' on coupled group %s (leader %s, %d member(s))" % (mv.move_id, mv.name, g, lead_cfg.label(), len(members)))
+        else:
+            self.log("testing move %s '%s'" % (mv.move_id, mv.name))
         def work():
             try:
-                ok, detail = self.runner.run_move(mv, ab)
+                if g:
+                    ok, detail = self.runner.run_coupled_move(mv, members, skew_si, ab, offsets)
+                else:
+                    ok, detail = self.runner.run_move(mv, ab)
             except Exception as e:                     # a runner fault is a failed move, never a dead thread
                 ok, detail = False, "move raised %s: %s" % (type(e).__name__, e)
             self.after(0, lambda: self.log("move %s %s: %s" % (mv.move_id, "PASS" if ok else "FAIL", detail)))
         threading.Thread(target=work, daemon=True).start()
 
+    def _stop_move_fields(self):
+        """Stop: abort whatever the Move page started on the active motor (a Test of the move
+        fields, Find Home, Go Home, a generated move or a sweep) and hold the motor where it is.
+        The drive stays enabled; this is a motion stop, not a disable (that is E-STOP / Disable)."""
+        ab = getattr(self, "_move_abort", None)
+        was_running = bool(ab is not None and not ab.is_set())
+        if ab is not None:
+            ab.set()
+        self.move_gen = None
+        if self.master_ and self.master_.running:
+            self.master_.sweep_active = False
+            self._stop_others()
+            self._hold_here()
+            self.log("Stop (%s): %s; holding at %.2f %s" % (self._active_label(),
+                     "move aborted" if was_running else "no move was running",
+                     self.u_pos(self.master_.position() or 0.0), self.master_.pos_unit))
+        else:
+            self.log("Stop: no enabled drive on the active tab")
+
     def _find_center_now(self):
+        g, lead, gidx = self._group_info()
+        if g:
+            self._home_all("find", only=[self.motors[i] for i in gidx], why="coupled group %s" % g); return
         if not self.master_ or not self.master_.running:
             self._error("Find Home", "Connect and enable the drive first"); return
         if not (self.master_.status_word & D.SW_OPERATION_ENABLED):
             self._error("Find Home", "Enable the drive first"); return
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
+        self._homing = True
         self.btn_find_home.state(["disabled"]); self.btn_go_home.state(["disabled"])
-        self.log("Find Home: searching for both end stops ...")
+        self.log("Find Home (%s): searching for both end stops ..." % self._active_label())
+        self._set_check_text([("Find Home (%s): starting" % self._active_label(), "info")])
+        self._poll_runner_progress("Find Home")
         def work():
-            ok, detail = self.runner.find_center(1, ({"fast": 30.0, "slow": 5.0, "slow_zone": 3.0} if self._linear() else {}), ab)
+            if not self._wait_enabled(self.master_):
+                ok, detail = False, "drive is not enabled (enable sequence did not finish)"
+            else:
+                ok, detail = self.runner.find_center(self._an(), self._home_params(), ab)
             def done():
+                self._homing = False; self.runner.progress_map.clear()
                 self.log("Find Home %s: %s" % ("PASS" if ok else "FAIL", detail))
+                self._set_check_text([("Find Home (%s): %s - %s" % (self._active_label(), "PASS" if ok else "FAIL", detail), "pass" if ok else "fail")])
                 if not ok:
                     self.log("Find Home failed: the drive has been disabled; enable it again before the next move")
+                    self._error("Find Home", detail + "\n\nThe drive has been disabled.")
                 self._refresh_moves(); self._update_home_buttons()
             self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
+    def _build_move_params(self, parent):
+        """Per-motor gravity model, kept by Save System Config and applied on top of every command the
+        motor gets (hold on enable, Find Home, Go Home, jog, generated and runner moves, manual targets):
+          linear  - Gravity feed-forward (N): the constant load on the screw at center
+          rotary  - Gravity (N m) and Gravity zero (deg): a hanging load, torque = Gravity x sin(angle - zero)
+        The move definition's Gravity fields mirror these (read-only) so Check sees the same model."""
+        ttk.Label(parent, text="Move parameters (this motor)", style="Big.TLabel").pack(anchor="w", pady=(4, 0))
+        box = ttk.LabelFrame(parent, text="Kept by Save System Config", padding=6)
+        box.pack(anchor="w", fill="x", pady=(0, 6))
+        self.move_params_box = box
+        self.param_entries = {}
+        row = ttk.Frame(box); row.pack(anchor="w", fill="x")
+        ttk.Label(row, text="Linear Gravity Feed-forward:").pack(side="left")
+        e = ttk.Entry(row, textvariable=self.home_vars["ff"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["ff"] = e
+        ul = ttk.Label(row, text="", foreground="#777"); ul.pack(side="left"); self.home_unit_labels.append(("ff", ul))
+        ttk.Label(row, text="Rotational Gravity Torque (horizontal position):").pack(side="left", padx=(24, 0))
+        e = ttk.Entry(row, textvariable=self.home_vars["gravity_nm"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_nm"] = e
+        ttk.Label(row, text="N m", foreground="#777").pack(side="left")
+        ttk.Label(row, text="Rotational Gravity Angle (horizontal):").pack(side="left", padx=(16, 0))
+        e = ttk.Entry(row, textvariable=self.home_vars["gravity_zero_deg"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_zero_deg"] = e
+        ttk.Label(row, text="deg from ctr", foreground="#777").pack(side="left")
+        self.btn_save_cfg_params = ttk.Button(row, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.row_cfg_params = row
+        self.btn_save_cfg_params.pack(side="left", padx=(24, 3))
+        self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_params.pack(side="left", padx=4)
+
+    def _apply_type_fields(self):
+        """Grey the fields that do not apply to the active motor's type, and mirror the gravity model into the
+        move definition's (read-only) Gravity fields."""
+        lin = self._linear() if hasattr(self, "_linear") else (getattr(self.master_, "motor_type", "rotary") == "linear")
+        if hasattr(self, "param_entries"):
+            self.param_entries["ff"].configure(state="normal" if lin else "disabled")
+            for k in ("gravity_nm", "gravity_zero_deg"):
+                self.param_entries[k].configure(state="disabled" if lin else "normal")
+        if hasattr(self, "mv_widgets"):
+            for k in ("gravity_nm", "gravity_zero_deg"):
+                w = self.mv_widgets.get(k)
+                if w is not None:
+                    w.configure(state="disabled" if lin else "readonly")
+            self._mirror_gravity_into_move()
+
+    def _mirror_gravity_into_move(self):
+        """The move definition's Gravity / Gravity zero show the motor's parameters (0 for a linear motor)."""
+        if not hasattr(self, "mv_vars") or not hasattr(self, "home_vars") or "gravity_nm" not in self.home_vars:
+            return
+        lin = self._linear() if hasattr(self, "_linear") else False
+        was = getattr(self, "_loading_fields", False)
+        self._loading_fields = True
+        try:
+            for k in ("gravity_nm", "gravity_zero_deg"):
+                val = "0" if lin else (self.home_vars[k].get() or "0")
+                if self.mv_vars[k].get() != val:
+                    self.mv_vars[k].set(val)
+        finally:
+            self._loading_fields = was
+
+    def _gravity_model(self, mc):
+        """{'ff', 'gravity_nm', 'gravity_zero_deg'} from a motor's stored home set."""
+        h = (mc.home if mc is not None else None) or {}
+        out = {}
+        for k in ("ff", "gravity_nm", "gravity_zero_deg"):
+            try:
+                out[k] = float(h.get(k, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                out[k] = 0.0
+        return out
+
+    # ---- Find Home speeds, per motor ----
+    def _home_params(self):
+        """The active motor's Find Home speeds (deg/s or mm/s) from the fields, else its stored/default set,
+        plus its saved mode-5 gains (Kp/Kd) so the search, the return and the hold run at the stiffness saved
+        for the motor rather than the runner's built-in defaults."""
+        from .syscfg import home_params
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        p = home_params(mt, mc.home if mc else None)
+        if hasattr(self, "home_vars"):
+            for k, v in self.home_vars.items():
+                try:
+                    p[k] = float(v.get())
+                except ValueError:
+                    pass
+        p.update(self._motor_gains(mc))
+        return p
+
+    def _motor_gains(self, mc):
+        """{"kp", "kd"} saved for mode 5 on this motor (Save gains for this mode); empty when none saved."""
+        if mc is None or "5" not in getattr(mc, "mode_gains", {}):
+            return {}
+        g = mc.gains_for_mode(5)
+        return {"kp": g["kp"], "kd": g["kd"]}
+
+    def _load_home_fields(self):
+        if not hasattr(self, "home_vars"):
+            return
+        from .syscfg import home_params
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        mt = getattr(self.master_, "motor_type", "rotary") if self.master_ else "rotary"
+        p = home_params(mt, mc.home if mc else None)
+        stored = (mc.home if mc else None) or {}
+        self._loading_home = True
+        try:
+            for k, v in self.home_vars.items():
+                val = p.get(k, stored.get(k, 0.0))
+                try:
+                    v.set("%g" % float(val))
+                except (TypeError, ValueError):
+                    v.set("0")
+            u = "mm" if mt == "linear" else "deg"
+            uff = "N" if mt == "linear" else "N m"
+            for k, ul in self.home_unit_labels:
+                ul.configure(text=(uff if k in ("ff", "search_force") else (u if k == "slow_zone" else u + "/s")))
+        finally:
+            self._loading_home = False
+        self._apply_type_fields()
+
+    def _home_fields_changed(self):
+        if getattr(self, "_loading_home", False):
+            return
+        mc = self._active_cfg() if hasattr(self, "_active_cfg") else None
+        if mc is None:
+            return
+        vals = {}
+        for k, v in self.home_vars.items():
+            try:
+                vals[k] = float(v.get())
+            except ValueError:
+                return
+        if vals != mc.home:
+            mc.home = vals; self._set_cfg_dirty()
+        if self.master_ is not None:
+            self.master_.gravity_model = self._gravity_model(mc)
+        self._mirror_gravity_into_move()
+
+    def _poll_runner_progress(self, what):
+        """While a Find Home or Go Home runs, the check box shows the runner's progress, one line per motor."""
+        if not getattr(self, "_homing", False):
+            return
+        lines = []
+        for mo in (self.motors or [{"node": self._an(), "cfg": None}]):
+            p = self.runner.progress_map.get(mo["node"], "")
+            if p:
+                lab = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                lines.append((p.replace(what, "%s (%s)" % (what, lab), 1), "info"))
+        if lines:
+            self._set_check_text(lines)
+        self.after(200, lambda: self._poll_runner_progress(what))
+
+    @staticmethod
+    def _wait_enabled(m, timeout_s=6.0):
+        """True once the drive is operation-enabled and its enable sequence has finished (a 1.7 unit
+        takes a few seconds after Enable; a Find Home started inside that window was skipped or
+        had its first targets overwritten by the end of the sequence)."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            if (m.status_word & D.SW_OPERATION_ENABLED) and m.enable_phase != "sdo" and m.enable_position is not None:
+                return True
+            if not m.enable_requested and not (m.status_word & D.SW_OPERATION_ENABLED):
+                return False                                   # not enabled and nobody asked
+            time.sleep(0.05)
+        return bool(m.status_word & D.SW_OPERATION_ENABLED)
+
+    def _home_all(self, what, only=None, why=""):
+        """Find Home All / Go Home All: every selected motor at once, each on its own bus in its own thread.
+        A motor still finishing its enable sequence is waited for (up to 6 s) rather than skipped.
+        `only` restricts it to some motors: Find Home / Go Home on a coupled-group member homes the
+        whole group together, since one member cannot be driven to its stops without the others."""
+        if not self.motors:
+            (self._find_center_now if what == "find" else self._go_home_now)(); return
+        pool = only if only is not None else self.motors
+        ready = [mo for mo in pool if mo["master"].running and ((mo["master"].status_word & D.SW_OPERATION_ENABLED) or mo["master"].enable_requested)]
+        # coupled groups home as one unit (leader searches, followers mirror); a member whose
+        # group-mates are not ready is not homed on its own
+        units = []                                                   # [(group or None, [mo, ...])]
+        if self.coupling_on():
+            seen = set()
+            for mo in ready:
+                mc = mo.get("cfg"); g = mc.group if mc else None
+                if g and g not in seen:
+                    members = [self.motors[i] for i in self.syscfg.group_members(g) if i < len(self.motors)]
+                    if len(members) >= 2:
+                        seen.add(g)
+                        if all(x in ready for x in members):
+                            units.append((g, members))
+                        else:
+                            missing = [x["cfg"].label() for x in members if x not in ready]
+                            self.log("%s: coupled group %s skipped - %s not enabled" % ("Find Home" if what == "find" else "Go Home", g, ", ".join(missing)))
+                            ready = [x for x in ready if x not in members]
+                        continue
+                if not g or g not in seen:
+                    units.append((None, [mo]))
+            ready = [mo for g, ms in units for mo in ms]
+        else:
+            units = [(None, [mo]) for mo in ready]
+        if not ready:
+            self._error("Home All", "Enable the drives first (Enable page, Enable all)"); return
+        if what == "go":
+            ready = [mo for mo in ready if self.runner._cal_valid(mo["node"])]
+            if not ready:
+                self._error("Go Home All", "No motor has a center yet - run Find Home All first"); return
+        skipped = [mo for mo in pool if mo not in ready]
+        for mo in skipped:
+            self.log("%s: %s skipped (not enabled%s)" % ("Find Home All" if what == "find" else "Go Home All", mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], " or no center" if what == "go" else ""))
+        self._homing = True
+        for b in (self.btn_find_home, self.btn_go_home, self.btn_find_home_all, self.btn_go_home_all):
+            b.state(["disabled"])
+        ab = threading.Event(); self._move_abort = ab; self.move_gen = None
+        name = "Find Home" if what == "find" else "Go Home"
+        scope = why or "All"
+        self.log("%s %s: %d motor(s)%s" % (name, scope, len(ready), "".join("; group %s homes as one (leader %s)" % (g, ms[0]["cfg"].label()) for g, ms in units if g)))
+        self._set_check_text([("%s %s: starting %d motor(s)" % (name, scope, len(ready)), "info")])
+        self._poll_runner_progress(name)
+        results = {}
+        from .syscfg import home_params
+        def work(unit):
+            g, ms = unit
+            for mo in ms:
+                if not self._wait_enabled(mo["master"]):
+                    for x in ms:
+                        results[x["node"]] = (False, "drive is not enabled (enable sequence did not finish)" if x is mo else "coupled group %s not homed: %s is not enabled" % (g, mo["cfg"].label()))
+                    return
+            lead = ms[0]
+            hp = home_params(lead["master"].motor_type, lead["cfg"].home if lead.get("cfg") else None)
+            if g is None:
+                mo = lead
+                if what == "find":
+                    results[mo["node"]] = self.runner.find_center(mo["node"], hp, ab)
+                else:
+                    hp1 = {"speed": hp["center"], "tolerance": 2.0 if mo["master"].motor_type == "linear" else 1.0, "ff": hp.get("ff", 0.0)}
+                    hp1.update(self._motor_gains(mo.get("cfg")))
+                    results[mo["node"]] = self.runner.home(mo["node"], hp1, ab)
+                return
+            nodes = [mo["node"] for mo in ms]
+            k = 1000.0 if lead["cfg"].type == "linear" else 180.0 / math.pi
+            skew_si = self.syscfg.group_skew(g) / k
+            if what == "find":
+                # every member searches on the leader's speeds but with its own gravity ff
+                by_node = {}
+                for mo in ms:
+                    p = dict(hp)
+                    own = home_params(mo["master"].motor_type, mo["cfg"].home if mo.get("cfg") else None)
+                    p["ff"] = float(own.get("ff", 0.0) or 0.0)
+                    p.update(self._motor_gains(mo.get("cfg")))          # each member at its own saved mode-5 gains
+                    p.setdefault("center_tolerance", 3.0 if mo["master"].motor_type == "linear" else 1.5)   # coupled: 3 mm / 1.5 deg
+                    by_node[mo["node"]] = p
+                res = self.runner.find_center_coupled(nodes, hp, skew_si, ab, params_by_node=by_node)
+            else:
+                offsets = {}
+                for mo in ms[1:]:
+                    off = self.syscfg.member_offset(g, mo["cfg"].id); offsets[mo["node"]] = (off["delta"] / k, off["phase_s"])
+                hp2 = {"speed": hp["center"], "tolerance": 3.0 if lead["master"].motor_type == "linear" else 1.5, "ff": hp.get("ff", 0.0)}   # a coupled pair shares its load: 3 mm
+                hp2.update(self._motor_gains(lead.get("cfg")))
+                res = self.runner.home_coupled(nodes, hp2, skew_si, ab, offsets)
+            for mo in ms:
+                results[mo["node"]] = res
+        threads = [threading.Thread(target=work, args=(u,), daemon=True) for u in units]
+        for th in threads:
+            th.start()
+        def wait():
+            for th in threads:
+                th.join()
+            def done():
+                self._homing = False; self.runner.progress_map.clear()
+                try:
+                    if not self.winfo_exists():
+                        return                          # the window closed while the home was running
+                except tk.TclError:
+                    return
+                lines = []
+                for mo in ready:
+                    ok, detail = results.get(mo["node"], (False, "no result"))
+                    lab = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                    self.log("%s %s: %s - %s" % (name, lab, "PASS" if ok else "FAIL", detail))
+                    lines.append(("%s (%s): %s - %s" % (name, lab, "PASS" if ok else "FAIL", detail), "pass" if ok else "fail"))
+                self._set_check_text(lines)
+                if any(not results.get(mo["node"], (False, ""))[0] for mo in ready):
+                    self._error(name + " All", "At least one motor failed; its drive has been disabled:\n\n" + "\n".join(
+                        "%s: %s" % (mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], results.get(mo["node"], (False, "no result"))[1]) for mo in ready if not results.get(mo["node"], (False, ""))[0]))
+                self._refresh_moves(); self._update_home_buttons()
+            self.after(0, done)
+        threading.Thread(target=wait, daemon=True).start()
+
     def _go_home_now(self):
+        g, lead, gidx = self._group_info()
+        if g:
+            self._home_all("go", only=[self.motors[i] for i in gidx], why="coupled group %s" % g); return
         if not self.master_ or not self.master_.running or not (self.master_.status_word & D.SW_OPERATION_ENABLED):
             self._error("Go Home", "Connect and enable the drive first"); return
-        c = self.runner.nodes.get(1)
+        c = self.runner.nodes.get(self._an())
         if c is None or c.center_rad is None:
             self._error("Go Home", "Run Find Home first"); return
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
-        self.btn_go_home.state(["disabled"])
-        self.log("Go Home: ramping to center")
+        self._homing = True
+        self.btn_go_home.state(["disabled"]); self.btn_find_home.state(["disabled"])
+        self.log("Go Home (%s): ramping to center" % self._active_label())
+        self._set_check_text([("Go Home (%s): ramping to the center" % self._active_label(), "info")])
+        self._poll_runner_progress("Go Home")
         def work():
-            ok, detail = self.runner.home(1, ({"speed": 30.0, "tolerance": 0.5} if self._linear() else {}), ab)
-            self.after(0, lambda: (self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled")), self._update_home_buttons()))
+            hp = self._home_params()
+            hp0 = {"speed": hp["center"], "tolerance": 2.0 if self._linear() else 1.0, "ff": hp.get("ff", 0.0)}
+            hp0.update({k: hp[k] for k in ("kp", "kd") if k in hp})
+            ok, detail = self.runner.home(self._an(), hp0, ab)
+            def done():
+                self._homing = False; self.runner.progress_map.clear()
+                self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled"))
+                self._set_check_text([("Go Home (%s): %s - %s" % (self._active_label(), "PASS" if ok else "FAIL", detail), "pass" if ok else "fail")])
+                self._update_home_buttons()
+            self.after(0, done)
         threading.Thread(target=work, daemon=True).start()
 
     def _update_home_buttons(self):
         """Go Home is available only once a center has been found (this session or a stored one)."""
-        have = self.runner._cal_valid(1)
+        have = self.runner._cal_valid(self._an())
         if hasattr(self, "btn_go_home"):
+            if getattr(self, "_homing", False):          # a Find Home / Go Home in progress keeps every home button greyed
+                for b in (self.btn_go_home, self.btn_find_home, self.btn_find_home_all, self.btn_go_home_all):
+                    b.state(["disabled"])
+                return
             self.btn_go_home.state(["!disabled"] if have else ["disabled"])
             self.btn_find_home.state(["!disabled"])
+            self.btn_find_home_all.state(["!disabled"])
+            any_cal = any(self.runner._cal_valid(mo["node"]) for mo in self.motors) if self.motors else have
+            self.btn_go_home_all.state(["!disabled"] if any_cal else ["disabled"])
 
     def _delete_move(self):
         mv = self.moves.get(self._edit_move_id) if self._edit_move_id else None
