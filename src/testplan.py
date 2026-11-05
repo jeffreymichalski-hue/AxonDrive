@@ -360,6 +360,27 @@ class TestEngine:
             if not only_pending or r.status == "pending":
                 r.status = status
 
+    def _run_move_step(self, mo, s: Step):
+        """move / coupled_move with the step's node and duration (the move file's own node and timeout are only
+        defaults); coupled_move runs on the node's group."""
+        from dataclasses import replace
+        mv = replace(self.moves[s.move_id], node=s.node)
+        if s.duration_s and s.duration_s > 0:
+            mv = replace(mv, timeout_s=float(s.duration_s))
+        if s.op == "coupled_move":
+            if self.group_of is None:
+                return False, "no coupled groups are configured"
+            info = self.group_of(s.node)
+            members, skew = list(info[0]), info[1]
+            offsets = info[2] if len(info) > 2 else {}
+            if not members or len(members) < 2:
+                return False, "node %d is not in a coupled group" % s.node
+            mv_phase = float(getattr(mv, "phase_s", 0.0) or 0.0) if mv.kind in ("sine", "sweep") else 0.0
+            if mv_phase > 0:
+                offsets = {n: (d, mv_phase) for n, (d, ph) in offsets.items()}
+            return mo.run_coupled_move(replace(mv, node=members[0]), members, skew, self.abort, offsets)
+        return mo.run_move(mv, self.abort)
+
     @staticmethod
     def _fmt_params(p: Dict) -> str:
         keys = ("fast", "slow", "slow_zone", "center", "ff", "kp", "kd", "hold", "tolerance", "center_tolerance", "search_force", "speed")
@@ -482,33 +503,15 @@ class TestEngine:
             ok = all(r[0] for _, r in res)
             return ok, "; ".join("node %d: %s" % (n, r[1]) for n, r in res) + " (coupled group)"
         if s.op == "move":
-            from dataclasses import replace
-            # the step's node always wins: a move file carries the node it was last edited on, which means
-            # nothing on another bench (mR010 was node 3 on the three-motor bench, node 1 on the rotary-only one)
-            mv = replace(self.moves[s.move_id], node=s.node)
-            if s.duration_s and s.duration_s > 0:
-                mv = replace(mv, timeout_s=float(s.duration_s))
-            return mo.run_move(mv, self.abort)
+            return self._run_move_step(mo, s)
+        if s.op in ("move", "coupled_move") and not (s.params or {}).get("must_reach", True):
+            # a park against a hard stop: the ramp runs, wherever it ends is fine, and the joint keeps holding there
+            ok, detail = self._run_move_step(mo, s)
+            if not ok and ("did not reach" in detail or "outside" in detail):
+                return True, "parked (not judged on position): %s" % detail
+            return ok, detail
         if s.op == "coupled_move":
-            mv = self.moves[s.move_id]
-            if s.duration_s and s.duration_s > 0:
-                from dataclasses import replace
-                mv = replace(mv, timeout_s=float(s.duration_s))
-            if self.group_of is None:
-                return False, "no coupled groups are configured"
-            info = self.group_of(s.node)
-            members, skew = info[0], info[1]
-            offsets = info[2] if len(info) > 2 else {}
-            if not members or len(members) < 2:
-                return False, "node %d is not in a coupled group" % s.node
-            from dataclasses import replace
-            # the step's node names the group; the group's configured leader (first member) leads,
-            # because the followers' delta and phase are defined relative to it. A sine or sweep
-            # move's own phase_s (when non-zero) replaces the configured phase.
-            mv_phase = float(getattr(mv, "phase_s", 0.0) or 0.0) if mv.kind in ("sine", "sweep") else 0.0
-            if mv_phase > 0:
-                offsets = {n: (d, mv_phase) for n, (d, ph) in offsets.items()}
-            return mo.run_coupled_move(replace(mv, node=members[0]), members, skew, self.abort, offsets)
+            return self._run_move_step(mo, s)
         if s.op == "sync":
             return self._sync(s)
         return False, "unknown op %s" % s.op

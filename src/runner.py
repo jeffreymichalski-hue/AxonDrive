@@ -346,7 +346,9 @@ class MotionRunner:
         dkp, dkd = self._default_gains()
         kp_ = float(kp if kp is not None else m.targets.kp or dkp); kd_ = float(kd if kd is not None else m.targets.kd or dkd)
         m.set_targets(position_rad=p, velocity_radps=0.0, effort_nm=float(ff or 0.0), kp=kp_, kd=kd_)
-        return True, "holding at %s (Kp %g, Kd %g, ff %g)" % (self._deg(p), kp_, kd_, ff or 0.0)
+        c = self.nodes.get(self.node)
+        where = ("%s from center" % self._fmt(p - c.center_rad)) if (c is not None and c.center_rad is not None) else self._deg(p)
+        return True, "holding at %s (Kp %g, Kd %g, ff %g)" % (where, kp_, kd_, ff or 0.0)
 
     def halt(self, node=None) -> Tuple[bool, str]:
         if node is not None: self.set_node(node)

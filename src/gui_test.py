@@ -253,16 +253,23 @@ class TestPagesMixin:
         w.grab_set(); w.focus_set()
 
     def _next_dut(self):
-        """Close the result, drop the bus so the next actuator can be plugged in, and return to the
-        Test page ready to Run (the test's own connect step reconnects)."""
+        """Close the result and return to the Test page ready to Run. The motors stay exactly as the test
+        left them (holding, energized): on the RCM arm the fixture is swapped with the arm parked at the top.
+        The old behaviour (E-stop and drop the bus so the next bare actuator can be plugged in) applies only
+        when no motor is enabled; the test's own system step reconnects in either case."""
         self._hide_result_screen()
-        if self.master_:
-            try:
-                self.master_.estop("test next DUT"); time.sleep(0.05); self.master_.stop()
-            except Exception:
-                pass
-            self.master_ = None
-        self.lbl_state.configure(text="no bus - plug in the next DUT and press Run", foreground=WARN)
+        live = [mo for mo in self.motors if mo["master"].running and (mo["master"].status_word & D.SW_OPERATION_ENABLED)]
+        if live:
+            self.log("test next DUT: %d motor(s) left holding; swap the DUT and press Run" % len(live))
+            self.lbl_state.configure(text="holding - swap the DUT and press Run", foreground=OK)
+        else:
+            if self.master_:
+                try:
+                    self.master_.stop()
+                except Exception:
+                    pass
+                self.master_ = None
+            self.lbl_state.configure(text="no bus - plug in the next DUT and press Run", foreground=WARN)
         self.tree_prog.delete(*self.tree_prog.get_children())
         self.lbl_test_outcome.configure(text="")
         self.goto(5)

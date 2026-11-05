@@ -380,6 +380,11 @@ overrides. Each motor keeps **starting gains per mode** in the system configurat
 manual Kp/Kd fields when the mode or the tab changes and recorded by "Save gains for this mode" on the Move page;
 type defaults apply until a pair is saved (rotary 150/1.25 for 5, 20/1 for 7 and 8; linear 20000/300, 2000/100).
 
+A `move` or `coupled_move` step with `"must_reach": false` in its params is a **park**: the ramp runs, and ending
+short of (or past) its target does not fail the step, which reports "parked (not judged on position): ...". Use
+it to leave an arm against a hard stop (the RCM test ends with the linears parked at the top this way); the joint
+keeps holding where the ramp ended.
+
 ### Why a test fails versus aborts
 
 **ABORTED** means an operator stopped it: the Test page's Stop, E-STOP, or the window closing. Everything else is a

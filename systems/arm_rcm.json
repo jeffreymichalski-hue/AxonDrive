@@ -7,7 +7,7 @@
       "part": "PB320",
       "name": "ML_001",
       "limits": {
-        "max_velocity_radps": 0.03,
+        "max_velocity_radps": 0.05,
         "max_effort_nm": 800.0,
         "max_kp": 55000.0,
         "max_kd": 1000.0,
@@ -86,7 +86,7 @@
       "part": "PB320",
       "name": "ML_002",
       "limits": {
-        "max_velocity_radps": 0.03,
+        "max_velocity_radps": 0.05,
         "max_effort_nm": 800.0,
         "max_kp": 55000.0,
         "max_kd": 1000.0,
@@ -165,7 +165,7 @@
       "part": "RB430",
       "name": "MR_003",
       "limits": {
-        "max_velocity_radps": 0.3490658503988659,
+        "max_velocity_radps": 0.6981317007977318,
         "max_effort_nm": 30.0,
         "max_kp": 2000.0,
         "max_kd": 50.0,
