@@ -30,7 +30,9 @@ from .syscfg import SystemConfig, SYSCFG_DIR, SYSCFG_TEMPLATE, MODE_GAIN_DEFAULT
 
 STEPS = ["1  Connect", "2  Select", "3  Limits", "4  Enable", "5  Move", "6  Test", "7  Monitor"]
 CONNECT_TIMEOUT_S = 20.0
-BG_DARK, BG_PANEL, ACCENT, OK, BAD, WARN = "#1b1f23", "#f1f3f5", "#0b7285", "#2b8a3e", "#c92a2a", "#e8590c"
+from . import theme as T
+from .theme import ACCENT, OK, BAD, WARN, MUTED, TEXT
+BG_DARK, BG_PANEL = T.BG, T.BG
 
 
 class ActuatorView(tk.Canvas):
@@ -38,7 +40,7 @@ class ActuatorView(tk.Canvas):
     pointer on the output) or a linear stage (the PB body, rod and rod end), with the commanded target
     as a hollow marker, the found stops as red ticks and the center as a green tick."""
     def __init__(self, parent, **kw):
-        super().__init__(parent, width=420, height=190, bg="#f4f4f4", highlightthickness=1, highlightbackground="#bbb", **kw)
+        super().__init__(parent, width=420, height=190, bg=T.ACTUATOR_BG, highlightthickness=1, highlightbackground=T.EDGE, **kw)
 
     def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a, lim_neg=None, lim_pos=None):
         """lim_neg / lim_pos: the move definition's minus/plus limits, SI relative to the center (orange)."""
@@ -48,7 +50,7 @@ class ActuatorView(tk.Canvas):
         fs = lambda base: max(7, int(base * S))            # font sizes
         col_body, col_face, col_tgt = "#2b2b2b", "#c9c9c9", "#1a7f9a"
         if pos is None or pos != pos:
-            self.create_text(W / 2, H / 2, text="no telemetry", fill="#888", font=("TkDefaultFont", fs(10))); return
+            self.create_text(W / 2, H / 2, text="no telemetry", fill=T.MUTED, font=("TkDefaultFont", fs(10))); return
         if kind == "rotary":
             cx, cy, R = W * 0.30, H / 2 + 6 * S, min(H / 2 - 18 * S, W * 0.22)
             # the output is drawn with its center mark at 0 deg (pointing right); angles are relative to the center
@@ -107,20 +109,20 @@ class ActuatorView(tk.Canvas):
                 self.create_polygon(sx(target), yc - 34 * S, sx(target) - 6 * S, yc - 44 * S, sx(target) + 6 * S, yc - 44 * S, fill=col_tgt, outline="")
             info_x = W - 8
         rel = (pos - center) if center is not None else pos
-        self.create_text(info_x, 16 * S, anchor="ne", text="%s %s%s" % (("%+.2f" % (rel * k)), unit_name, "" if center is not None else " (abs)"), font=("TkFixedFont", fs(12), "bold"), fill="#111")
+        self.create_text(info_x, 16 * S, anchor="ne", text="%s %s%s" % (("%+.2f" % (rel * k)), unit_name, "" if center is not None else " (abs)"), font=("TkFixedFont", fs(12), "bold"), fill=T.ACT_TEXT)
         self.create_text(info_x, 40 * S, anchor="ne", text=("target %+.2f %s" % ((target - (center or 0.0)) * k, unit_name)) if target is not None else "", font=("TkFixedFont", fs(9)), fill=col_tgt)
-        self.create_text(info_x, H - 40 * S, anchor="ne", text="%.2f A" % current_a, font=("TkFixedFont", fs(10)), fill="#333")
-        self.create_text(info_x, H - 22 * S, anchor="ne", text="ENABLED" if enabled else "off", font=("TkDefaultFont", fs(9), "bold"), fill="#2a9d4b" if enabled else "#999")
-        self.create_text(8, 6, anchor="nw", text="simulated %s actuator   red: hard stops   orange: move limits   green: center   teal: target" % kind, font=("TkDefaultFont", fs(8)), fill="#666")
+        self.create_text(info_x, H - 40 * S, anchor="ne", text="%.2f A" % current_a, font=("TkFixedFont", fs(10)), fill=T.ACT_TEXT2)
+        self.create_text(info_x, H - 22 * S, anchor="ne", text="ENABLED" if enabled else "off", font=("TkDefaultFont", fs(9), "bold"), fill=T.OK if enabled else T.MUTED)
+        self.create_text(8, 6, anchor="nw", text="simulated %s actuator   red: hard stops   orange: move limits   green: center   teal: target" % kind, font=("TkDefaultFont", fs(8)), fill=T.ACT_CAPTION)
 
 
 class TimeChart(tk.Canvas):
     """Plots named signals against time from the master's 400 Hz history. One band per signal,
     auto-scaled; min/max decimation so single-cycle spikes still show."""
-    PALETTE = ["#0b7285", "#2b8a3e", "#e8590c", "#862e9c", "#c92a2a", "#1864ab", "#5f3dc4", "#495057"]
+    PALETTE = T.PALETTE
 
     def __init__(self, parent, width=1000, height=420):
-        super().__init__(parent, width=width, height=height, bg="white", highlightthickness=1, highlightbackground="#ccc")
+        super().__init__(parent, width=width, height=height, bg=T.PLOT_BG, highlightthickness=1, highlightbackground=T.EDGE)
         self.names = []
         self.bind("<Configure>", lambda e: None)
 
@@ -131,10 +133,10 @@ class TimeChart(tk.Canvas):
         self.delete("all")
         w, h = self.winfo_width() or int(self["width"]), self.winfo_height() or int(self["height"])
         if not self.names:
-            self.create_text(w / 2, h / 2, text="select signals to plot", fill="#999"); return
+            self.create_text(w / 2, h / 2, text="select signals to plot", fill=T.PLOT_TEXT); return
         band = h / len(self.names)
         if getattr(self, "stopped", False):
-            self.create_text(w - 8, 8, anchor="ne", text="STOPPED - scroll to pan, Run plot to resume", fill="#c92a2a", font=("TkDefaultFont", 9, "bold"))
+            self.create_text(w - 8, 8, anchor="ne", text="STOPPED - scroll to pan, Run plot to resume", fill=T.BAD, font=("TkDefaultFont", 9, "bold"))
         t_end = -t_end_offset_s
         t_start = t_end - window_s
         tx = lambda t: (t - t_start) / window_s * w
@@ -142,12 +144,12 @@ class TimeChart(tk.Canvas):
         for k in range(0, 11):
             t = t_start + window_s * k / 10
             xg = tx(t)
-            self.create_line(xg, 0, xg, h, fill="#eee")
-            self.create_text(xg + 2, h - 8, anchor="w", text="%.1fs" % t, fill="#999", font=("TkDefaultFont", 7))
+            self.create_line(xg, 0, xg, h, fill=T.PLOT_GRID)
+            self.create_text(xg + 2, h - 8, anchor="w", text="%.1fs" % t, fill=T.PLOT_TEXT, font=("TkDefaultFont", 7))
         for k, n in enumerate(self.names):
             col = self.PALETTE[k % len(self.PALETTE)]
             y0 = k * band
-            self.create_line(0, y0 + band, w, y0 + band, fill="#ddd")
+            self.create_line(0, y0 + band, w, y0 + band, fill=T.PLOT_GRID2)
             vals = series.get(n, [])
             if isinstance(vals, tuple):                      # (t_list, v_list): a series with its own clock (mixed-motor view)
                 tv, vals = vals
@@ -168,8 +170,10 @@ class TimeChart(tk.Canvas):
 
 
 class AxonGui(TestPagesMixin, tk.Tk):
-    def __init__(self, simulate=False):
+    def __init__(self, simulate=False, launcher=False):
+        """launcher: build the application inside the launch screen's floating window (see launch_screen.py)."""
         super().__init__()
+        T.apply(self)                             # dark ttk styles and Tk defaults for every widget built after this
         from . import __version__ as _v
         self.title("AxonDrive %s  -  EtherCAT master for Apptronik Axon actuators" % _v)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -187,6 +191,20 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.active_node = 1
         self.syscfg = SystemConfig()
         self._init_test_support()
+        self.launch = None
+        self.host = self                          # where the application's widgets are built
+        if launcher:
+            try:
+                from .launch_screen import LaunchOverlay
+                self.launch = LaunchOverlay(self)     # the launch frame; the application goes in its floating window
+                self.host = self.launch.body
+            except ImportError as e:                  # say what really failed, not a guess
+                import traceback
+                traceback.print_exc()
+                why = ("Pillow is not installed; run 'pip install pillow'" if "PIL" in str(e) else "%s: %s" % (type(e).__name__, e))
+                print("axondrive: the launch screen could not start (%s)" % why)
+                self.log("the launch screen could not start (%s)" % why)
+                self.launch, self.host = None, self
         from .motion import load_settings
         self.units = load_settings().get("units", "deg")
         self.units_linear = load_settings().get("units_linear", "mm")
@@ -220,17 +238,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except tk.TclError:
             pass
         style.configure("Step.TLabel", font=("TkDefaultFont", 11), padding=6)
-        style.configure("StepActive.TLabel", font=("TkDefaultFont", 11, "bold"), foreground="white", background=ACCENT, padding=6)
+        style.configure("StepActive.TLabel", font=("TkDefaultFont", 11, "bold"), foreground="white", background=T.BTN, padding=6)
         # all buttons teal unless a page says otherwise
-        style.configure("TButton", background=ACCENT, foreground="white", bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, padding=4)
-        style.map("TButton", background=[("active", "#095c6b"), ("disabled", "#9aa5ab")], foreground=[("disabled", "#eeeeee")])
-        for name, bg, act in (("Green.TButton", "#1e6b3a", "#17542d"), ("Red.TButton", BAD, "#a61e1e"), ("Orange.TButton", WARN, "#c94c09")):
+        style.configure("TButton", background=T.BTN, foreground="white", bordercolor=T.BTN, lightcolor=T.BTN, darkcolor=T.BTN, padding=4)
+        style.map("TButton", background=[("active", T.BTN_HOVER), ("disabled", T.BTN_DISABLED)], foreground=[("disabled", T.BTN_DISABLED_FG)])
+        for name, bg, act in (("Green.TButton", "#1e6b3a", "#17542d"), ("Red.TButton", T.RED_BTN, "#a61e1e"), ("Orange.TButton", T.WARN_BTN, "#c94c09")):
             style.configure(name, background=bg, foreground="white", bordercolor=bg, lightcolor=bg, darkcolor=bg, padding=4)
-            dis = {"Orange.TButton": "#c9b8a8", "Red.TButton": "#c98f8f"}.get(name, "#9aa5ab")
-            style.map(name, background=[("active", act), ("disabled", dis)], foreground=[("disabled", "#f3f3f3")])
-        style.configure("Estop.TButton", font=("TkDefaultFont", 14, "bold"), foreground="white", background=BAD, bordercolor=BAD, lightcolor=BAD, darkcolor=BAD)
+            dis = T.BTN_DISABLED if T.is_dark() else {"Orange.TButton": "#c9b8a8", "Red.TButton": "#c98f8f"}.get(name, "#9aa5ab")
+            style.map(name, background=[("active", act), ("disabled", dis)], foreground=[("disabled", T.BTN_DISABLED_FG if T.is_dark() else "#f3f3f3")])
+        style.configure("Estop.TButton", font=("TkDefaultFont", 14, "bold"), foreground="white", background=T.RED_BTN, bordercolor=T.RED_BTN, lightcolor=T.RED_BTN, darkcolor=T.RED_BTN)
         style.map("Estop.TButton", background=[("active", "#a61e1e")])
-        style.configure("BigSel.TButton", font=("TkDefaultFont", 12, "bold"), padding=8, background=ACCENT, foreground="white", bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT)
+        style.configure("BigSel.TButton", font=("TkDefaultFont", 12, "bold"), padding=8, background=T.BTN, foreground="white", bordercolor=T.BTN, lightcolor=T.BTN, darkcolor=T.BTN)
         style.configure("BigGreen.TButton", font=("TkDefaultFont", 12, "bold"), padding=8, background="#1e6b3a", foreground="white", bordercolor="#1e6b3a", lightcolor="#1e6b3a", darkcolor="#1e6b3a")
         style.map("BigGreen.TButton", background=[("active", "#17542d"), ("disabled", "#9aa5ab")])
         style.configure("Big.TLabel", font=("TkDefaultFont", 13, "bold"))
@@ -242,26 +260,26 @@ class AxonGui(TestPagesMixin, tk.Tk):
         try:
             from PIL import Image as _PImage
             self._pil_image = _PImage
-            self.banner_src = _PImage.open(self._asset("axondrive_banner.png")).convert("RGB")
+            self.banner_src = _PImage.open(self._asset(self._banner_file())).convert("RGB")
         except Exception:
             self._pil_image = None
         if self.banner_src is None:
             try:
-                self.banner_img = tk.PhotoImage(file=self._asset("axondrive_banner.png"))
+                self.banner_img = tk.PhotoImage(file=self._asset(self._banner_file()))
                 sw = self.winfo_screenwidth()
                 if self.banner_img.width() > sw - 40:        # no Pillow: integer shrink so it fits the screen
                     k = -(-self.banner_img.width() // (sw - 40))
                     self.banner_img = self.banner_img.subsample(k, k)
             except Exception:
                 self.banner_img = None
-        self.lbl_banner = tk.Label(self, image=self.banner_img, bg="white", bd=0)
+        self.lbl_banner = tk.Label(self.host, image=self.banner_img, bg=T.BANNER_BG, bd=0)
         self.lbl_banner.pack(fill="x", side="top")
-        self.bind("<Configure>", self._on_resize)
-        top = ttk.Frame(self, padding=6)
+        self.host.bind("<Configure>", self._on_resize)
+        top = ttk.Frame(self.host, padding=6)
         top.pack(fill="x")
         from . import __version__
         ttk.Label(top, text="AxonDrive", style="Big.TLabel").pack(side="left")
-        ttk.Label(top, text="v%s" % __version__, foreground="#5c6670", font=("TkDefaultFont", 9)).pack(side="left", padx=(4, 0), pady=(3, 0))
+        ttk.Label(top, text="v%s" % __version__, foreground=MUTED, font=("TkDefaultFont", 9)).pack(side="left", padx=(4, 0), pady=(3, 0))
         self.btn_mode = ttk.Button(top, text="Mode: Developer", width=16, command=self._toggle_mode); self.btn_mode.pack(side="left", padx=10)
         self.btn_units = ttk.Button(top, text="Units: deg", width=11, command=self._toggle_units); self.btn_units.pack(side="left", padx=2)
         self.btn_simwin = ttk.Button(top, text="Simulator view", width=14, command=self._open_sim_window)   # packed only with the simulator
@@ -269,7 +287,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.lbl_state = ttk.Label(top, text="no bus", foreground=WARN)
         self.lbl_state.pack(side="left", padx=20)
         ttk.Button(top, text="E-STOP", style="Estop.TButton", command=self.estop, width=10).pack(side="right")
-        self.lbl_estop = ttk.Label(top, text="ESTOP ?", font=("TkDefaultFont", 11, "bold"), foreground="#666")
+        self.lbl_estop = ttk.Label(top, text="ESTOP ?", font=("TkDefaultFont", 11, "bold"), foreground=MUTED)
         self.lbl_estop.pack(side="right", padx=12)
         cyc = ttk.Frame(top); cyc.pack(side="right", padx=12)
         self.lbl_cycle = ttk.Label(cyc, text=""); self.lbl_cycle.pack(anchor="e")
@@ -278,7 +296,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # vertical split: panels on top, Status Log below. The top pane has a minimum height so the
         # step list and the Connect controls can never be squeezed away; the sash can be dragged.
         TOP_MIN = 560
-        self.split = tk.PanedWindow(self, orient="vertical", sashwidth=8, sashrelief="raised", bd=0)
+        self.split = tk.PanedWindow(self.host, orient="vertical", sashwidth=8, sashrelief="raised", bd=0)
         self.split.pack(fill="both", expand=True)
         body = ttk.Frame(self.split)
         self.split.add(body, minsize=TOP_MIN, stretch="never")
@@ -313,8 +331,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.btn_log_size = ttk.Button(bar, text="\u25b2 Expand log", width=14, command=self._toggle_log_size); self.btn_log_size.pack(side="left", padx=2)
         self.log_collapsed = False
         self.log_expanded = False
-        ttk.Label(bar, text="select with the mouse, Ctrl+C copies; Ctrl+A selects all", foreground="#666").pack(side="left", padx=10)
-        self.txt_log = tk.Text(logf, height=7, font=("TkFixedFont", 9), bg="#f8f9fa", wrap="none", undo=False)
+        ttk.Label(bar, text="select with the mouse, Ctrl+C copies; Ctrl+A selects all", foreground=MUTED).pack(side="left", padx=10)
+        self.txt_log = tk.Text(logf, height=7, font=("TkFixedFont", 9), bg=T.FIELD, wrap="none", undo=False)
         sb = ttk.Scrollbar(logf, orient="vertical", command=self.txt_log.yview)
         self.log_sb = sb
         self.txt_log.configure(yscrollcommand=sb.set)
@@ -325,6 +343,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.txt_log.bind("<Control-a>", lambda e: (self.txt_log.tag_add("sel", "1.0", "end-1c"), "break")[1])
         self.after(200, lambda: self.split.sash_place(0, 0, TOP_MIN))
         self.goto(0)
+
+    @staticmethod
+    def _banner_file():
+        """The banner for the active theme, the standard one when the themed file is missing."""
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return T.BANNER_FILE if os.path.exists(os.path.join(root, "images", T.BANNER_FILE)) else "axondrive_banner.png"
 
     @staticmethod
     def _asset(name):
@@ -342,9 +367,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _on_resize(self, event):
         """Scale the banner to the window width (aspect kept) when Pillow is available."""
-        if event.widget is not self or self.banner_src is None:
+        if event.widget is not self.host or self.banner_src is None:
             return
-        w = max(200, self.winfo_width())
+        w = max(200, self.host.winfo_width())
         if getattr(self, "_banner_w", 0) == w:
             return
         self._banner_w = w
@@ -574,7 +599,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         w.geometry("520x260+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 150))
         w.attributes("-topmost", True)
         self.sim_view = ActuatorView(w); self.sim_view.pack(fill="both", expand=True)
-        ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground="#666").pack(anchor="w", padx=6, pady=(0, 4))
+        ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground=MUTED).pack(anchor="w", padx=6, pady=(0, 4))
         w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
         self.sim_win = w
 
@@ -591,7 +616,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         """Hide: the log text disappears and the page gets the whole height; the bar stays so the log
         can be shown again from any page. Lines keep accumulating while hidden."""
         self.log_collapsed = not self.log_collapsed
-        h = self.winfo_height()
+        h = self.host.winfo_height()
         if self.log_collapsed:
             self._log_sash_before = self.split.sash_coord(0)[1]
             self.txt_log.pack_forget(); self.log_sb.pack_forget()
@@ -613,7 +638,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _toggle_log_size(self):
         """Expand: three quarters of the window to the log (the page shrinks below its usual minimum);
         Contract: back to the normal split."""
-        h = self.winfo_height()
+        h = self.host.winfo_height()
         self.log_expanded = not self.log_expanded
         if self.log_expanded:
             self._log_sash_normal = self.split.sash_coord(0)[1]
@@ -722,7 +747,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.btn_save_cfg_connect = ttk.Button(crow, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=6)
         ttk.Button(crow, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
         self.row_cfg_connect = crow
-        self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground="#777"); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
+        self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground=MUTED); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
         self._refresh_syscfg_files()
         self._refresh_adapters()
         return f
@@ -783,7 +808,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.btn_save_cfg_select = ttk.Button(srow, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
         self.row_cfg_select = srow
         self.btn_save_cfg_select.pack(side="left", padx=(16, 3))
-        self.lbl_cfg_saved_select = ttk.Label(srow, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_select.pack(side="left", padx=4)
+        self.lbl_cfg_saved_select = ttk.Label(srow, text="", foreground=OK); self.lbl_cfg_saved_select.pack(side="left", padx=4)
         # progress of Select and Read, in the style of the Connect page's "connected:" text
         self.lbl_select_status = ttk.Label(srow, text="", foreground=OK); self.lbl_select_status.pack(side="left", padx=(12, 0))
         self.cmb_slave = None
@@ -807,7 +832,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if not hasattr(self, "lbl_syscfg"):
             return
         if not self.syscfg.motors:
-            self.lbl_syscfg.configure(text="no motors discovered yet", foreground="#777"); return
+            self.lbl_syscfg.configure(text="no motors discovered yet", foreground=MUTED); return
         src = os.path.relpath(self.syscfg.path) if self.syscfg.path and os.path.exists(self.syscfg.path) else "discovery defaults (not saved)"
         self.lbl_syscfg.configure(text="%d motor(s): %s   source: %s%s" % (len(self.syscfg.motors), ", ".join(self.syscfg.labels()), src, "   [unsaved changes]" if self.syscfg.dirty else ""),
                                   foreground=WARN if self.syscfg.dirty else OK)
@@ -1330,7 +1355,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.lim_labels[key] = lbl
             v = tk.DoubleVar(value=(d_r * (180.0 / math.pi) if conv else d_r)); self.lim_vars[key] = v
             ttk.Entry(grid, textvariable=v, width=10).grid(row=r, column=1, padx=8)
-            sl = ttk.Label(grid, text="-", foreground="#5c6670"); sl.grid(row=r, column=2, sticky="w", padx=(16, 0))
+            sl = ttk.Label(grid, text="-", foreground=MUTED); sl.grid(row=r, column=2, sticky="w", padx=(16, 0))
             self.lim_spec_labels[key] = sl
         self.lim_type_applied = "rotary"
         trow = ttk.Frame(f); trow.pack(anchor="w", pady=(10, 0))
@@ -1338,16 +1363,16 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.var_travel_work = tk.StringVar(); self.var_travel_abs = tk.StringVar()
         ttk.Label(trow, text="working").pack(side="left", padx=(10, 2)); ttk.Entry(trow, textvariable=self.var_travel_work, width=8).pack(side="left")
         ttk.Label(trow, text="absolute").pack(side="left", padx=(10, 2)); ttk.Entry(trow, textvariable=self.var_travel_abs, width=8).pack(side="left")
-        self.lbl_travel_unit = ttk.Label(trow, text="deg", foreground="#777"); self.lbl_travel_unit.pack(side="left", padx=4)
-        ttk.Label(trow, text="- used by Find Home's travel guard and the Limits ceiling when a unit's real stroke differs from the part the firmware reports", foreground="#5c6670", wraplength=700).pack(side="left", padx=8)
+        self.lbl_travel_unit = ttk.Label(trow, text="deg", foreground=MUTED); self.lbl_travel_unit.pack(side="left", padx=4)
+        ttk.Label(trow, text="- used by Find Home's travel guard and the Limits ceiling when a unit's real stroke differs from the part the firmware reports", foreground=MUTED, wraplength=700).pack(side="left", padx=8)
         self._loading_travel = False
         for v in (self.var_travel_work, self.var_travel_abs):
             v.trace_add("write", lambda *a: self._travel_fields_changed())
         srow = ttk.Frame(f); srow.pack(anchor="w", pady=(6, 0))
         self.lbl_skew = ttk.Label(srow, text="Not in a coupled group"); self.lbl_skew.pack(side="left")
         self.var_skew = tk.StringVar(); self.ent_skew = ttk.Entry(srow, textvariable=self.var_skew, width=8); self.ent_skew.pack(side="left", padx=6)
-        self.lbl_skew_unit = ttk.Label(srow, text="", foreground="#777"); self.lbl_skew_unit.pack(side="left")
-        ttk.Label(srow, text="- the most two coupled motors may drift apart from their starting difference; beyond it every member is disabled", foreground="#5c6670", wraplength=700).pack(side="left", padx=8)
+        self.lbl_skew_unit = ttk.Label(srow, text="", foreground=MUTED); self.lbl_skew_unit.pack(side="left")
+        ttk.Label(srow, text="- the most two coupled motors may drift apart from their starting difference; beyond it every member is disabled", foreground=MUTED, wraplength=700).pack(side="left", padx=8)
         self._loading_skew = False
         self.var_skew.trace_add("write", lambda *a: self._skew_changed())
         brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
@@ -1356,7 +1381,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.row_cfg_limits = brow
         self.btn_save_cfg_limits.pack(side="left", padx=12)
         self._load_skew_fields()
-        self.lbl_cfg_saved_limits = ttk.Label(brow, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_limits.pack(side="left", padx=4)
+        self.lbl_cfg_saved_limits = ttk.Label(brow, text="", foreground=OK); self.lbl_cfg_saved_limits.pack(side="left", padx=4)
         ttk.Label(f, text="The limits are applied by AxonDrive at the EtherCAT interface.\nThe firmware has its own limits. These are intended to keep the AxonDrive testing safe.", wraplength=700, justify="left").pack(anchor="w")
         return f
 
@@ -1421,7 +1446,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # drawn as a filled toggle (no Tk indicator box: on Linux that box does not show a tick) with the
         # state in the text: checked = coupled (green), unchecked = decoupled (yellow)
         self.chk_coupled = tk.Label(f, text="\u2610  No coupled motors in this system", anchor="w", padx=8, pady=5, bd=0, highlightthickness=0,
-                                    font=("TkDefaultFont", 10, "bold"), bg="#d0d4d8", fg="#555", cursor="arrow")
+                                    font=("TkDefaultFont", 10, "bold"), bg=T.CHIP_OFF_BG, fg=T.CHIP_OFF_FG, cursor="arrow")
         self.chk_coupled.pack(anchor="w", fill="x", pady=(0, 6))
         self.chk_coupled.bind("<Button-1>", self._coupling_clicked)
         # the group's settings (skew limit, each follower's delta and phase) sit right under the bar;
@@ -1435,7 +1460,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Label(top, text="Motion mode:").pack(side="left")
         self.var_mode_show = tk.StringVar(value="-")
         ttk.Entry(top, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
-        ttk.Label(top, text="each button selects its own mode: Hold/Step/Sine/ramps/Jog use impedance, Spin uses motor velocity", foreground="#666").pack(side="left", padx=8)
+        ttk.Label(top, text="each button selects its own mode: Hold/Step/Sine/ramps/Jog use impedance, Spin uses motor velocity", foreground=MUTED).pack(side="left", padx=8)
         ttk.Label(f, text="Manual controls (developer)", style="Big.TLabel").pack(anchor="w", pady=(4, 0))
         g = ttk.LabelFrame(f, text="Targets", padding=6); g.pack(anchor="w", fill="x", pady=6)
         self.tv = {}
@@ -1450,7 +1475,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(g, text="Apply targets", command=self._apply_targets).grid(row=1, column=6, padx=10)
         ttk.Button(g, text="Hold here", command=self._hold_here).grid(row=1, column=7)
         ttk.Button(g, text="Save gains for this mode", command=self._save_mode_gains).grid(row=1, column=8, padx=(14, 4))
-        self.lbl_mode_gains = ttk.Label(g, text="", foreground="#5c6670"); self.lbl_mode_gains.grid(row=1, column=9, sticky="w")
+        self.lbl_mode_gains = ttk.Label(g, text="", foreground=MUTED); self.lbl_mode_gains.grid(row=1, column=9, sticky="w")
         arow = ttk.Frame(f); arow.pack(anchor="w", fill="x", pady=(6, 0))
         self.var_coupled_move = tk.BooleanVar(value=True)
         ttk.Checkbutton(arow, text="Coupled motors move together: a manual move (jog, sine, step, ramp, sweep) on a group member runs on the whole group, the followers mirroring the leader",
@@ -1487,9 +1512,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         for key, var in self.MANUAL_VARS:
             getattr(self, var).trace_add("write", self._manual_fields_changed)
         ttk.Button(sw, text="Forget limits", command=self._forget_limits).grid(row=0, column=8, padx=6)
-        self.lbl_limits = ttk.Label(sw, text="end stops: not found yet", foreground="#555"); self.lbl_limits.grid(row=1, column=0, columnspan=9, sticky="w", pady=(4, 0))
-        ttk.Label(sw, text="first pass finds each stop by stall (1 A, no motion for 0.25 s); later passes turn round a margin before the stop", foreground="#555").grid(row=2, column=0, columnspan=9, sticky="w", pady=(2, 0))
-        self.lbl_move = ttk.Label(f, text="", foreground="#555"); self.lbl_move.pack(anchor="w", pady=4)
+        self.lbl_limits = ttk.Label(sw, text="end stops: not found yet", foreground=MUTED); self.lbl_limits.grid(row=1, column=0, columnspan=9, sticky="w", pady=(4, 0))
+        ttk.Label(sw, text="first pass finds each stop by stall (1 A, no motion for 0.25 s); later passes turn round a margin before the stop", foreground=MUTED).grid(row=2, column=0, columnspan=9, sticky="w", pady=(2, 0))
+        self.lbl_move = ttk.Label(f, text="", foreground=MUTED); self.lbl_move.pack(anchor="w", pady=4)
         cm = ttk.LabelFrame(f, text="Command on the wire  ->  firmware response", padding=6); cm.pack(anchor="w", fill="x", pady=6)
         self.lbl_wire = ttk.Label(cm, text="-", font=("TkFixedFont", 9), justify="left"); self.lbl_wire.pack(anchor="w")
         return outer
@@ -1520,7 +1545,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(row2, text="Zoom out", width=9, command=lambda: self._zoom(2.0)).pack(side="left", padx=2)
         ttk.Button(row2, text="Newest", width=7, command=self._go_live).pack(side="left", padx=6)
         self.var_live = tk.BooleanVar(value=True)
-        self.lbl_rate = ttk.Label(row2, text="sampled at 400 Hz, drawn at 20 Hz; 120 s kept", foreground="#666"); self.lbl_rate.pack(side="left", padx=10)
+        self.lbl_rate = ttk.Label(row2, text="sampled at 400 Hz, drawn at 20 Hz; 120 s kept", foreground=MUTED); self.lbl_rate.pack(side="left", padx=10)
         self.plot_vars = {}          # signal name -> BooleanVar
         self.plot_selected = list(self.DEFAULT_PLOTS)
         self.lbl_values = ttk.Label(f, text="", font=("TkFixedFont", 9), justify="left")
@@ -1544,7 +1569,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Entry(r2, textvariable=self.var_pwrite, width=14).pack(side="left", padx=(4, 6))
         self.btn_pwrite = ttk.Button(r2, text="Write + parameters_updated", command=self._write_param); self.btn_pwrite.pack(side="left")
         self.btn_psave = ttk.Button(r2, text="save_parameters (to flash)", command=self._save_params); self.btn_psave.pack(side="left", padx=6)
-        ttk.Label(r2, text="writes need the drive disabled; the value takes effect at parameters_updated and is lost at power-off unless saved", foreground="#5c6670").pack(side="left", padx=6)
+        ttk.Label(r2, text="writes need the drive disabled; the value takes effect at parameters_updated and is lost at power-off unless saved", foreground=MUTED).pack(side="left", padx=6)
         self.dev_only_monitor_row = r2                 # hidden in user mode (see gui_test._apply_mode)
         return f
 
@@ -2324,7 +2349,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.tree_motors.item(str(i), values=((mo["cfg"].label() + (" [%s]" % mo["cfg"].group if mo["cfg"].group else "")) if mo.get("cfg") else "", mo["node"], mo["bus"]["ifname"], m.motor_type, getattr(m.spec, "part", ""), state, ps, t.get("fault_flags", "") or ""))
             tag = "active" if m is self.master_ else ""
             self.tree_motors.item(str(i), tags=(tag,))
-        self.tree_motors.tag_configure("active", background="#dfeef2")
+        self.tree_motors.tag_configure("active", background=T.ROW_ACTIVE)
 
     def _probe_legacy(self):
         """Developer diagnostic for the SDO-mode profile: see master.probe_legacy_enable."""
@@ -2493,7 +2518,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return
         if not self._has_groups():
             self.var_coupled.set(True)
-            self.chk_coupled.configure(text="\u2610  No coupled motors in this system", bg="#d0d4d8", fg="#555", cursor="arrow")
+            self.chk_coupled.configure(text="\u2610  No coupled motors in this system", bg=T.CHIP_OFF_BG, fg=T.CHIP_OFF_FG, cursor="arrow")
             return
         groups = {}
         for mo in self.motors:
@@ -2896,7 +2921,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             foreground=BAD if estop else OK)
         self.btn_fault.state(["!disabled"] if (sw & D.SW_FAULT) else ["disabled"])
         self.lbl_cia.configure(text="state: %s   (phase: %s)" % (D.cia402_state_name(sw), m.enable_phase or "-"),
-                               foreground=OK if sw & D.SW_OPERATION_ENABLED else (BAD if sw & D.SW_FAULT else "black"))
+                               foreground=OK if sw & D.SW_OPERATION_ENABLED else (BAD if sw & D.SW_FAULT else TEXT))
         self.lbl_flags.configure(text="status: %s   mode reported: %s" % (t.get("status_flags", ""), self._mode_names().get(int(t.get("slow:diag__mode", -1)), "-")))
         txt = ("faults: " + t["fault_flags"]) if t.get("fault_flags") else ""
         if t.get("info_flags"):
@@ -2918,7 +2943,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.lbl_cycle.configure(text="LINK LOST %.0f s  (wkc miss %d) - telemetry stale, reconnect from step 1" % (time.monotonic() - m.link_lost_at, m.wkc_misses), foreground=BAD)
             self.lbl_state.configure(text="link lost", foreground=BAD)
         else:
-            self.lbl_cycle.configure(text="cycles %d  wkc miss %d  cycle %.0f us" % (m.cycles, m.wkc_misses, m.cycle_jitter_us), foreground="black")
+            self.lbl_cycle.configure(text="cycles %d  wkc miss %d  cycle %.0f us" % (m.cycles, m.wkc_misses, m.cycle_jitter_us), foreground=TEXT)
         if m.cycles % 10 == 0:
             w = m.last_wire
             mode_no = int(w.get("control_mode", -1))
@@ -2995,6 +3020,28 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if self.plot_running:
                 self._redraw_chart()
 
+    # ---------------------------------------------------------------- launch screen hooks
+    def open_app(self, mode):
+        """Launch screen: Configure (developer) and Test (user) show the application in that mode."""
+        self.app_mode = mode                      # not saved; the Mode button still toggles and saves
+        self.btn_mode.configure(text="Mode: %s" % mode.capitalize())
+        self._apply_mode()
+        if self.launch is not None:
+            self.launch.show_window("configure" if mode == "developer" else "test")
+
+    def status_snapshot(self):
+        """What the launch screen's status panel shows: the same texts and colours as the top row."""
+        def lab(w):
+            try:
+                return (str(w.cget("text")), str(w.cget("foreground")))
+            except tk.TclError:
+                return ("", "")
+        try:
+            return {"state": lab(self.lbl_state), "cycle": lab(self.lbl_cycle),
+                    "pos": str(self.lbl_pos.cget("text")), "estop": lab(self.lbl_estop)}
+        except AttributeError:                    # the window is still being built
+            return {"state": ("no bus", ""), "cycle": ("", ""), "pos": "", "estop": ("ESTOP ?", "")}
+
     def _on_close(self):
         self.closing = True
         self._close_sim_window()
@@ -3066,9 +3113,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
 
 def main(argv=None):
-    """Run the GUI; whatever ends the process, the motor is de-energized on the way out."""
+    """Run the GUI behind the launch screen; whatever ends the process, the motor is de-energized on the way out.
+    --direct leaves the launch screen out."""
     argv = sys.argv[1:] if argv is None else argv
-    app = AxonGui(simulate="--sim" in argv)
+    app = AxonGui(simulate="--sim" in argv, launcher="--direct" not in argv)
     import signal
     signal.signal(signal.SIGINT, lambda *a: app.after(0, app._on_close))      # Ctrl-C in the terminal
     signal.signal(signal.SIGTERM, lambda *a: app.after(0, app._on_close))

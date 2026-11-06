@@ -12,7 +12,7 @@ from .syscfg import default_gains
 from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
 
-OK, BAD, WARN, ACCENT = "#2b8a3e", "#c92a2a", "#e8590c", "#0b7285"
+from .theme import OK, BAD, WARN, ACCENT, MUTED, FIELD
 
 
 class TestPagesMixin:
@@ -75,6 +75,8 @@ class TestPagesMixin:
                 row.pack_forget()
         if not dev and self.step < 5:
             self.goto(5)
+        if getattr(self, "launch", None) is not None:           # the launch frame's title and top bar follow the mode
+            self.launch.mode_changed(self.app_mode)
 
     # ------------------------------------------------------------------ Test page
     def _p_test(self):
@@ -102,7 +104,7 @@ class TestPagesMixin:
         for k, h, w in pc:
             self.tree_prog.heading(k, text=h, anchor="center"); self.tree_prog.column(k, width=w, anchor="center" if k in ("n", "status") else "w")
         self.tree_prog.tag_configure("pass", foreground=OK); self.tree_prog.tag_configure("fail", foreground=BAD)
-        self.tree_prog.tag_configure("running", foreground=ACCENT); self.tree_prog.tag_configure("skipped", foreground="#888"); self.tree_prog.tag_configure("aborted", foreground=WARN)
+        self.tree_prog.tag_configure("running", foreground=ACCENT); self.tree_prog.tag_configure("skipped", foreground=MUTED); self.tree_prog.tag_configure("aborted", foreground=WARN)
         self.tree_prog.pack(anchor="w", fill="both", expand=True)
         self._refresh_tests()
         return f
@@ -588,7 +590,7 @@ class TestPagesMixin:
 
         for txt, cmd in (("\u2192  Add", lambda: add_from_palette()), ("\u2190  Remove", remove_selected), ("\u25b2  Up", lambda: move_selected(-1)), ("\u25bc  Down", lambda: move_selected(1))):
             ttk.Button(mid_, text=txt, width=12, command=cmd).pack(pady=4)
-        ttk.Label(mid_, text="or drag items\nbetween the lists", foreground="#666", justify="center").pack(pady=10)
+        ttk.Label(mid_, text="or drag items\nbetween the lists", foreground=MUTED, justify="center").pack(pady=10)
 
         # ---- step fields (node / start / duration) below the lists
         fld = ttk.LabelFrame(lists, text="Selected step", padding=6); fld.pack(fill="x", pady=(6, 0))
@@ -596,8 +598,8 @@ class TestPagesMixin:
         ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
         ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
         ttk.Label(fld, text="sync label").grid(row=0, column=6, padx=(10, 0)); v_sync = tk.StringVar(value="A"); e_sync = ttk.Entry(fld, textvariable=v_sync, width=6); e_sync.grid(row=0, column=7, padx=4)
-        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=9, padx=12)
-        self.lbl_node_map = ttk.Label(fld, text="", foreground="#666"); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
+        lbl_hint = ttk.Label(fld, text="", foreground=MUTED); lbl_hint.grid(row=0, column=9, padx=12)
+        self.lbl_node_map = ttk.Label(fld, text="", foreground=MUTED); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
         self._refresh_node_choices()
         def apply_fields():
             tv = current_tree(); i = selected_index(tv)
@@ -644,7 +646,7 @@ class TestPagesMixin:
         v_newnode = tk.StringVar(value="2")
         btn_addnode = ttk.Button(pr, text="Add actuator list (node)", command=lambda: add_node_tab(int(v_newnode.get() or 2)))
         btn_addnode.pack(side="left"); ttk.Entry(pr, textvariable=v_newnode, width=5).pack(side="left", padx=4)
-        ttk.Label(pr, text="parallel tests: one list per actuator; the tabs scroll left/right with the mouse wheel over them", foreground="#666").pack(side="left", padx=10)
+        ttk.Label(pr, text="parallel tests: one list per actuator; the tabs scroll left/right with the mouse wheel over them", foreground=MUTED).pack(side="left", padx=10)
 
         def add_node_tab(node):
             if node in trees:
@@ -808,7 +810,7 @@ class TestPagesMixin:
         self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
         self.row_cfg_move = row0
         self.btn_save_cfg_move.pack(side="left", padx=(16, 3))
-        self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_move.pack(side="left", padx=4)
+        self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground=OK); self.lbl_cfg_saved_move.pack(side="left", padx=4)
         # Find Home speeds for the active motor (stored per motor in the system configuration)
         hrow = ttk.Frame(box); hrow.pack(anchor="w", fill="x", pady=(6, 0))
         ttk.Label(hrow, text="Find Home speeds:").pack(side="left")
@@ -818,7 +820,7 @@ class TestPagesMixin:
             ttk.Label(hrow, text=label).pack(side="left", padx=(10, 2))
             v = tk.StringVar(); self.home_vars[key] = v
             ttk.Entry(hrow, textvariable=v, width=7).pack(side="left")
-            ul = ttk.Label(hrow, text="", foreground="#777"); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
+            ul = ttk.Label(hrow, text="", foreground=MUTED); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
             v.trace_add("write", lambda *a: self._home_fields_changed())
         # the gravity feed-forward is part of the same per-motor set (key "ff") but lives in its own
         # "Move parameters" section under the move definition (_build_move_params), because it is not a
@@ -849,7 +851,7 @@ class TestPagesMixin:
                 w = ttk.Entry(grid, textvariable=v, width=width)
             w.grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
             self.mv_widgets[key] = w
-            ul = ttk.Label(grid, text="", foreground="#777", font=("TkDefaultFont", 8))
+            ul = ttk.Label(grid, text="", foreground=MUTED, font=("TkDefaultFont", 8))
             ul.grid(row=r + 2, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
             self.mv_unit_labels[key] = ul
             v.trace_add("write", lambda *a: self._move_fields_changed())
@@ -860,9 +862,9 @@ class TestPagesMixin:
         self.mv_type_widget = None
         self._update_move_units()
         rb = ttk.LabelFrame(box, text="Check result", padding=4); rb.pack(anchor="w", fill="x", pady=(6, 2))
-        self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg="#fbfbfb")
+        self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg=FIELD)
         self.txt_move_check.pack(fill="x")
-        self.txt_move_check.tag_configure("pass", foreground=OK); self.txt_move_check.tag_configure("fail", foreground=BAD); self.txt_move_check.tag_configure("info", foreground="#555")
+        self.txt_move_check.tag_configure("pass", foreground=OK); self.txt_move_check.tag_configure("fail", foreground=BAD); self.txt_move_check.tag_configure("info", foreground=MUTED)
         self.txt_move_check.bind("<Key>", lambda e: "break")
         self._set_check_text([("press Check before Test or Save", "info")])
         cols = (("cid", "CHECK", 60), ("name", "NAME", 170), ("desc", "DESCRIPTION", 620), ("value", "VALUE", 80), ("limit", "LIMIT", 80), ("res", "RESULT", 70))
@@ -871,7 +873,7 @@ class TestPagesMixin:
             self.tree_checks.heading(k, text=h, anchor="center"); self.tree_checks.column(k, width=w, anchor="w" if k == "desc" else "center")
         self.tree_checks.tag_configure("pass", foreground=OK); self.tree_checks.tag_configure("fail", foreground=BAD)
         self.tree_checks.pack(anchor="w", fill="x", pady=(2, 0))
-        self.lbl_center = ttk.Label(box, text="", foreground="#555"); self.lbl_center.pack(anchor="w")
+        self.lbl_center = ttk.Label(box, text="", foreground=MUTED); self.lbl_center.pack(anchor="w")
         self._refresh_moves()
         self._clear_move_fields()
         self._update_home_buttons()
@@ -1158,7 +1160,7 @@ class TestPagesMixin:
             ttk.Label(r0, text="Skew limit (unintended difference that disables the group)").pack(side="left")
             self.var_grp_skew = tk.StringVar(value="%g" % self.syscfg.group_skew(g))
             ttk.Entry(r0, textvariable=self.var_grp_skew, width=7).pack(side="left", padx=(6, 2))
-            ttk.Label(r0, text=unit, foreground="#777").pack(side="left")
+            ttk.Label(r0, text=unit, foreground=MUTED).pack(side="left")
             self.var_grp_skew.trace_add("write", lambda *a: self._group_strip_changed())
             self.grp_vars = {}
             for i in idx[1:]:
@@ -1167,13 +1169,13 @@ class TestPagesMixin:
                 ttk.Label(r, text="%s:" % mc.label(), width=14).pack(side="left")
                 ttk.Label(r, text="position delta").pack(side="left")
                 vd = tk.StringVar(value="%g" % off["delta"]); ttk.Entry(r, textvariable=vd, width=8).pack(side="left", padx=(4, 2))
-                ttk.Label(r, text="%s ahead of the leader (from each center)" % unit, foreground="#777").pack(side="left")
+                ttk.Label(r, text="%s ahead of the leader (from each center)" % unit, foreground=MUTED).pack(side="left")
                 ttk.Label(r, text="time delta / phase").pack(side="left", padx=(14, 0))
                 vp = tk.StringVar(value="%g" % off["phase_s"]); ttk.Entry(r, textvariable=vp, width=7).pack(side="left", padx=(4, 2))
-                ttk.Label(r, text="s behind the leader (sine, sweep, ramps)", foreground="#777").pack(side="left")
+                ttk.Label(r, text="s behind the leader (sine, sweep, ramps)", foreground=MUTED).pack(side="left")
                 self.grp_vars[mc.id] = (vd, vp)
                 vd.trace_add("write", lambda *a: self._group_strip_changed()); vp.trace_add("write", lambda *a: self._group_strip_changed())
-            ttk.Label(self.grp_rows, text="Kept by Save System Config", foreground="#777", font=("TkDefaultFont", 8)).pack(anchor="w", pady=(3, 0))
+            ttk.Label(self.grp_rows, text="Kept by Save System Config", foreground=MUTED, font=("TkDefaultFont", 8)).pack(anchor="w", pady=(3, 0))
         finally:
             self._loading_grp = False
         if not self.grp_box.winfo_ismapped():
@@ -1502,17 +1504,17 @@ class TestPagesMixin:
         row = ttk.Frame(box); row.pack(anchor="w", fill="x")
         ttk.Label(row, text="Linear Gravity Feed-forward:").pack(side="left")
         e = ttk.Entry(row, textvariable=self.home_vars["ff"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["ff"] = e
-        ul = ttk.Label(row, text="", foreground="#777"); ul.pack(side="left"); self.home_unit_labels.append(("ff", ul))
+        ul = ttk.Label(row, text="", foreground=MUTED); ul.pack(side="left"); self.home_unit_labels.append(("ff", ul))
         ttk.Label(row, text="Rotational Gravity Torque (horizontal position):").pack(side="left", padx=(24, 0))
         e = ttk.Entry(row, textvariable=self.home_vars["gravity_nm"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_nm"] = e
-        ttk.Label(row, text="N m", foreground="#777").pack(side="left")
+        ttk.Label(row, text="N m", foreground=MUTED).pack(side="left")
         ttk.Label(row, text="Rotational Gravity Angle (horizontal):").pack(side="left", padx=(16, 0))
         e = ttk.Entry(row, textvariable=self.home_vars["gravity_zero_deg"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_zero_deg"] = e
-        ttk.Label(row, text="deg from ctr", foreground="#777").pack(side="left")
+        ttk.Label(row, text="deg from ctr", foreground=MUTED).pack(side="left")
         self.btn_save_cfg_params = ttk.Button(row, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
         self.row_cfg_params = row
         self.btn_save_cfg_params.pack(side="left", padx=(24, 3))
-        self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_params.pack(side="left", padx=4)
+        self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground=OK); self.lbl_cfg_saved_params.pack(side="left", padx=4)
 
     def _apply_type_fields(self):
         """Grey the fields that do not apply to the active motor's type, and mirror the gravity model into the
