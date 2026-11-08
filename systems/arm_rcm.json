@@ -72,11 +72,11 @@
       },
       "hold_on_enable": true,
       "manual": {
-        "jog": 2.0,
+        "jog": 5.0,
         "amplitude": 5.0,
         "period_s": 4.0,
-        "ramp_speed": 5.0,
-        "sweep_speed": 5.0,
+        "ramp_speed": 10.0,
+        "sweep_speed": 10.0,
         "margin": 3.0
       }
     },
@@ -226,6 +226,5 @@
     "A": {
       "skew": 12.0
     }
-  },
-  "description": "RCM test arm WITH the 12 kg RCM fixture: linears ff 205/225 N (estimate; recalibrate), search 500 N, effort clamp 800 N; rotary Kp 600 / Kd 20, 20 deg/s, Find Home 15/5/10/15."
+  }
 }

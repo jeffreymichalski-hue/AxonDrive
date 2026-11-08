@@ -25,7 +25,7 @@ def _root():
 
 def _source(dark):
     """The original banner for the theme (the standard one when the dark file is missing); None when no file is found."""
-    for name in (("axondrive_banner_dark.png", "axondrive_banner.png") if dark else ("axondrive_banner.png",)):
+    for name in (("axondrive_banner_dark.png", "axondrive_banner.png") if dark else ("axondrive_banner_light.png", "axondrive_banner.png")):
         path = os.path.join(_root(), "images", name)
         if os.path.exists(path):
             try:

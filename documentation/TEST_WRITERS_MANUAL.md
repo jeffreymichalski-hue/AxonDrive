@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.19.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.21.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -442,7 +442,9 @@ the move's own timeout for that step (how long a continuous sine or sweep runs).
 `enable`, `disable`, `deenergize`, `find_center` and `home` steps act on the whole group when any member is
 the step's node, and `coupled_move` runs the move on the group with the skew guard. A `system` step (params `config`: a file under systems/; optional `interfaces`: NIC names to tick) connects every
 ticked interface, loads the configuration and selects every motor, so a test can run from a cold window in user
-mode; in a parallel or timed test it runs before the node lists start. `tests/t_A001.json` is the
+mode (the step does this itself: the Connect button's jump to the Robots page is not used during a test). When no `config` is given and none is loaded,
+the step identifies the robot from the motors found, as the Robots page does: exactly one saved configuration whose motors fit is loaded, and with several or
+none the discovery defaults stay; in a parallel or timed test it runs before the node lists start. `tests/t_A001.json` is the
 RCM tester: it opens with a `system` step for arm.json, then group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
 (`mL_A001`, `mR_A001`) for 30 s, and de-energize; PASS means every step passed.
 

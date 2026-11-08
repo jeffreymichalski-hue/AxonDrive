@@ -26,6 +26,8 @@
 | 0.8.17 | the **Robots page** is one flow - choose the robot, choose its system configuration, Apply - and Apply now loads the configuration **and selects the motors** (the Select page's work); the robot cards use **photos** (A2, A2.5, A3, the Torso Arm cleaned on white, an A3 Wheelbase mock-up) with the type label drawn on them |
 | 0.8.18 | the top bar has the connection **state** (plain coloured text with a dot) and a **Connect / Disconnect button** (solid, raised, green or slate) that changes it; Disconnect brings the motors to rest and closes the buses |
 | 0.8.19 | after a connect the **Robots page opens by itself** and identifies the robot from the motors found; when exactly one saved configuration fits it is loaded and the motors are selected with no further step; the **motor names and the system configuration controls moved from Connection to Robots**; **Load file ...** and **Browse ...** load any system configuration file; the top bar's state and button are documented with a picture |
+| 0.8.20 | **Configure opens on the Robots page**; the **simulator window draws every simulated motor** (two linear and one rotary for the arm), not just the active one; a test's own **system step** no longer jumps to the Robots page and, with no configuration named, identifies the robot from the motors found |
+| 0.8.21 | **Settings** window (default mode, units, color theme) - they are settings, not parameters, so the Application group is gone from the Parameter Manager; a real **light theme** (palette, launch screen, banner); **changed parameters are visible**: summary line, sidebar badge, Changes window and journal file, and a diff before a configuration is loaded |
 
 ## 2. Testing this version
 
@@ -35,14 +37,14 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.19 and the menu footer reads v0.8.19.
+- [ ] The window title reads AxonDrive 0.8.21 and the menu footer reads v0.8.21.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.
 
 ### The simulator window and the whole simulated run
 
-- [ ] With `--sim`: Connection, tick the simulator box, Connect; Select, select all three motors: the **Simulator view** window opens (the drawn actuator, under a banner reading AxonDrive Simulator with the E-STOP state and button), and the terminal shows no traceback. Click each motor's tab: the window follows, with no traceback.
+- [ ] With `--sim`: Connect (top right) and let the Robots page select the three motors. The **simulator window** opens with **three drawings, one per motor**: two linear stages named ML_001 and ML_002 and a rotary named MR_003, each moving with its own motor (enable a motor and move it: only its drawing moves). It has the banner reading AxonDrive Simulator with the E-STOP state and button, and the terminal shows no traceback. Click each motor's tab: no traceback.
 - [ ] Enable a motor, open Test, run the simulated test **t_R001** (select it in the list, Run): it runs to a PASS and writes its report, with the Simulator view moving along and no traceback in the terminal.
 - [ ] Open Help: the window opens with its banner (AxonDrive Help) and the E-STOP row, with no traceback.
 
@@ -66,6 +68,20 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 - [ ] With a motor selected and a window open, the **cycles** number keeps counting up and wkc miss stays at 0. (On the bench the same numbers are also in the window's own banner.)
 - [ ] Click the panel's **E-STOP** with the Configure window open: the drives are disabled and the ESTOP line changes, as it does from the launch page.
 - [ ] Press the window's **Fit** icon: the window fills the frame down to the panel's strip and does not cover the panel. Drag the bottom edge down: the window grows to the bottom of the frame and the panel is drawn over its corner, still in view. Make the main window smaller: the panel is still in view.
+
+### Settings, the light theme and visible changes
+
+- [ ] Launch menu, **Settings**: a window opens with Default mode, Angle unit, Length unit and Color theme, each marked "default". Pick **rad**: the label turns bold with "changed from default (deg)", and an angle on the Move page now reads in radians at once. Pick **deg** again.
+- [ ] Pick **Light** under Color theme: the message says it takes effect at the next start and **Restart now to apply the theme** appears. Press it (nothing enabled, no test running): AxonDrive restarts in the light theme. Check the launch menu, the top bar, the Connection state and button, the status panel, a Configure page, the Test page and the Monitor plot for text you cannot read, and tell me where. Go back to Dark the same way. **Reset all to defaults** returns every setting.
+- [ ] Parameters: the table no longer has an Application group; choosing "Master safety timing (fixed in the code)" shows three grey rows.
+- [ ] **Changes are visible.** Connect in the simulator, let Robots load a configuration, open Parameters and change a limit: the line above the table reads Unsaved: 1, the **Parameters** item in the sidebar shows a 1 (also while you are on another page), the row is amber. **Changes ...** lists it with your user name, the motor, was and now. Save: the badge clears and the row turns green. Reset selected: a second entry, "reset". Quit and start again: **Changes ...** still lists them (they are in `changelog/param_changes.jsonl`).
+- [ ] **Apply lists what it changes.** Change a value, then Robots, choose the card, Assign file, Apply: a window lists the values the file would change (motor, parameter, now, in the file) with **Load it** and **Cancel**. Cancel changes nothing.
+
+### Configure on the Robots page, and a test's own setup
+
+- [ ] On the launch menu choose **Configure**: the window opens **on the Robots page**, not on Connection or the page you last used. Choose Test, then Configure again: Robots again.
+- [ ] **A test sets itself up.** Press **Disconnect** (or start fresh), open **Test**, select `t_R001` and press Run **without** connecting by hand. Its first steps connect every ticked interface, load the configuration and select the motors, and the next steps enable them: the progress table shows each step PASS in turn, the page does **not** jump to Robots, and the test ends with a PASS and a report. (With a test that names no `config`: if exactly one saved configuration fits the motors found it is loaded; the Status Log says "system step: identified the robot, loaded ...".)
+- [ ] Do the same from the Configure window (developer mode): the same result, and the Robots page stays out of the way while the test runs.
 
 ### After a connect: identify, load, select
 

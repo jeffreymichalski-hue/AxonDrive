@@ -3,8 +3,9 @@ limits, units and a short explanation, and a manager that reads and writes the v
 
 Like QGroundControl's parameter screen, a parameter has a name, a group it is listed under, a default value, the value
 now, and the value saved. Nothing here owns the values: a motor parameter lives in the system configuration
-(the MotorCfg of that motor, saved in systems/*.json) and an application parameter lives in axondrive_settings.json.
-The pages of the GUI read and write the same places, so a value set here shows on its page and the other way round.
+(the MotorCfg of that motor, saved in systems/*.json); the few master-wide ones (safety timing) are fixed in the code. Application
+settings (default mode, units, color theme) are NOT parameters: see appsettings.py. The pages of the GUI read and write the same places, so a value
+set here shows on its page and the other way round. Every change is also recorded in a change journal (who, when, old value, new value).
 
 Units: a parameter's default, minimum and maximum are in STORAGE units (SI for positions and speeds: rad, rad/s, m, m/s).
 The manager takes and gives DISPLAY units (deg, deg/s, mm, mm/s) - what the GUI pages show.
@@ -17,7 +18,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import master as _master
@@ -25,8 +26,8 @@ from . import motion as _motion
 from . import syscfg as S
 
 SCOPE_APP, SCOPE_MOTOR = "app", "motor"
-GROUP_ORDER = ("Limits", "Home", "Manual", "Control", "Mechanics", "Safety", "Application")
-CATEGORIES = ("Safety", "Motion", "Control", "Mechanics", "Behavior", "Application")
+GROUP_ORDER = ("Limits", "Home", "Manual", "Control", "Mechanics", "Safety")
+CATEGORIES = ("Safety", "Motion", "Control", "Mechanics", "Behavior")
 
 # when a changed value takes effect
 APPLY_TEXT = {
@@ -44,7 +45,7 @@ class ParamDef:
     name: str                       # unique, upper case: LIM_MAX_VEL
     group: str                      # the list it appears in (GROUP_ORDER)
     category: str                   # what it is for (CATEGORIES)
-    scope: str                      # SCOPE_MOTOR: one value per motor; SCOPE_APP: one for the application
+    scope: str                      # SCOPE_MOTOR: one value per motor; SCOPE_APP: one for the master (fixed)
     ptype: str                      # "float" | "int" | "bool" | "enum"
     default: object                 # storage units: a number, or {"rotary": x, "linear": y}
     units: object = ""              # display units: a string, or {"rotary": "deg", "linear": "mm"}
@@ -53,7 +54,7 @@ class ParamDef:
     min: Optional[float] = None     # storage units; for a motor parameter a number or {"rotary":, "linear":}
     max: Optional[float] = None
     choices: Tuple = ()             # for "enum"
-    store: str = ""                 # limits | home | manual | gains | travel | hold | settings | constant
+    store: str = ""                 # limits | home | manual | gains | travel | hold | constant
     key: str = ""                   # the key inside that store
     si: Optional[str] = None        # "pos" or "vel": kept in rad or m, shown in deg or mm
     apply: str = "page"
@@ -198,15 +199,6 @@ PARAMS: List[ParamDef] = [
     _p("SAF_ENABLE_TIMEOUT_S", "Safety", "Safety", SCOPE_APP, "float", _master.ENABLE_STEP_TIMEOUT_S, units="s", store="constant", key="ENABLE_STEP_TIMEOUT_S", apply="fixed", expert=True,
        short="Longest wait for each step of the enable sequence.",
        long="The CiA 402 enable walks through Shutdown, Switch On and Enable Operation; each step must be confirmed within this time. Fixed in master.py for now."),
-    # ---------------------------------------------------------------- Application
-    _p("APP_UNITS_ROT", "Application", "Application", SCOPE_APP, "enum", "deg", choices=("deg", "rad"), store="settings", key="units", apply="restart",
-       short="Angle unit on the pages.", long="Degrees or radians for every angle and angular speed an operator types or reads. Positions are stored in radians either way."),
-    _p("APP_UNITS_LIN", "Application", "Application", SCOPE_APP, "enum", "mm", choices=("mm", "in"), store="settings", key="units_linear", apply="restart",
-       short="Length unit on the pages.", long="Millimeters or inches for every length and linear speed. Positions are stored in meters either way."),
-    _p("APP_MODE", "Application", "Application", SCOPE_APP, "enum", "developer", choices=("developer", "user"), store="settings", key="mode", apply="restart",
-       short="The mode AxonDrive starts in.", long="Developer mode shows every page and the editing buttons; user mode shows only Test and Monitor. The Mode button in the application still switches while it runs."),
-    _p("APP_THEME", "Application", "Application", SCOPE_APP, "enum", "dark", choices=("dark", "light"), store="settings", key="theme", apply="restart",
-       short="Color theme.", long="Dark matches the launch screen; light is the look before 0.8.3. Changing it takes effect at the next start (AXONDRIVE_THEME overrides it)."),
 ]
 
 DEFS: Dict[str, ParamDef] = {d.name: d for d in PARAMS}
@@ -240,8 +232,113 @@ def _fmt(v):
     return str(v)
 
 
+@dataclass
+class Change:
+    """One recorded change of one parameter (the change journal; AxonFleet will version these)."""
+    ts: str
+    who: str
+    robot: str          # the robot tag of the system configuration ("torso_arm", ...)
+    config: str         # the file name of the system configuration
+    motor: str          # motor id in the configuration
+    label: str          # its name on the pages
+    name: str           # parameter
+    old: object
+    new: object
+    units: str
+    source: str         # ui | reset | import | revert | load
+
+    def line(self) -> str:
+        return "%s  %-8s %-18s %s: %s -> %s %s" % (self.ts, self.label, self.name, self.source, _fmt(self.old), _fmt(self.new), self.units)
+
+
+class ChangeJournal:
+    """The record of parameter changes, shared by every page of one application: kept in memory (oldest first) and, with a path,
+    appended to a JSON-lines file so it survives a restart. AxonFleet reads these lines to version a robot's configuration."""
+    def __init__(self, path: Optional[str] = None):
+        self.entries: List[Change] = []
+        self.path = path
+        self._listeners: List[Callable[[Change], None]] = []
+
+    def add_listener(self, fn):
+        self._listeners.append(fn)
+
+    def add(self, ch: Change):
+        self.entries.append(ch)
+        del self.entries[:-5000]
+        if self.path:
+            try:
+                os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(asdict(ch)) + "\n")
+            except (OSError, ValueError):
+                pass                                   # the journal is a record, never a reason to refuse a change
+        for fn in list(self._listeners):
+            fn(ch)
+
+    def load(self, limit: int = 500) -> int:
+        """Read the last `limit` lines of the file into memory (the earlier sessions). Returns how many were read."""
+        n = 0
+        if self.path and os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as fh:
+                lines = fh.readlines()[-limit:]
+            for ln in lines:
+                try:
+                    self.entries.insert(n, Change(**json.loads(ln))); n += 1
+                except (ValueError, TypeError):
+                    continue
+        return n
+
+
+def journal_of(app) -> Optional["ChangeJournal"]:
+    """The application's shared change journal, or None (a page built without one keeps its own)."""
+    j = getattr(app, "journal", None)
+    return j if isinstance(j, ChangeJournal) else None
+
+
+def _who() -> str:
+    try:
+        import getpass
+        return getpass.getuser()
+    except Exception:
+        return "?"
+
+
+@dataclass
+class Diff:
+    motor: str
+    label: str
+    name: str
+    mine: object        # the value now
+    theirs: object      # the value in the other configuration
+    units: str
+
+
+def diff_configs(cur: "S.SystemConfig", other: "S.SystemConfig"):
+    """What loading `other` over `cur` would change, as QGroundControl's Load Parameters dialog lists it.
+    Returns (diffs, unchanged, only_here, only_there): the Diff list of values that differ, how many values are the same,
+    and the motor ids that exist in one configuration only (matched by motor id)."""
+    ma, mb = ParamManager(lambda: cur), ParamManager(lambda: other)
+    diffs, same = [], 0
+    theirs = {m.id: j for j, m in enumerate(other.motors)}
+    for i, m in enumerate(cur.motors):
+        j = theirs.get(m.id)
+        if j is None:
+            continue
+        for d in PARAMS:
+            if d.scope != SCOPE_MOTOR:
+                continue
+            a, b = ma.value(d.name, i), mb.value(d.name, j)
+            if ParamManager._same(a, b):
+                same += 1
+            else:
+                diffs.append(Diff(m.id, m.label(), d.name, a, b, d.units_for(m.type)))
+    here = {m.id for m in cur.motors}
+    return diffs, same, [m.id for m in cur.motors if m.id not in theirs], [m.id for m in other.motors if m.id not in here]
+
+
 class ParamManager:
-    def __init__(self, syscfg: Callable[[], "S.SystemConfig"], on_dirty: Optional[Callable[[], None]] = None):
+    def __init__(self, syscfg: Callable[[], "S.SystemConfig"], on_dirty: Optional[Callable[[], None]] = None, journal_path: Optional[str] = None,
+                 journal: Optional["ChangeJournal"] = None):
         """syscfg: returns the application's current SystemConfig (it is replaced when a file is loaded).
         on_dirty: called after a motor parameter changes, so the application can mark the configuration unsaved."""
         self._cfg = syscfg
@@ -249,6 +346,8 @@ class ParamManager:
         self._listeners: List[Callable[[str, Optional[int]], None]] = []
         self._batch = False                            # while True, changes are collected and announced once at the end
         self._disk_cache = (None, None, None)          # (path, mtime, SystemConfig)
+        self._j = journal if journal is not None else ChangeJournal(journal_path)     # shared by the pages when the application passes one
+        self.source = "ui"                             # who is changing: ui | reset | import | revert | load
 
     # ------------------------------------------------------------ listing
     def add_listener(self, fn):
@@ -307,8 +406,6 @@ class ParamManager:
             return (bool(v), v if v else None)
         if d.store == "hold":
             return (True, bool(mc.hold_on_enable))
-        if d.store == "settings":
-            return (d.key in settings, settings.get(d.key))
         if d.store == "constant":
             return (False, getattr(_master, d.key))
         raise ValueError("unknown store %r for %s" % (d.store, d.name))
@@ -429,14 +526,14 @@ class ParamManager:
         if not ok:
             return False, v
         d = DEFS[name]
-        if d.scope == SCOPE_APP:
-            _motion.save_settings({d.key: v})
-            self._notify(name, None)
-            return True, "%s = %s - saved. %s" % (name, _fmt(v), APPLY_TEXT[d.apply])
+        if d.apply == "fixed":
+            return False, "%s is fixed in the code" % name
         mc = self._motor(motor)
+        old = self.value(name, motor)
         raw = v if d.ptype in ("bool", "enum", "int") else v / d.factor(mc.type)
         self._store_set(d, mc, raw)
         self._dirty()
+        self._record(d, mc, old, self.value(name, motor))
         self._notify(name, motor)
         return True, ("%s = %s %s" % (name, _fmt(v), d.units_for(mc.type))).strip() + " - not saved yet"
 
@@ -444,7 +541,46 @@ class ParamManager:
         d = DEFS[name]
         if d.apply == "fixed":
             return False, "%s is fixed in the code" % name
-        return self.set(name, self.default(name, motor), motor)
+        with self._source("reset"):
+            return self.set(name, self.default(name, motor), motor)
+
+    @property
+    def journal(self) -> List[Change]:
+        """Every change recorded, oldest first."""
+        return self._j.entries
+
+    @property
+    def journal_path(self):
+        return self._j.path
+
+    @journal_path.setter
+    def journal_path(self, v):
+        self._j.path = v
+
+    @contextlib.contextmanager
+    def _source(self, src):
+        prev, self.source = self.source, src
+        try:
+            yield
+        finally:
+            self.source = prev
+
+    def _record(self, d: "ParamDef", mc, old, new):
+        if self._same_value(old, new):
+            return
+        cfg = self._cfg()
+        ch = Change(time.strftime("%Y-%m-%d %H:%M:%S"), _who(), getattr(cfg, "robot", "") or "", os.path.basename(cfg.path or ""),
+                    mc.id, mc.label(), d.name, old, new, d.units_for(mc.type), self.source)
+        self._j.add(ch)
+
+    def summary(self) -> Dict[str, int]:
+        """Across every motor: how many parameters are unsaved (differ from the file) and changed (differ from the default)."""
+        out = {"unsaved": 0, "changed": 0}
+        for i, _mid, _l, _t in self.motors():
+            for r in self.rows(i):
+                if r.state in out:
+                    out[r.state] += 1
+        return out
 
     @contextlib.contextmanager
     def _batched(self):
@@ -548,7 +684,7 @@ class ParamManager:
 
     # ------------------------------------------------------------ saving, reverting
     def save(self) -> str:
-        """Save the system configuration (the motor parameters) to its file. Application parameters are already saved.
+        """Save the system configuration (the motor parameters) to its file. 
         Raises ValueError when the configuration has no file name yet (the application then asks for one)."""
         cfg = self._cfg()
         if not cfg.path:
@@ -561,7 +697,13 @@ class ParamManager:
         cfg = self._cfg()
         if not cfg.path or not os.path.exists(cfg.path):
             raise ValueError("there is no saved file to revert to")
+        before = {(m.id, d.name): self.value(d.name, i) for i, m in enumerate(cfg.motors) for d in PARAMS if d.scope == SCOPE_MOTOR}
         cfg.adopt(S.SystemConfig.load(cfg.path))
+        with self._source("revert"):
+            for i, m in enumerate(cfg.motors):
+                for d in PARAMS:
+                    if d.scope == SCOPE_MOTOR and (m.id, d.name) in before:
+                        self._record(d, m, before[(m.id, d.name)], self.value(d.name, i))
         self._notify("*", None)
         return len(cfg.motors)
 
@@ -615,7 +757,7 @@ class ParamManager:
                 else:
                     problems.append("%s: %s" % (who, msg))
 
-        with self._batched():
+        with self._batched(), self._source("import"):
             apply_block(data.get("app", {}), None, "application")
             by_id = {mid: i for i, mid, _l, _t in self.motors()}
             for mid, ent in data.get("motors", {}).items():

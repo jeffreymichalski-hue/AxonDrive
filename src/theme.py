@@ -1,7 +1,9 @@
-"""AxonDrive colors. The dark theme matches the launch screen; the light theme is the look AxonDrive had before 0.8.3.
+"""AxonDrive colors. The dark theme matches the launch screen; the light theme is a bright version of the same design (white fields,
+cool gray pages, the same green accent darkened to read on white) for daylight and print.
 
-Choose with the environment variable AXONDRIVE_THEME=light|dark, or "theme" in axondrive_settings.json;
-the default is dark. The palette is read once, when this module is first imported.
+Choose in the Settings window (launch menu), with the environment variable AXONDRIVE_THEME=light|dark, or "theme" in
+axondrive_settings.json; the default is dark. The palette is read once, when this module is first imported, so a change
+takes effect at the next start (Settings offers Restart now).
 
 Only the stdlib is needed to import this file; apply() imports Tk when it is called.
 """
@@ -32,19 +34,25 @@ DARK = dict(
 
 LIGHT = dict(
     NAME="light",
-    BG="#dcdad5", FIELD="#f8f9fa", PANEL2="#d0d4d8", EDGE="#bbbbbb",
-    TEXT="black", MUTED="#666666", DISABLED_FG="#999999",
-    ACCENT="#0b7285", SELECT_BG="#0b7285",
-    BTN="#0b7285", BTN_HOVER="#095c6b", BTN_DISABLED="#9aa5ab", BTN_DISABLED_FG="#eeeeee",
-    RED_BTN="#c92a2a", WARN_BTN="#e8590c",
-    OK="#2b8a3e", BAD="#c92a2a", WARN="#e8590c",
-    TITLE_BG="#d0d4d8",
-    ACTUATOR_BG="#f4f4f4", ACT_TEXT="#111111", ACT_TEXT2="#333333", ACT_CAPTION="#666666",
-    PLOT_BG="white", PLOT_GRID="#eeeeee", PLOT_GRID2="#dddddd", PLOT_TEXT="#999999",
+    BG="#eef1f4",               # page background: a cool light gray
+    FIELD="#ffffff",            # entries, lists, tables, the log
+    PANEL2="#e1e6eb",           # raised surfaces: tabs, headings, title bars
+    EDGE="#c3cbd3",
+    TEXT="#1a1f24",
+    MUTED="#58636d",
+    DISABLED_FG="#8b959e",
+    ACCENT="#16794a",           # the launch screen's green, darkened to read on white
+    SELECT_BG="#1f7a45",
+    BTN="#1f7a45", BTN_HOVER="#17633a", BTN_DISABLED="#a3acb4", BTN_DISABLED_FG="#f4f6f8",
+    RED_BTN="#c92a2a", WARN_BTN="#c4510c",
+    OK="#1c7a46", BAD="#c4261d", WARN="#a85a08",
+    TITLE_BG="#e1e6eb",
+    ACTUATOR_BG="#f5f7f9", ACT_TEXT="#14181c", ACT_TEXT2="#38424b", ACT_CAPTION="#58636d",
+    PLOT_BG="#ffffff", PLOT_GRID="#eceff2", PLOT_GRID2="#d9dee3", PLOT_TEXT="#6b757e",
     PALETTE=("#0b7285", "#2b8a3e", "#e8590c", "#862e9c", "#c92a2a", "#1864ab", "#5f3dc4", "#495057"),
-    CHIP_OFF_BG="#d0d4d8", CHIP_OFF_FG="#555555",
-    ROW_ACTIVE="#dfeef2",
-    BANNER_BG="white", BANNER_FILE="axondrive_banner.png",
+    CHIP_OFF_BG="#e1e6eb", CHIP_OFF_FG="#4b565f",
+    ROW_ACTIVE="#d5ecdf",
+    BANNER_BG="#ffffff", BANNER_FILE="axondrive_banner_light.png",
 )
 
 
@@ -86,10 +94,8 @@ def _try(fn, *a, **kw):
 
 
 def apply(root):
-    """Dark ttk styles and Tk defaults for every widget created afterwards. Does nothing for the light theme.
+    """ttk styles and Tk defaults for the chosen theme, for every widget created afterwards.
     Call right after the root window exists, before any widget is built."""
-    if not is_dark():
-        return
     from tkinter import ttk
     st = ttk.Style(root)
     _try(st.theme_use, "clam")

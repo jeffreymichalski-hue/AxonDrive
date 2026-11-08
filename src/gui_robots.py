@@ -22,14 +22,22 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
 
+from . import params as P
 from . import robot_icons as RI
 from . import robots as R
+from . import syscfg as S
 from . import theme as T
 
 CARD_W, CARD_PIC = 176, (150, 210)           # the photos are portrait (300 x 420)
 DETAIL_PIC = (190, 266)
 HEAD_PIC = (76, 106)
 FILTERS = ("All",) + R.CATEGORIES
+
+
+def _ask_diff(parent, title, summary, diffs):
+    """The list of values a load would change, with Load it / Cancel (a function so the tests can answer it)."""
+    from .gui_params import DiffDialog
+    return DiffDialog.ask(parent, title, summary, diffs)
 
 
 class RobotsFrame(ttk.Frame):
@@ -312,6 +320,24 @@ class RobotsFrame(ttk.Frame):
             return
         self._apply_config(c, r, confirm=True)
 
+    def _confirm_load(self, c, for_):
+        """Ask before a configuration replaces the motors' parameters, and say what it would change: the values that differ are listed
+        (the motor, the parameter, now, in the file), as QGroundControl lists them when a parameter file is loaded."""
+        tail = ("\n\nThe motors are then selected: every Axon found is read and started." if self._auto else "")
+        head = ("Clicking 'Apply' loads the system configuration %s%s.\n\nThe names, limits, home speeds, move defaults and couplings of the motors "
+                "are replaced by the ones in the file. The motors found must match the file (number, order and type). Nothing is written to the drives." % (c.file, for_))
+        try:
+            diffs, same, here, there = P.diff_configs(self.app.syscfg, S.SystemConfig.load(c.path))
+        except Exception:
+            diffs, same, here, there = None, 0, [], []
+        if not diffs:
+            note = "\n\nNo parameter value differs from what the motors have now." if diffs == [] else ""
+            return messagebox.askyesno("Apply", head + note + tail, parent=self)
+        more = ("  %d motor%s in the file %s not among the motors found." % (len(there), "" if len(there) == 1 else "s", "is" if len(there) == 1 else "are")) if there else ""
+        summary = "%s loads %d parameter value%s that differ from what the motors have now (%d already match).%s%s" % (
+            c.file, len(diffs), "" if len(diffs) == 1 else "s", same, more, tail.replace("\n\n", "  "))
+        return _ask_diff(self, "Apply %s" % c.file, summary, diffs)
+
     def _apply_config(self, c, r, confirm=True):
         """Load the system configuration c (a robots.ConfigInfo) for the robot type r (or none) and, with the tick on, select the motors.
         confirm: ask first (the buttons do; the automatic setup after a connect does not). Returns True when it was loaded."""
@@ -322,10 +348,7 @@ class RobotsFrame(ttk.Frame):
                                     "A system configuration is matched against the motors that were found: their number, order and type.", parent=self)
             self._status("Connect the EtherCAT interfaces first (Connect, top right).", "warn")
             return False
-        if confirm and not messagebox.askyesno("Apply", "Clicking 'Apply' loads the system configuration %s%s.\n\nThe names, limits, home speeds, move "
-                                               "defaults and couplings of the motors are replaced by the ones in the file. The motors found must match the file "
-                                               "(number, order and type).%s Nothing is written to the drives." % (
-                                                   c.file, for_, "\n\nThe motors are then selected: every Axon found is read and started." if self._auto else ""), parent=self):
+        if confirm and not self._confirm_load(c, for_):
             return False
         if not self.app._try_load_syscfg(c.path):
             self._status("%s was not loaded (see the message)." % c.file, "bad")

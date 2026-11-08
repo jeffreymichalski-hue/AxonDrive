@@ -56,7 +56,7 @@ def test_every_parameter_can_be_found_from_the_sidebar():
         assert iid in [i.id for i in CP.search(d.name.lower())], d.name                       # typing its name finds the item that holds it
     assert CP.item_for_param("LIM_MAX_VEL") == "failsafes" and CP.item_for_param("SAF_DEADMAN_S") == "failsafes"          # the limits are on the Failsafes (Limits) page
     assert CP.item_for_param("TRV_WORKING") == "failsafes" and CP.item_for_param("MAN_JOG") == "motors"
-    assert CP.item_for_param("APP_THEME") == "parameters" and CP.item_for_param("GAIN_KP") == "drive_modes" and CP.item_for_param("LIM_MIN_BUS_V") == "battery"
+    assert CP.item_for_param("SAF_WKC_MISS") == "failsafes" and CP.item_for_param("GAIN_KP") == "drive_modes" and CP.item_for_param("LIM_MIN_BUS_V") == "battery"
     assert CP.item_for_param("NOT_A_PARAM") is None
 
 

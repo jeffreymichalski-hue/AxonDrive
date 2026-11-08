@@ -13,7 +13,7 @@ def _crop(im, x0, x1):
 
 
 def test_every_window_has_the_same_logo_and_figure_and_its_own_title():
-    for dark, name in ((True, "axondrive_banner_dark.png"), (False, "axondrive_banner.png")):
+    for dark, name in ((True, "axondrive_banner_dark.png"), (False, "axondrive_banner_light.png")):
         src = Image.open(os.path.join(HERE, "images", name)).convert("RGB")
         ims = {t: BN.render(t, dark) for t in TITLES}
         for t, im in ims.items():

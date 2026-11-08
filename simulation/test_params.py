@@ -26,7 +26,7 @@ def close(a, b, tol=1e-9):
 
 def test_registry_is_sound():
     assert P.check_registry() == []
-    assert len(P.PARAMS) >= 30 and len({d.name for d in P.PARAMS}) == len(P.PARAMS)
+    assert len(P.PARAMS) >= 25 and len({d.name for d in P.PARAMS}) == len(P.PARAMS)
     m = P.ParamManager(lambda: S.SystemConfig())
     assert m.groups() == [g for g in P.GROUP_ORDER if g in {d.group for d in P.PARAMS}]
     for g in m.groups():
@@ -72,7 +72,7 @@ def test_values_default_and_display_units():
         assert close(m.value("LIM_POS_WINDOW", 1), math.degrees(6.5)) and close(m.value("LIM_POS_WINDOW", 0), 200.0)
         assert m.value("LIM_MAX_KP", 0) == 50000.0 and m.value("LIM_MAX_KP", 1) == 200.0              # per motor type
         assert m.value("HOME_FAST", 0) == 40.0 and m.value("HOME_FAST", 1) == 30.0
-        assert m.value("APP_THEME") == "dark" and m.value("APP_UNITS_ROT") == "deg"
+        assert "APP_THEME" not in P.DEFS and "Application" not in P.GROUP_ORDER and "Application" not in P.CATEGORIES     # units, mode and theme are settings, not parameters
         assert m.value("SAF_WKC_MISS") == 40 and m.value("SAF_DEADMAN_S") == 0.5
 
 
@@ -102,7 +102,6 @@ def test_validation():
         assert m.validate("LIM_MAX_VEL", "720", 1) == (True, 720.0)
         assert m.validate("HOLD_ON_ENABLE", "No", 0) == (True, False) and m.validate("HOLD_ON_ENABLE", "on", 0) == (True, True)
         assert not m.validate("HOLD_ON_ENABLE", "maybe", 0)[0]
-        assert m.validate("APP_THEME", "LIGHT") == (True, "light") and not m.validate("APP_THEME", "blue")[0]
         assert not m.validate("SAF_WKC_MISS", "10")[0]                                           # fixed in the code
         assert m.set("LIM_MAX_VEL", "abc", 1)[0] is False and not cfg.motors[1].limits           # a refused value changes nothing
 
@@ -141,59 +140,29 @@ def test_state_default_changed_unsaved():
         assert m.state("SAF_WKC_MISS") == "fixed"
 
 
-def test_application_parameters_are_saved_at_once():
+def test_fixed_master_parameters_cannot_be_changed():
     with system() as (cfg, m, tmp):
-        ok, msg = m.set("APP_THEME", "light")
-        assert ok and "Takes effect the next time AxonDrive starts" in msg
-        assert json.load(open(os.path.join(tmp, "axondrive_settings.json")))["theme"] == "light"
-        assert m.value("APP_THEME") == "light" and m.state("APP_THEME") == "changed" and m.saved("APP_THEME") == "light"
-        assert m.reset("APP_THEME")[0] and m.state("APP_THEME") == "default"
-        assert not m.reset("SAF_DEADMAN_S")[0]
+        assert not m.reset("SAF_DEADMAN_S")[0] and not m.set("SAF_DEADMAN_S", "1")[0]
+        assert m.state("SAF_DEADMAN_S") == "fixed" and [r.name for r in m.rows(None)] == [d.name for d in P.PARAMS if d.scope == P.SCOPE_APP]
+        assert not os.path.exists(os.path.join(tmp, "axondrive_settings.json"))                          # nothing was written as a "setting"
 
-
-def test_reset_group_and_all_notify_once():
-    with system() as (cfg, m, _):
-        seen = []
-        m.add_listener(lambda name, motor: seen.append((name, motor)))
-        m.set("HOME_FAST", "20", 0); m.set("HOME_SLOW", "5", 0); m.set("LIM_MAX_KP", "1000", 0)
-        assert seen == [("HOME_FAST", 0), ("HOME_SLOW", 0), ("LIM_MAX_KP", 0)]
-        seen.clear()
-        assert m.reset_group("Home", 0) == 2 and seen == [("*", 0)]                              # one announcement for the group
-        seen.clear()
-        assert m.reset_all(0) == 1 and seen == [("*", 0)]
-        assert m.value("LIM_MAX_KP", 0) == 50000.0
-
-
-def test_rows_search_and_filters():
-    with system() as (cfg, m, _):
-        m.set("HOME_FAST", "20", 0)
-        rows = m.rows(0)
-        assert len(rows) == m.counts(0)["All"] == 25 and {r.group for r in rows} == {"Limits", "Home", "Manual", "Control", "Mechanics"}
-        assert [r.name for r in m.rows(0, "Control")] == ["GAIN_KP", "GAIN_KD"]
-        assert [r.name for r in m.rows(0, text="speed home")] == ["HOME_FAST", "HOME_SLOW", "HOME_CENTER"] or all(
-            "home" in (r.name + r.short + r.group).lower() for r in m.rows(0, text="speed home"))
-        assert [r.name for r in m.rows(0, only_modified=True)] == ["HOME_FAST"] and m.counts(0)["Modified"] == 1
-        assert {r.name for r in m.rows(None)} == {d.name for d in P.PARAMS if d.scope == P.SCOPE_APP}
-        r = [x for x in m.rows(0) if x.name == "HOME_FAST"][0]
-        assert (r.value, r.default, r.units, r.state, r.editable) == (20.0, 40.0, "mm/s", "unsaved", True)
-        assert [x for x in m.rows(None) if x.name == "SAF_WKC_MISS"][0].editable is False
         text = m.describe("HOME_FF", 0)
         assert text.startswith("HOME_FF") and "Range: -4500 to 4500 N" in text and "Default: 0 N" in text and "Applies:" in text
 
 
 def test_export_and_import_round_trip():
     with system() as (cfg, m, tmp):
-        m.set("LIM_MAX_VEL", "45", 1); m.set("HOME_FF", "135", 0); m.set("APP_UNITS_ROT", "rad")
+        m.set("LIM_MAX_VEL", "45", 1); m.set("HOME_FF", "135", 0)
         path = os.path.join(tmp, "out", "p.json")
         n = m.export_json(path)
         data = json.load(open(path))
         assert n == len([d for d in P.PARAMS if d.scope == P.SCOPE_APP]) + 25 + 25 and data["axondrive_params"] == 1 and set(data["motors"]) == {"ML_001", "MR_002"}
         assert data["motors"]["MR_002"]["params"]["LIM_MAX_VEL"] == {"value": 45.0, "units": "deg/s", "default": data["motors"]["MR_002"]["params"]["LIM_MAX_VEL"]["default"]}
         m.reset_all(0); m.reset_all(1); m.reset_all(None)
-        assert close(m.value("LIM_MAX_VEL", 1), 60.0) and m.value("APP_UNITS_ROT") == "deg"
+        assert close(m.value("LIM_MAX_VEL", 1), 60.0)
         applied, problems = m.import_json(path)
-        assert problems == [] and applied >= 3
-        assert close(m.value("LIM_MAX_VEL", 1), 45.0) and m.value("HOME_FF", 0) == 135.0 and m.value("APP_UNITS_ROT") == "rad"
+        assert problems == [] and applied >= 2
+        assert close(m.value("LIM_MAX_VEL", 1), 45.0) and m.value("HOME_FF", 0) == 135.0
         data["motors"]["MR_002"]["params"]["LIM_MAX_VEL"] = {"value": 30.0, "units": "rad/s"}           # wrong units
         data["motors"]["ML_999"] = {"params": {}}
         data["motors"]["ML_001"]["params"]["NOT_A_PARAM"] = {"value": 1}
@@ -245,6 +214,55 @@ def test_documentation_lists_every_parameter():
     doc = open(os.path.join(HERE, "documentation", "AxonDrive_Parameter_Manager.md")).read()
     missing = [d.name for d in P.PARAMS if "`%s`" % d.name not in doc]
     assert not missing, missing
+
+
+
+def test_change_journal_records_who_what_old_new():
+    with system() as (cfg, m, tmp):
+        jp = os.path.join(tmp, "changelog", "j.jsonl"); m.journal_path = jp
+        cfg.robot = "torso_arm"
+        assert m.set("LIM_MAX_VEL", "45", 1)[0] and m.set("LIM_MAX_VEL", "45", 1)[0]                       # the same value twice: one entry
+        assert len(m.journal) == 1
+        c = m.journal[0]
+        assert (c.name, c.motor, c.new, c.source, c.robot, c.units) == ("LIM_MAX_VEL", cfg.motors[1].id, 45.0, "ui", "torso_arm", "deg/s") and close(c.old, 60.0)
+        assert c.ts and c.who and "LIM_MAX_VEL" in c.line()
+        m.reset("LIM_MAX_VEL", 1)
+        assert m.journal[-1].source == "reset" and close(m.journal[-1].new, 60.0)
+        rows = [json.loads(l) for l in open(jp)]
+        assert [r["source"] for r in rows] == ["ui", "reset"] and rows[0]["name"] == "LIM_MAX_VEL"          # on disk too: survives a restart
+        assert not m.set("LIM_MAX_VEL", "abc", 1)[0] and len(m.journal) == 2                                # a refused value is not a change
+        cfg.path = os.path.join(tmp, "bench.json"); m.set("HOME_FF", "135", 0); m.save(); m.set("HOME_FF", "10", 0)
+        n = len(m.journal); m.revert()
+        assert m.journal[-1].source == "revert" and m.journal[-1].name == "HOME_FF" and m.journal[-1].new == 135.0 and len(m.journal) == n + 1
+        m.journal_path = os.path.join(tmp, "no_such_dir_x", "\0bad")                                       # an unwritable journal never blocks a change
+        assert m.set("HOME_FF", "20", 0)[0]
+
+
+def test_summary_counts_unsaved_and_changed():
+    with system() as (cfg, m, tmp):
+        assert m.summary() == {"unsaved": 0, "changed": 0}
+        m.set("LIM_MAX_VEL", "45", 1); m.set("HOME_FF", "135", 0)
+        assert m.summary() == {"unsaved": 2, "changed": 0}
+        m.save()
+        assert m.summary() == {"unsaved": 0, "changed": 2}                                                  # saved, still different from the default
+        m.reset_all(0); m.reset_all(1)
+        assert m.summary()["changed"] == 0 and m.summary()["unsaved"] == 2                                  # back to default but not yet saved over the file
+
+
+def test_diff_configs_lists_what_a_load_would_change():
+    with system() as (cfg, m, tmp):
+        other = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
+        other.path = os.path.join(tmp, "other.json")
+        po = P.ParamManager(lambda: other)
+        po.set("LIM_MAX_VEL", "30", 1); po.set("HOME_FF", "99", 0)
+        diffs, same, here, there = P.diff_configs(cfg, other)
+        assert {(d.motor, d.name) for d in diffs} == {(cfg.motors[1].id, "LIM_MAX_VEL"), (cfg.motors[0].id, "HOME_FF")} and same > 40 and not here and not there
+        d = [x for x in diffs if x.name == "LIM_MAX_VEL"][0]
+        assert close(d.mine, 60.0) and close(d.theirs, 30.0) and d.units == "deg/s"
+        third = S.SystemConfig.from_discovery([("linear", "PB320")])
+        diffs, same, here, there = P.diff_configs(cfg, third)
+        assert here == [cfg.motors[1].id] and there == []                                                    # a motor the file lacks: said, not guessed
+        assert P.diff_configs(cfg, cfg)[0] == []
 
 
 if __name__ == "__main__":

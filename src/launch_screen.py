@@ -14,11 +14,12 @@ import tkinter as tk
 
 from PIL import ImageTk          # an ImportError here makes the application open without a launch screen
 
+from . import config_pages as CP
 from . import launcher as L
 from . import theme as T
 from . import winframe as W
 
-COMING_SOON = ("work", "settings")
+COMING_SOON = ("work",)
 TITLES = {"configure": "Configure", "test": "Test", "analyze": "Analyze"}
 POLL_MS = 250
 GRIP, CORNER, TITLE_H = 5, 14, 32
@@ -144,6 +145,10 @@ class LaunchOverlay:
         self.help_window = None                      # the Help window, made the first time Help is opened
         self.help_frame = None
         self.help_header = None                      # the banner and E-STOP row at the top of the Help window
+        self.settings_open = False
+        self.settings_window = None                  # the Settings window, made the first time Settings is opened
+        self.settings_frame = None
+        self.settings_header = None
         self.hover = None
         self._base = None                            # the last backdrop picture (PIL)
         self._photo = self._menu_photo = self._status_photo = None
@@ -182,6 +187,7 @@ class LaunchOverlay:
         self.page = page
         self.window_open = True
         self.help_open = False
+        self.settings_open = False
         self.menu_open = False
         self.window.set_title(TITLES.get(page, "AxonDrive"))
         if page in TITLES:
@@ -195,7 +201,39 @@ class LaunchOverlay:
         self.page = "home"
         self.window_open = False
         self.help_open = False
+        self.settings_open = False
         self.menu_open = True
+        self._redraw()
+
+    def show_settings(self):
+        """The Settings window, like Help's: three quarters of the frame, centered, with the banner and the E-STOP row."""
+        if self.settings_window is None:
+            from .gui_settings import SettingsFrame
+            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)
+            win.set_title("Settings")
+            try:
+                from .gui_banner import BannerHeader
+                self.settings_header = BannerHeader(win.body, self.app, "Settings")
+                self.settings_header.pack(fill="x", side="top")
+            except Exception as e:                                                            # decoration: Settings opens without it
+                self.settings_header = None
+                self.app.log("the Settings banner could not be built (%s: %s); Settings opens without it" % (type(e).__name__, e))
+            try:
+                self.settings_frame = SettingsFrame(win.body, self.app)
+                self.settings_frame.pack(fill="both", expand=True)
+            except Exception:
+                win.destroy()
+                self.settings_header = self.settings_frame = None
+                raise
+            self.settings_window = win
+            self.settings_window.apply_default()
+        self.page = "settings"
+        self.settings_open = True
+        self.window_open = False
+        self.help_open = False
+        self.menu_open = False
+        self.settings_window.refit()
+        self.settings_frame.refresh()
         self._redraw()
 
     def show_help(self, topic=None, query=None):
@@ -223,6 +261,7 @@ class LaunchOverlay:
             self.help_window.apply_default()
         self.page = "help"
         self.help_open = True
+        self.settings_open = False
         self.window_open = False
         self.menu_open = False
         self.help_window.refit()
@@ -248,12 +287,14 @@ class LaunchOverlay:
             self.help_open = False
             self.menu_open = False
             self._redraw()
+        elif key == "settings":
+            self.app.open_settings()
         elif key == "help":
             self.app.open_help()
         elif key == "analyze":
             self.app.open_monitor()
         elif key == "configure":
-            self.app.open_app("developer")
+            self.app.open_app("developer", CP.PAGE["robots"])      # Configure opens on the Robots page: the robot first
         elif key == "test":
             self.app.open_app("user")
         else:                                        # close: the application's own orderly shutdown
@@ -278,8 +319,9 @@ class LaunchOverlay:
         """The windows that are shown sit above the backdrop; the ones that are not sit below it (still laid out, so their widgets
         keep working); the menu and the status panel are above everything, so the E-STOP and the cycle counts stay visible and clickable
         whichever window is open."""
-        shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else [])
-        for w in (self.window, self.help_window):
+        shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else []) \
+            + ([self.settings_window] if self.settings_open and self.settings_window is not None else [])
+        for w in (self.window, self.help_window, self.settings_window):
             if w is not None:
                 tk.Misc.lift(w)                      # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
         tk.Misc.lift(self.backdrop)
@@ -421,7 +463,7 @@ class LaunchOverlay:
             self._schedule()
 
     def _on_escape(self, _e=None):
-        if self.window_open or self.help_open:
+        if self.window_open or self.help_open or self.settings_open:
             return
         if self.menu_open:
             self.menu_open = False
@@ -435,4 +477,6 @@ class LaunchOverlay:
         self.window.refit()
         if self.help_window is not None:
             self.help_window.refit()
+        if self.settings_window is not None:
+            self.settings_window.refit()
         self._schedule()

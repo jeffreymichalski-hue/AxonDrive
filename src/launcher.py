@@ -17,19 +17,34 @@ BAR_H = 66
 STATUS_PAGES = ("home", "work", "configure", "test", "analyze", "help", "settings")     # every launch page keeps the status panel at the bottom right
 MENU_ITEMS = [("work", "Work"), ("test", "Test"), ("analyze", "Analyze"), ("configure", "Configure"),
               ("settings", "Settings"), ("help", "Help"), ("close", "Close")]
-COMING_SOON_PAGES = ("settings",)                             # plain pages; "work" has the Apollo picture, "help" and "analyze" open windows
+COMING_SOON_PAGES = ()                                        # plain pages (none now); "work" has the Apollo picture, "help", "settings" and "analyze" open windows
 
-PANEL = (22, 24, 28, 214)
-PANEL_EDGE = (255, 255, 255, 46)
-BAR = (16, 18, 21, 208)
-TILE = (255, 255, 255, 16)
-TILE_HOVER = (255, 255, 255, 46)
-TILE_EDGE = (255, 255, 255, 54)
-TEXT = (236, 238, 240, 255)
-MUTED = (186, 192, 198, 255)
-ACCENT = (52, 168, 98, 255)
-AMBER = (240, 160, 60, 255)
-RED = (255, 123, 114, 255)
+_PALETTES = {
+    "dark": dict(PANEL=(22, 24, 28, 214), PANEL_EDGE=(255, 255, 255, 46), BAR=(16, 18, 21, 208), TILE=(255, 255, 255, 16),
+                 TILE_HOVER=(255, 255, 255, 46), TILE_EDGE=(255, 255, 255, 54), TEXT=(236, 238, 240, 255), MUTED=(186, 192, 198, 255),
+                 ACCENT=(52, 168, 98, 255), AMBER=(240, 160, 60, 255), RED=(255, 123, 114, 255), BAR_TEXT=(206, 210, 214, 255)),
+    "light": dict(PANEL=(246, 248, 250, 228), PANEL_EDGE=(0, 0, 0, 50), BAR=(246, 248, 250, 228), TILE=(0, 0, 0, 12),
+                  TILE_HOVER=(0, 0, 0, 36), TILE_EDGE=(0, 0, 0, 48), TEXT=(26, 31, 36, 255), MUTED=(88, 99, 109, 255),
+                  ACCENT=(22, 121, 74, 255), AMBER=(168, 90, 8, 255), RED=(196, 38, 29, 255), BAR_TEXT=(52, 60, 68, 255)),
+}
+
+
+_light = False
+
+
+def use_palette(name):
+    """Dark or light colors for the bar, the menu and the panels (the module's constants are rebound; call before drawing)."""
+    global _light
+    _light = name == "light"
+    globals().update(_PALETTES["light" if _light else "dark"])
+    _bg_cache.clear() if "_bg_cache" in globals() else None
+
+
+try:
+    from . import theme as _theme
+    use_palette(_theme.NAME)
+except Exception:                                      # the picture module also runs without the rest of the program
+    use_palette("dark")
 
 TILE_W, TILE_H, GAP, PAD = 144, 64, 8, 10
 FOOTER_H = 70
@@ -116,8 +131,9 @@ def _shape(img, rect, radius, fill=None, outline=None, width=1, ss=4):
 _icons = {}
 
 
-def _icon(kind, size=34, color=TEXT, weight=7):
+def _icon(kind, size=34, color=None, weight=7):
     """Line icon on a 100 x 100 grid, drawn at 4x and shrunk. weight: stroke width on that grid."""
+    color = TEXT if color is None else color
     key = (kind, size, color, weight)
     if key in _icons:
         return _icons[key]
@@ -233,7 +249,7 @@ def _gradient(w, h, top=(34, 39, 46), bottom=(18, 20, 24)):
 
 
 def _background(w, h, page):
-    pic = page in ("home", "work", "configure", "test", "analyze", "help") and _apollo_src() is not None
+    pic = page in ("home", "work", "configure", "test", "analyze", "help", "settings") and _apollo_src() is not None
     reserve = BOTTOM_H if page in STATUS_PAGES else 0                  # the pages that show the status panel keep a strip for it under the picture
     key = (w, h, pic, reserve)
     if key not in _bg_cache:
@@ -429,13 +445,13 @@ def render(w, h, page="home", menu_open=False, hover=None, simulate=False, versi
     lay = layout()
     lx0, ly0, lx1, ly1 = lay["logo"]
     lit = menu_open or hover == "logo"
-    _shape(img, lay["logo"], 9, fill=(36, 40, 45, 255), outline=ACCENT if lit else (255, 255, 255, 80), width=2 if lit else 1)
+    _shape(img, lay["logo"], 9, fill=(36, 40, 45, 255), outline=ACCENT if lit else PANEL_EDGE, width=2 if lit else 1)
     lg = _logo_img(36)
     if lg is not None:
         img.alpha_composite(lg, (lx0 + (lx1 - lx0 - lg.width) // 2, ly0 + (ly1 - ly0 - lg.height) // 2))
     else:
         _text(img, ((lx0 + lx1) // 2, (ly0 + ly1) // 2), "AxD", 15, TEXT, bold=True, anchor="mm")
-    _text(img, (72, BAR_H // 2), status_text(page), 19, (206, 210, 214, 255), anchor="lm")
+    _text(img, (72, BAR_H // 2), status_text(page), 19, BAR_TEXT, anchor="lm")
     cr, sr = conn_rects(w)
     if simulate:
         _shape(img, sr, 12, outline=AMBER, width=1, fill=(240, 160, 60, 30))
@@ -495,9 +511,10 @@ def default_status():
     return {"state": ("no bus", None), "cycle": ("", None), "pos": "", "estop": ("ESTOP ?", None)}
 
 
-def _rgb(c, default=TEXT):
+def _rgb(c, default=None):
     """A Tk label colour as an RGBA tuple for the dark panel: unset, black and dark grey (made for a light
     background) become the panel's text colour; the rest is lightened a little."""
+    default = TEXT if default is None else default
     if not c:
         return default
     try:
@@ -506,6 +523,8 @@ def _rgb(c, default=TEXT):
         return default
     if max(r, g, b) < 120 and max(r, g, b) - min(r, g, b) < 24:
         return default
+    if _light:                                         # the light panel: the application's own colors read on it as they are
+        return (r, g, b, 255)
     return tuple(int(v * 0.75 + 255 * 0.25) for v in (r, g, b)) + (255,)
 
 

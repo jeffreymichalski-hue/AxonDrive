@@ -152,7 +152,7 @@ SECTIONS: Dict[str, Section] = {
 
 # parameters that belong to a sidebar item without being listed in a section
 _GROUP_ITEM = {"Limits": "failsafes", "Manual": "motors", "Mechanics": "failsafes", "Control": "drive_modes", "Home": "return_dock",
-               "Safety": "failsafes", "Application": "parameters"}
+               "Safety": "failsafes"}
 
 
 def item_for_param(name: str) -> Optional[str]:

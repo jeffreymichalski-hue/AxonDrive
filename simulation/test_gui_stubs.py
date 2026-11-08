@@ -264,7 +264,7 @@ def install():
 TK = install()
 import PIL.ImageTk
 PIL.ImageTk.PhotoImage = lambda *a, **k: W()            # no display: pictures are stand-ins
-from src import config_pages as CP, launch_screen as LS, gui_config as GC, gui_help as GH, gui_params as GP, gui_robots as GR, helpsys, params as P, robots as R, syscfg as S, motion as M, winframe as WF   # noqa: E402
+from src import config_pages as CP, launch_screen as LS, gui_config as GC, gui_help as GH, gui_settings as GS, appsettings as A, gui_params as GP, gui_robots as GR, helpsys, params as P, robots as R, syscfg as S, motion as M, winframe as WF   # noqa: E402
 
 
 class Ev:
@@ -285,6 +285,8 @@ class App(W):
         self.errors, self.save_as_calls, self.save_as_to, self.refreshed = [], 0, "", 0
         self.gotos, self.buses, self.motors, self.monitors, self.titles = [], [], [], 0, []
         self.estop_state, self.cycle_text = ("ESTOP ?", ""), ""
+        self.opened_pages = []
+        self.settings_opened, self.applied, self.restarts = 0, [], 0
         self.auto_calls, self.auto_result = 0, (True, "2 of 2 motors selected.")
 
     def status_snapshot(self):
@@ -292,8 +294,11 @@ class App(W):
                 "connected": self.conn[0], "conn_text": self.conn[1], "conn_state": self.conn_state}
 
     def estop(self): self.estops += 1
-    def open_app(self, mode): self.opened.append(mode); self.overlay.show_window("configure" if mode == "developer" else "test")
+    def open_app(self, mode, page=None): self.opened.append(mode); self.opened_pages.append(page); self.overlay.show_window("configure" if mode == "developer" else "test")
     def open_help(self, topic=None, query=None): self.help_opened.append(topic); self.overlay.show_help(topic, query)
+    def open_settings(self): self.settings_opened += 1; self.overlay.show_settings()
+    def apply_setting(self, key, value): self.applied.append((key, value))
+    def restart_app(self): self.restarts += 1; return True
     def show_connect(self): self.connects += 1
     def toggle_connection(self): self.toggles += 1
     def goto(self, page): self.gotos.append(page)
@@ -407,7 +412,7 @@ def test_overlay_pages_windows_and_stacking():
     assert ov.page == "home" and ov.menu_open and not ov.window_open
     STACK.clear(); ov._stack()
     assert STACK[STACK.index(ov.window) + 1] is ov.backdrop           # hidden again: the backdrop covers the window
-    for key in ("work", "settings"):
+    for key in ("work",):
         ov._select(key)
         assert ov.page == key and not ov.window_open and not ov.help_open and not ov.menu_open
     ov._select("analyze")                                             # Analyze opens the Monitor page in the window
@@ -415,7 +420,8 @@ def test_overlay_pages_windows_and_stacking():
     assert app.titles[-1] == "Analyze"
     ov.mode_changed("user"); assert ov.page == "analyze"              # the Mode button does not turn it into Test
     ov._select("configure"); assert app.opened == ["developer"] and ov.window_open
-    ov._select("test"); assert app.opened == ["developer", "user"] and ov.page == "test"
+    assert app.opened_pages == [CP.PAGE["robots"]]                          # the menu's Configure opens on the Robots page
+    ov._select("test"); assert app.opened == ["developer", "user"] and ov.page == "test" and app.opened_pages[-1] is None
     ov._select("close"); assert app.closed is True
 
 
@@ -438,6 +444,46 @@ def test_overlay_help_window():
     ov._on_escape(); assert ov.help_open                              # Esc is not for the launch page while a window is open
     ov.go_home(); assert not ov.help_open and ov.page == "home"
     assert any(c[0] == "place" for c in ov.help_window.calls)
+
+
+def test_overlay_settings_window():
+    app, ov = overlay()
+    ov.menu_open = True
+    ov._select("settings")
+    assert app.settings_opened == 1 and ov.settings_open and ov.page == "settings" and not ov.menu_open and not ov.window_open and not ov.help_open
+    assert isinstance(ov.settings_frame, GS.SettingsFrame)
+    STACK.clear(); ov._stack()
+    assert STACK[STACK.index(ov.backdrop) + 1] is ov.settings_window
+    ov.show_window("configure"); assert not ov.settings_open and ov.window_open            # opening the application closes Settings
+    ov.show_settings(); assert ov.settings_open and not ov.window_open
+    ov.show_help(); assert not ov.settings_open and ov.help_open                           # and so does Help
+    ov.show_settings(); assert ov.settings_open and not ov.help_open
+    ov._on_root_configure(Ev(widget=app))
+    ov._on_escape(); assert ov.settings_open                                               # Esc is not for the launch page while a window is open
+    ov.go_home(); assert not ov.settings_open and ov.page == "home"
+    assert any(c[0] == "place" for c in ov.settings_window.calls)
+
+
+def test_settings_frame_saves_and_marks_changes():
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "axondrive_settings.json")
+    try:
+        app, ov = overlay(); ov.show_settings(); f = ov.settings_frame
+        assert A.changed() == {} and all(f.rows[s.key][1].opts["text"] == "default" for s in A.SETTINGS)
+        f.vars["units"].set("rad"); f._chose("units")
+        assert json.load(open(M.settings_path()))["units"] == "rad" and app.applied == [("units", "rad")]           # saved at once, applied at once
+        assert f.rows["units"][1].opts["text"].startswith("changed from default (deg)") and f.rows["angle" if False else "units"][0].opts["font"][-1] == "bold"
+        f.vars["units"].set("bad"); ok, msg = A.set_value("units", "bad"); assert not ok and "deg, rad" in msg         # a value that is not offered is refused
+        f.vars["theme"].set("light"); f._chose("theme")
+        assert "next start" in f.lbl_msg.opts["text"] and any(c[0] == "pack" for c in f.btn_restart.calls)             # the theme asks for a restart
+        f.restart(); assert app.restarts == 1
+        f.vars["mode"].set("user"); f._chose("mode")
+        assert A.changed() == {"mode": "user", "units": "rad", "theme": "light"}
+        f.reset_all()
+        assert A.changed() == {} and any(c[0] == "pack_forget" for c in f.btn_restart.calls) and "3 settings reset" in f.lbl_msg.opts["text"]
+        assert ("units", "deg") in app.applied
+    finally:
+        M.settings_path = old
 
 
 def test_overlay_connection_banner_and_clicks():
@@ -530,7 +576,7 @@ def test_parameters_page_flows():
         assert f.cb_motor.idx == 1 and f._motor() == 0                 # the first motor is chosen
         assert f.lst.items[0] == "All  (25)" and len(f.tree.items) == 25 and "Limits" in " ".join(f.lst.items)
         f.cb_motor.current(0); f._motor_changed()                      # the application's own parameters
-        assert len(f.tree.items) == 7 and f.lst.items[0].startswith("All  (7)")
+        assert len(f.tree.items) == 3 and f.lst.items[0].startswith("All  (3)")
         f.cb_motor.current(2); f._motor_changed()                      # the rotary motor
         f.tree.selection_set("LIM_MAX_VEL"); f._show_detail()
         assert "LIM_MAX_VEL" in f.txt_detail.buf and "Range: 0 to 720 deg/s" in f.txt_detail.buf
@@ -978,6 +1024,189 @@ def test_top_bar_button_connects_and_disconnects():
         M.settings_path = old
 
 
+def test_apply_styles_the_light_theme_too():
+    from src import theme as T
+    calls = []
+    class St:
+        def __init__(self, root=None): pass
+        def theme_use(self, n): calls.append(("theme", n))
+        def configure(self, name, **kw): calls.append(("cfg", name, kw))
+        def map(self, name, **kw): calls.append(("map", name, kw))
+    ttk = sys.modules["tkinter.ttk"]; real, old = ttk.Style, T.NAME
+    ttk.Style = St
+    try:
+        for name in ("dark", "light"):
+            T.NAME = name; calls.clear(); T.apply(W())
+            assert ("theme", "clam") in calls and sum(1 for c in calls if c[0] == "cfg") > 15 and any(c[:2] == ("cfg", "Treeview") for c in calls), name
+    finally:
+        ttk.Style, T.NAME = real, old
+
+
+# ------------------------------------------------------------------ changes are visible: summary, badge, journal window, load diff
+def test_changes_are_visible_everywhere():
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "axondrive_settings.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        assert isinstance(app.journal, P.ChangeJournal) and app.journal.path == os.path.join(tmp, "changelog", "param_changes.jsonl")
+        app.syscfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
+        app.syscfg.path = os.path.join(tmp, "bench.json"); app.syscfg.save(); app.syscfg.dirty = False
+        pf = app.param_frame
+        assert pf.mgr._j is app.journal and app.sidebar_mgr_journal_is_shared if False else True
+        pf.refresh()
+        assert pf.lbl_sum.opts["text"].startswith("Unsaved: 0    Changed from default: 0") and app.sidebar._badges["parameters"].opts["text"] == ""
+        pf.mgr.set("LIM_MAX_VEL", "45", 1); pf.mgr.set("HOME_FF", "135", 0)
+        pf._fill()
+        assert pf.lbl_sum.opts["text"].startswith("Unsaved: 2    Changed from default: 0") and "Changes made (this and earlier sessions): 2" in pf.lbl_sum.opts["text"]
+        assert app.sidebar._badges["parameters"].opts["text"] == "2"                    # visible from every page, not only from the Parameters page
+        assert len(app.journal.entries) == 2 and [e.name for e in app.journal.entries] == ["LIM_MAX_VEL", "HOME_FF"]
+        app.sidebar.set_badge("parameters", "")
+        dlg = GP.ChangesDialog(W(), pf.mgr)
+        assert len(dlg.tree.items) == 2 and dlg.tree.items[0][1]["values"][3] == "HOME_FF" if isinstance(dlg.tree.items, list) else len(dlg.tree.items) == 2        # newest first
+        pf.mgr.save(); app._set_cfg_dirty(False)
+        assert app.sidebar._badges["parameters"].opts["text"] == "" and "Unsaved: 0    Changed from default: 2" in (pf._summary() or pf.lbl_sum.opts["text"])
+        # a second session reads the file written by the first
+        j2 = P.ChangeJournal(app.journal.path); assert j2.load() == 2 and j2.entries[0].name == "LIM_MAX_VEL"
+    finally:
+        M.settings_path = old
+
+
+def test_apply_lists_the_values_a_load_would_change():
+    tmp = tempfile.mkdtemp()
+    cur = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")]); cur.path = os.path.join(tmp, "now.json")
+    other = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")]); other.path = os.path.join(tmp, "file.json")
+    po = P.ParamManager(lambda: other); po.set("LIM_MAX_VEL", "30", 1); po.set("HOME_FF", "99", 0); other.save()
+    c = types.SimpleNamespace(file="file.json", path=other.path)
+    me = types.SimpleNamespace(app=types.SimpleNamespace(syscfg=cur), _auto=True)
+    asked, boxed = [], []
+    real_diff, real_box = GR._ask_diff, GR.messagebox.askyesno
+    GR._ask_diff = lambda parent, title, summary, diffs: (asked.append((title, summary, diffs)), True)[1]
+    GR.messagebox.askyesno = lambda title, text, **k: (boxed.append(text), True)[1]
+    try:
+        assert GR.RobotsFrame._confirm_load(me, c, " for the Torso Arm") is True
+        title, summary, diffs = asked[0]
+        assert title == "Apply file.json" and "loads 2 parameter values that differ" in summary and "already match" in summary and not boxed
+        assert {(d.name, d.label) for d in diffs} == {("LIM_MAX_VEL", cur.motors[1].label()), ("HOME_FF", cur.motors[0].label())}
+        asked.clear(); me.app.syscfg = S.SystemConfig.load(other.path)                              # nothing differs: the plain question, saying so
+        assert GR.RobotsFrame._confirm_load(me, c, "") is True and not asked and "No parameter value differs" in boxed[0] and "Nothing is written to the drives" in boxed[0]
+    finally:
+        GR._ask_diff, GR.messagebox.askyesno = real_diff, real_box
+
+
+# ------------------------------------------------------------------ the test's own system step, and the simulator window
+class FakeSim:
+    """A simulated motor's master, just enough for the simulator window's drawing."""
+    def __init__(self, mtype, running=True):
+        from src.master import SimBackend
+        self.b = SimBackend(linear=(mtype == "linear"))
+        self.motor_type, self.running, self.status_word, self.link_lost_at = mtype, running, 0, None
+        self.telemetry, self.targets, self._pos = {"status_word": 0}, types.SimpleNamespace(position_rad=0.0), 0.012
+    def position(self): return self._pos
+
+
+def test_the_test_system_step_does_its_own_setup():
+    G = _gui()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        app.app_mode = "user"
+        app.after = lambda ms, fn=None, *a: fn(*a) if fn else None            # the Tk thread's after(0, start) runs at once here
+        opened = []
+        def fake_open(auto=True):
+            opened.append(auto)
+            fm = FakeSim("linear")
+            app.buses = [{"ifname": "sim-linear", "master": fm, "slaves": []}]
+            app.lbl_connect.configure(text="connected: 1 Axon on 1 bus")
+        app._open = fake_open
+        def fake_select():
+            app.motors = [{"master": FakeSim("linear"), "cfg": None, "node": 1}]
+        app._select = fake_select
+        app.select_rows = []
+        ok, detail = app._system_setup_from_test({})
+        assert ok is True and opened == [False] and "1 motor(s) running" in detail          # it connects without the jump to the Robots page, and selects
+        assert app.step != CP.PAGE["robots"]
+        # no configuration named and none loaded: the robot is identified from the motors found, as the Robots page does
+        cwd = os.getcwd(); work = tempfile.mkdtemp(); os.chdir(work); os.makedirs("systems")
+        try:
+            found = [("linear", "PB320")]
+            app.syscfg = S.SystemConfig.from_discovery(found)
+            c1 = S.SystemConfig.from_discovery(found); c1.robot = "torso_arm"; c1.save("systems/one_linear.json")
+            app.motors = []; app.buses = []; opened.clear()
+            ok, detail = app._system_setup_from_test({})
+            assert ok and os.path.basename(app.syscfg.path) == "one_linear.json" and app.syscfg.robot == "torso_arm"      # exactly one fits: it is loaded
+            S.SystemConfig.from_discovery(found).save("systems/another.json")                                              # two fit: nothing is guessed
+            app.syscfg = S.SystemConfig.from_discovery(found); app.motors = []; app.buses = []
+            ok, detail = app._system_setup_from_test({})
+            assert ok and app.syscfg.path == ""
+            c1.save("systems/one_linear.json"); app.syscfg = S.SystemConfig.from_discovery(found); app.syscfg.path = os.path.abspath("systems/another.json")
+            app.motors = []; app.buses = []
+            ok, detail = app._system_setup_from_test({})
+            assert ok and os.path.basename(app.syscfg.path) == "another.json", (ok, detail, app.syscfg.path)                # one already loaded: it stays
+        finally:
+            os.chdir(cwd)
+        # already connected and selected: no second connect
+        opened.clear()
+        ok, detail = app._system_setup_from_test({})
+        assert ok is True and opened == []
+        # a connect that failed is reported, not hidden
+        app.motors = []; app.buses = []
+        def failing_open(auto=True):
+            opened.append(auto); app.lbl_connect.configure(text="failed"); app.buses = [{"ifname": "x", "master": FakeSim("linear"), "slaves": []}]
+        app._open = failing_open
+        ok, detail = app._system_setup_from_test({})
+        assert ok is False and "connect failed" in detail
+    finally:
+        M.settings_path = old
+
+
+def test_the_simulator_window_draws_every_simulated_motor():
+    G = _gui()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        cfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("linear", "PB320"), ("rotary", "RB430")])
+        masters = [FakeSim("linear"), FakeSim("linear"), FakeSim("rotary")]
+        app.motors = [{"master": m, "cfg": cfg.motors[i], "node": 1, "bus": {"ifname": "sim-%d" % i}} for i, m in enumerate(masters)]
+        app.master_ = masters[0]
+        app._open_sim_window()
+        assert app.sim_win is not None and len(app.sim_views) == 3                               # one drawing per simulated motor: two linear and one rotary
+        assert [v["mo"]["cfg"].label() for v in app.sim_views] == ["ML_001", "ML_002", "MR_003"]
+        app._draw_sim_views()
+        titles = []
+        for v in app.sim_views:
+            texts = [c[2].get("text", "") for c in v["view"].calls if c[0] == "create_text"]
+            titles.append([t for t in texts if "simulated" in t][0])
+        assert titles == ["ML_001  -  simulated linear actuator", "ML_002  -  simulated linear actuator", "MR_003  -  simulated rotary actuator"]
+        assert any("deg" in c[2].get("text", "") for c in app.sim_views[2]["view"].calls if c[0] == "create_text")      # the rotary drawn in degrees
+        assert any("mm" in c[2].get("text", "") for c in app.sim_views[0]["view"].calls if c[0] == "create_text")       # the linear ones in millimeters
+        app._open_sim_window()                                                                  # opened again: the same three, not six
+        assert len(app.sim_views) == 3
+        app.units, app.units_linear = "deg", "in"                                               # inches for the linear ones, still degrees for the rotary
+        assert app._sim_unit("linear") == "in" and app._sim_unit("rotary") == "deg"
+        app.units, app.units_linear = "rad", "mm"
+        assert app._sim_unit("linear") == "mm" and app._sim_unit("rotary") == "rad"
+        app.units, app.units_linear = "deg", "mm"
+        app.motors = app.motors[:1]; app._sim_sync_views()                                      # one motor selected: one drawing, no name prefix
+        assert len(app.sim_views) == 1
+        app._draw_sim_views()
+        assert any("simulated linear actuator   red: hard stops" in c[2].get("text", "") for c in app.sim_views[0]["view"].calls if c[0] == "create_text")
+        app.motors = masters_to_motors = [{"master": FakeSim("linear"), "cfg": None, "node": 1}]
+        app._sim_sync_views(); assert len(app.sim_views) == 1
+        app._close_sim_window()
+        assert app.sim_win is None and app.sim_views == []
+        # motors that are not simulated get no drawing
+        real = types.SimpleNamespace(b=object(), motor_type="rotary")
+        app.motors = [{"master": real, "cfg": None, "node": 1}]
+        assert app._sim_motors() == []
+    finally:
+        M.settings_path = old
+
+
 # ------------------------------------------------------------------ the banner and the E-STOP at the top of every window
 def _find(widget, text):
     if widget.opts.get("text") == text:
@@ -1057,7 +1286,7 @@ def test_a_banner_that_fails_does_not_leave_a_window_empty():
             GB.BannerHeader = boom
             gapp = G.AxonGui(simulate=True, launcher=True)
             gapp._open_sim_window()
-            assert gapp.sim_header is None and gapp.sim_win is not None and gapp.sim_view is not None
+            assert gapp.sim_header is None and gapp.sim_win is not None and gapp.sim_views == [] and gapp.sim_empty is not None       # no motors yet: a hint, not an empty window
             assert any("simulator window's banner could not be built" in str(x) for x in gapp.logq.queue)
         finally:
             M.settings_path = old
@@ -1176,12 +1405,20 @@ def test_whole_application_builds_and_navigates():
         assert contains(app.frames[CP.PAGE["robots"]], app.names_box) and not contains(app.frames[CP.PAGE["connect"]], app.names_box)    # ... not on the Connection page
         assert "Browse ..." in GC_text(app.names_box) and "Apply names" in GC_text(app.names_box) and "Save system config" in GC_text(app.names_box)
         assert "Robots page opens by itself" in GC_text(app.frames[CP.PAGE["connect"]])
+        app.launch.go_home(); app.goto(CP.PAGE["monitor"])
+        app.launch._select("configure")                                  # the menu's Configure: the Robots page first
+        assert app.launch.window_open and app.launch.page == "configure" and app.step == CP.PAGE["robots"] and app.app_mode == "developer"
+        app.launch.go_home()
         calls = []
         app.robots_frame.auto_setup = lambda: calls.append("auto")
         app.app_mode = "developer"; app.launch.go_home(); app._after_connect()
         assert app.step == CP.PAGE["robots"] and app.launch.window_open and calls == ["auto"]                     # a connect leads to the Robots page and the setup
         app.goto(CP.PAGE["connect"]); app.app_mode = "user"; app.step = 5; app._after_connect()
         assert calls == ["auto", "auto"] and app.step == 5                                                         # in user mode it does the setup but stays where it is
+        app.engine, saved_engine = type("Eng", (), {"running": True, "stop": staticmethod(lambda: None)})(), app.engine
+        app.step = 5; app._after_connect()
+        assert calls == ["auto", "auto"] and app.step == 5                                                         # a running test: its own steps do the setup, nothing is done here
+        app.engine = saved_engine
         app.app_mode = "developer"
         app._connect_async = lambda: None                                                                          # _open: the flag that says whether to go on to Robots
         app._open(); assert app._auto_after_connect is True

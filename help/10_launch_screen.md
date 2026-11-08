@@ -33,8 +33,8 @@ The bar stays in view whichever page or window is showing.
 | **Work** | the Apollo robots page - coming soon |
 | **Test** | opens the application in **user mode**: the Test and Monitor pages, for running tests |
 | **Analyze** | opens the application window on the **Monitor** page: the motors' signals plotted live |
-| **Configure** | opens the application in **developer mode**: the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
-| **Settings** | coming soon |
+| **Configure** | opens the application in **developer mode**, on the **Robots** page (the robot first): the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
+| **Settings** | opens the **Settings** window: the default mode, the units and the color theme (how AxonDrive starts and looks on this computer; not robot parameters) |
 | **Help** | this help |
 | **Close** | shuts AxonDrive down in order: every motor is brought to a stop and de-energized first |
 
@@ -64,9 +64,17 @@ Every window has the same top: the banner (the logo, **AxonDrive** followed by t
 
 The title bar says Configure (developer mode) or Test (user mode). The **Mode** button in the application's top row toggles the mode and the title follows it. The mode you start in is a parameter (`APP_MODE`).
 
+### The simulator window
+
+With `--sim`, selecting the simulated motors opens a separate window, always on top, with a **drawn actuator for every simulated motor selected**, each under its motor's name: for the arm, two linear stages (ML_001, ML_002) and one rotary (MR_003). Each drawing follows its own motor live - the position, the target once a drive is enabled, the stops and center found, the effort and ENABLED / off - in degrees or radians for the rotary and millimeters or inches for the linear ones (the Units button). With one motor selected there is one drawing. The window has the same banner and E-STOP row as the others, and the **Simulator view** button on the application's top row brings it back if it was closed. Without a selected simulated motor it says so.
+
 ## 6. Colors
 
-AxonDrive uses a dark theme to match the launch screen. To go back to the light look, start it with `AXONDRIVE_THEME=light python run_axondrive.py`, or set `APP_THEME` to light in the Parameters page and restart.
+### Settings and the color theme
+
+**Settings** (launch menu) holds what belongs to the program on this computer: the **default mode** (developer or user), the **angle unit** (degrees or radians), the **length unit** (millimeters or inches) and the **color theme** (dark or light). A setting that differs from its default is shown in bold with "changed from default". Units apply at once; the default mode is used the next time AxonDrive starts; the theme applies after a restart (the **Restart now** button appears when you choose a different one, and asks first; it will not restart while a test runs or a drive is enabled). These are *not* parameters: a robot's gains, limits, home and hardware setup are parameters, live in Configure, and are saved with the robot's system configuration.
+
+The **dark** theme matches the launch screen; the **light** theme is a bright version of the same design for daylight and print: white fields, cool gray pages, the same green accent, a light launch menu and top bar and a light banner. `AXONDRIVE_THEME=light python run_axondrive.py` overrides the setting for one run.
 
 ## 7. Starting options
 

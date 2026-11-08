@@ -14,7 +14,7 @@ from tkinter import ttk, filedialog, messagebox
 from . import params as P
 from . import theme as T
 
-APP_ITEM = "Application (not motor specific)"
+APP_ITEM = "Master safety timing (fixed in the code)"
 PARAMS_DIR = "params"
 
 
@@ -26,11 +26,62 @@ def _fmt(v):
     return str(v)
 
 
+class ChangesDialog(tk.Toplevel):
+    """The change journal: who changed which parameter of which motor, from what to what, and how (the screen, a reset, an import, a revert)."""
+    def __init__(self, parent, mgr):
+        super().__init__(parent)
+        self.title("Parameter changes"); self.geometry("980x460")
+        self.mgr = mgr
+        top = ttk.Frame(self); top.pack(fill="x", padx=10, pady=8)
+        ttk.Label(top, text="Every change to a parameter, newest first. They are also kept in changelog/param_changes.jsonl.").pack(side="left")
+        ttk.Button(top, text="Close", command=self.destroy).pack(side="right")
+        cols = (("ts", "TIME", 140), ("who", "USER", 80), ("label", "MOTOR", 80), ("name", "PARAMETER", 170), ("old", "WAS", 100), ("new", "NOW", 100),
+                ("units", "UNITS", 70), ("source", "HOW", 70), ("config", "CONFIGURATION", 160))
+        self.tree = ttk.Treeview(self, columns=[c[0] for c in cols], show="headings")
+        for k, h, w in cols:
+            self.tree.heading(k, text=h); self.tree.column(k, width=w, anchor="w")
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview); self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); self.tree.pack(fill="both", expand=True, padx=(10, 0), pady=(0, 10))
+        self.fill()
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, c in enumerate(reversed(self.mgr.journal)):
+            self.tree.insert("", "end", iid=str(i), values=(c.ts, c.who, c.label, c.name, _fmt(c.old), _fmt(c.new), c.units, c.source, c.config))
+
+
+class DiffDialog(tk.Toplevel):
+    """What loading a system configuration would change, listed before anything is replaced, as QGroundControl's Load Parameters dialog does."""
+    def __init__(self, parent, title, summary, diffs):
+        super().__init__(parent)
+        self.title(title); self.geometry("760x420"); self.result = False
+        ttk.Label(self, text=summary, wraplength=720, justify="left").pack(anchor="w", padx=12, pady=(10, 6))
+        cols = (("label", "MOTOR", 90), ("name", "PARAMETER", 190), ("mine", "NOW", 110), ("theirs", "IN THE FILE", 110), ("units", "UNITS", 80))
+        tree = ttk.Treeview(self, columns=[c[0] for c in cols], show="headings")
+        for k, h, w in cols:
+            tree.heading(k, text=h); tree.column(k, width=w, anchor="w")
+        for i, d in enumerate(diffs):
+            tree.insert("", "end", iid=str(i), values=(d.label, d.name, _fmt(d.mine), _fmt(d.theirs), d.units))
+        tree.pack(fill="both", expand=True, padx=12)
+        bar = ttk.Frame(self); bar.pack(fill="x", padx=12, pady=10)
+        ttk.Button(bar, text="Load it", command=self._yes).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        self.transient(parent); self.grab_set()
+
+    def _yes(self):
+        self.result = True; self.destroy()
+
+    @classmethod
+    def ask(cls, parent, title, summary, diffs) -> bool:
+        d = cls(parent, title, summary, diffs); parent.wait_window(d)
+        return d.result
+
+
 class ParameterManagerFrame(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
-        self.mgr = P.ParamManager(lambda: app.syscfg, on_dirty=self._dirty)
+        self.mgr = P.ParamManager(lambda: app.syscfg, on_dirty=self._dirty, journal=P.journal_of(app))
         self.mgr.add_listener(self._changed)
         self._motor_index = []                       # combobox position -> index into syscfg.motors (None = the application)
         self._groups = []                            # listbox position -> group key ("All", "Modified", "Limits", ...)
@@ -56,8 +107,11 @@ class ParameterManagerFrame(ttk.Frame):
         self.var_mod = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Modified only", variable=self.var_mod, command=self._fill).pack(side="left", padx=(0, 14))
         for text, cmd in (("Save", self._save), ("Revert", self._revert), ("Reset selected", self._reset_selected),
-                          ("Reset group", self._reset_group), ("Export ...", self._export), ("Import ...", self._import)):
+                          ("Reset group", self._reset_group), ("Export ...", self._export), ("Import ...", self._import),
+                          ("Changes ...", self._show_changes)):
             ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=3)
+        self.lbl_sum = ttk.Label(self, text="", foreground=T.MUTED)         # how many parameters differ from the default and from the file
+        self.lbl_sum.pack(anchor="w", pady=(0, 6))
 
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True)
@@ -145,6 +199,21 @@ class ParameterManagerFrame(ttk.Frame):
         if keep and keep[0] in self._rows:
             self.tree.selection_set(keep[0])
         self._show_detail()
+        self._summary()
+
+    def _summary(self):
+        """The line above the table: what differs from the default (changed) and from the saved file (unsaved), over every motor."""
+        s = self.mgr.summary()
+        n = len(self.mgr.journal)
+        txt = "Unsaved: %d    Changed from default: %d    Changes made (this and earlier sessions): %d" % (s["unsaved"], s["changed"], n)
+        self.lbl_sum.configure(text=txt, foreground=T.WARN if s["unsaved"] else (T.ACCENT if s["changed"] else T.MUTED))
+        try:
+            self.app.refresh_change_badges()
+        except Exception:
+            pass
+
+    def _show_changes(self):
+        ChangesDialog(self, self.mgr)
 
     def _show_detail(self):
         sel = self.tree.selection()

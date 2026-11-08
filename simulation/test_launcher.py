@@ -62,14 +62,14 @@ def test_menu_and_hover_change_the_picture():
 def test_apollo_picture_is_used_on_home_and_work_only():
     assert os.path.exists(os.path.join(HERE, "images", "apollo.png"))
     home = L.render(1280, 800, "home", False)
-    plain = L.render(1280, 800, "settings", False)
+    plain = L.render(1280, 800, "nowhere", False)                       # a page with no picture: the dark gradient
     assert home.getpixel((640, 400)) != plain.getpixel((640, 400))      # robots versus the dark gradient
     assert sum(home.getpixel((640, 700))) > 450                          # the light studio floor
     assert sum(plain.getpixel((640, 700))) < 150                         # the dark page
 
 
 def test_coming_soon_pages():
-    assert set(L.COMING_SOON_PAGES) == {"settings"}                                           # Help and Analyze open windows
+    assert set(L.COMING_SOON_PAGES) == set()                                           # Help and Analyze open windows
 
 
 def test_status_panel_layout_and_hit_testing():
@@ -280,13 +280,13 @@ def _src(name):
 
 def test_wiring_in_source():
     ls, gui, gt = _src("launch_screen.py"), _src("gui.py"), _src("gui_test.py")
-    assert 'COMING_SOON = ("work", "settings")' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls
-    assert 'self.app.open_app("developer")' in ls and 'self.app.open_app("user")' in ls      # Configure = developer, Test = user
+    assert 'COMING_SOON = ("work",)' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls
+    assert 'self.app.open_app("developer", CP.PAGE["robots"])' in ls and 'self.app.open_app("user")' in ls      # Configure = developer, on the Robots page; Test = user
     assert "self.app._on_close()" in ls and "self.app.estop()" in ls                          # Close and the launch screen's E-STOP
     # Canvas.lift raises canvas items; the widget's own raise is Misc.lift - every lift in the file must be that one
     assert not re.search(r"(?<!Misc)\.lift\(", ls), "use tk.Misc.lift(widget)"
     assert "tk.Misc.lift(self.backdrop)" in ls and "tk.Misc.lift(w)" in ls
-    for name in ("def open_app(self, mode):", "def status_snapshot(self):", "self.launch = LaunchOverlay(self)", "self.host = self.launch.body",
+    for name in ("def open_app(self, mode, page=None):", "def status_snapshot(self):", "self.launch = LaunchOverlay(self)", "self.host = self.launch.body",
                  'self.launch.show_window("configure" if mode == "developer" else "test")', 'self.host.bind("<Configure>", self._on_resize)'):
         assert name in gui, name
     assert "except ImportError as e:" in gui and "traceback.print_exc()" in gui                 # a failed launch screen says why

@@ -46,6 +46,7 @@ class ConfigSidebar(tk.Frame):
         self.dev = True
         self._active = None                           # id of the item whose page is showing
         self._rows = {}                               # item id -> (row frame, [widgets that take clicks])
+        self._badges = {}                             # item id -> the little count label at the right of its row
         self._icons = {}
         self._sep = None
         self._none = None
@@ -108,6 +109,10 @@ class ConfigSidebar(tk.Frame):
             txt = tk.Label(row, text=it.label, bg=T.BG, fg=T.TEXT, font=("TkDefaultFont", 11), anchor="w")
             txt.pack(side="left", fill="x", expand=True, pady=5, padx=(0 if ic is not None else 10, 6))
             kids.append(txt)
+            badge = tk.Label(row, text="", bg=T.BG, fg=T.WARN, font=("TkDefaultFont", 10, "bold"))     # the count of unsaved changes
+            badge.pack(side="right", padx=(0, 10))
+            kids.append(badge)
+            self._badges[it.id] = badge
             for w in kids:
                 w.bind("<Button-1>", lambda e, it=it: self.app.goto(it.page))
                 w.bind("<Enter>", lambda e, i=it.id: self._paint(i, hover=True))
@@ -115,6 +120,12 @@ class ConfigSidebar(tk.Frame):
             self._rows[it.id] = (row, kids)
         self._sep = ttk.Separator(self.list)
         self._none = tk.Label(self.list, text="No matches.", bg=T.BG, fg=T.MUTED, font=("TkDefaultFont", 10), anchor="w")
+
+    def set_badge(self, iid, text):
+        """A short text at the right of an item's row (the count of unsaved parameters on Parameters); empty clears it."""
+        b = self._badges.get(iid)
+        if b is not None:
+            b.configure(text=text)
 
     def _paint(self, iid, hover=False):
         row, kids = self._rows[iid]
@@ -191,7 +202,7 @@ class SectionFrame(ttk.Frame):
         self.app = app
         self.item = CP.BY_ID[item_id]
         self.sec = CP.SECTIONS[item_id]
-        self.mgr = P.ParamManager(lambda: app.syscfg, on_dirty=self._dirty)
+        self.mgr = P.ParamManager(lambda: app.syscfg, on_dirty=self._dirty, journal=P.journal_of(app))
         self.mgr.add_listener(self._changed)
         self._motor_index = []
         self._rows = tk.Frame(self, bg=T.BG)

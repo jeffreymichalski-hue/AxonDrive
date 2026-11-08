@@ -4,7 +4,7 @@
 
 ## The sidebar
 
-Choose **Configure** on the launch screen and the application opens with a list down the left, like QGroundControl's Vehicle Configuration view. Click an item to open its page. The line under the banner says what the page is for; on the Motors pages it also carries the tabs **Enable** and **Move**.
+Choose **Configure** on the launch screen and the application opens **on the Robots page** - the robot comes first - with a list down the left, like QGroundControl's Vehicle Configuration view. Click an item to open its page. The line under the banner says what the page is for; on the Motors pages it also carries the tabs **Enable** and **Move**.
 
 The items are: **Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**; under the divider **Parameters, Firmware, Test** and **Monitor**. User mode shows only Test and Monitor.
 
@@ -74,6 +74,8 @@ How a joint finds its home and returns to it. Find Home runs the joint to both s
 ## Parameters
 
 Every configuration parameter in one table, with its group, default, value and saved value. See [AxonDrive Parameter Manager](AxonDrive_Parameter_Manager.md).
+
+Changes are easy to see. Above the table a line counts **Unsaved** (differs from the saved file), **Changed from default** and the changes made; the **Parameters** item in the sidebar carries the number of unsaved changes, so you can see it from any page; **Changes ...** lists every change - who, when, which motor and parameter, from what to what, and how (the screen, a reset, an import or a revert) - and the list is also kept in `changelog/param_changes.jsonl`. Before **Apply** or **Load file ...** replaces the motors' parameters with a file's, a window lists the values that would change.
 
 ## Firmware
 

@@ -40,10 +40,10 @@ class ActuatorView(tk.Canvas):
     """A drawn Axon, animated from the live telemetry: a rotary (the RB430 housing, output flange and a
     pointer on the output) or a linear stage (the PB body, rod and rod end), with the commanded target
     as a hollow marker, the found stops as red ticks and the center as a green tick."""
-    def __init__(self, parent, **kw):
-        super().__init__(parent, width=420, height=190, bg=T.ACTUATOR_BG, highlightthickness=1, highlightbackground=T.EDGE, **kw)
+    def __init__(self, parent, height=190, **kw):
+        super().__init__(parent, width=420, height=height, bg=T.ACTUATOR_BG, highlightthickness=1, highlightbackground=T.EDGE, **kw)
 
-    def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a, lim_neg=None, lim_pos=None):
+    def draw(self, kind, pos, target, center, stop_neg, stop_pos, unit_name, k, enabled, current_a, lim_neg=None, lim_pos=None, title=None):
         """lim_neg / lim_pos: the move definition's minus/plus limits, SI relative to the center (orange)."""
         self.delete("all")
         W, H = max(int(self.winfo_width()), 200), max(int(self.winfo_height()), 120)
@@ -114,7 +114,7 @@ class ActuatorView(tk.Canvas):
         self.create_text(info_x, 40 * S, anchor="ne", text=("target %+.2f %s" % ((target - (center or 0.0)) * k, unit_name)) if target is not None else "", font=("TkFixedFont", fs(9)), fill=col_tgt)
         self.create_text(info_x, H - 40 * S, anchor="ne", text="%.2f A" % current_a, font=("TkFixedFont", fs(10)), fill=T.ACT_TEXT2)
         self.create_text(info_x, H - 22 * S, anchor="ne", text="ENABLED" if enabled else "off", font=("TkDefaultFont", fs(9), "bold"), fill=T.OK if enabled else T.MUTED)
-        self.create_text(8, 6, anchor="nw", text="simulated %s actuator   red: hard stops   orange: move limits   green: center   teal: target" % kind, font=("TkDefaultFont", fs(8)), fill=T.ACT_CAPTION)
+        self.create_text(8, 6, anchor="nw", text=("%s  -  simulated %s actuator" % (title, kind)) if title else "simulated %s actuator   red: hard stops   orange: move limits   green: center   teal: target" % kind, font=("TkDefaultFont", fs(8)), fill=T.ACT_CAPTION)
 
 
 class TimeChart(tk.Canvas):
@@ -193,6 +193,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.motors = []                # one entry per selected motor: {"node", "bus", "pos", "master", "layout", "frame"}
         self.active_node = 1
         self.syscfg = SystemConfig()
+        from . import params as _P
+        from .motion import settings_path as _settings_path
+        self.journal = _P.ChangeJournal(os.path.join(os.path.dirname(_settings_path()), "changelog", "param_changes.jsonl"))
+        self.journal.load(300)                  # the earlier sessions' changes, for the Changes window
         self._init_test_support()
         self.launch = None
         self.host = self                          # where the application's widgets are built
@@ -298,6 +302,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.btn_units = ttk.Button(top, text="Units: deg", width=11, command=self._toggle_units); self.btn_units.pack(side="left", padx=2)
         self.btn_simwin = ttk.Button(top, text="Simulator view", width=14, command=self._open_sim_window)   # packed only with the simulator
         self.sim_win = None
+        self.sim_views = []                      # one drawing per simulated motor (see _open_sim_window)
         self.lbl_state = ttk.Label(top, text="no bus", foreground=WARN)
         self.lbl_state.pack(side="left", padx=20)
         ttk.Button(top, text="E-STOP", style="Estop.TButton", command=self.estop, width=10).pack(side="right")
@@ -638,29 +643,100 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return lbl
 
     # ---- simulator window
+    SIM_VIEW_H = 150                                     # the height of one actuator drawing when several are stacked
+
+    def _sim_motors(self):
+        """The selected motors that are simulated (their master runs on the built-in simulator): one drawing each."""
+        from .master import SimBackend
+        return [mo for mo in self.motors if isinstance(getattr(mo["master"], "b", None), SimBackend)]
+
+    def _sim_unit(self, motor_type):
+        """The display unit of one drawing: the Units setting of the motor's kind (degrees or radians for a rotary, millimeters or inches for a linear)."""
+        return self.units if motor_type == "rotary" else self.units_linear
+
     def _open_sim_window(self):
-        """A separate, always-on-top window with the drawn actuator; opened when a simulated node is
-        selected, re-openable from the header button, closed with the bus."""
-        if self.sim_win is not None and self.sim_win.winfo_exists():
-            self.sim_win.deiconify(); self.sim_win.lift(); return
-        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True); w.minsize(300, 250)
-        w.geometry("520x370+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 150))
-        w.attributes("-topmost", True)
+        """A separate, always-on-top window with a drawn actuator for every simulated motor selected (two linear and one rotary for the
+        arm); opened when a simulated node is selected, re-openable from the header button, closed with the bus."""
+        fresh = self.sim_win is None or not self.sim_win.winfo_exists()
+        if fresh:
+            w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True); w.minsize(300, 250)
+            w.geometry("520x%d+%d+%d" % (self._sim_height(max(1, len(self._sim_motors()))), self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 100))
+            w.attributes("-topmost", True)
+            try:
+                from .gui_banner import BannerHeader
+                self.sim_header = BannerHeader(w, self, "Simulator"); self.sim_header.pack(fill="x", side="top")   # logo, title, running figure, E-STOP
+            except Exception as e:                                       # decoration: the actuator views still open without it
+                self.sim_header = None
+                self.log("the simulator window's banner could not be built (%s: %s)" % (type(e).__name__, e))
+            self.sim_body = ttk.Frame(w); self.sim_body.pack(fill="both", expand=True)
+            ttk.Label(w, text="red: hard stops   orange: move limits   green: center   teal: target   -   follows the simulated actuators live; leave it open while using the Move or Test page",
+                      foreground=MUTED).pack(anchor="w", padx=6, pady=(0, 4))
+            w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
+            self.sim_win = w
+            self.sim_views = []
+        else:
+            self.sim_win.deiconify(); self.sim_win.lift()
+        self._sim_sync_views()
+
+    def _sim_height(self, n):
         try:
-            from .gui_banner import BannerHeader
-            self.sim_header = BannerHeader(w, self, "Simulator"); self.sim_header.pack(fill="x", side="top")   # logo, title, running figure, E-STOP
-        except Exception as e:                                       # decoration: the actuator view still opens without it
-            self.sim_header = None
-            self.log("the simulator window's banner could not be built (%s: %s)" % (type(e).__name__, e))
-        self.sim_view = ActuatorView(w); self.sim_view.pack(fill="both", expand=True)
-        ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground=MUTED).pack(anchor="w", padx=6, pady=(0, 4))
-        w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
-        self.sim_win = w
+            cap = max(420, self.winfo_screenheight() - 140)
+        except Exception:
+            cap = 900
+        return min(cap, 150 + n * (self.SIM_VIEW_H + 22))
+
+    def _sim_sync_views(self):
+        """One drawing per simulated motor, in selection order, each under its motor's name; rebuilt when the selected motors change."""
+        mos = self._sim_motors()
+        if [v["mo"] for v in self.sim_views] == mos and self.sim_views:
+            return
+        for v in self.sim_views:
+            v["frame"].destroy()
+        self.sim_views = []
+        if getattr(self, "sim_empty", None) is not None:
+            self.sim_empty.destroy(); self.sim_empty = None
+        if not mos:
+            self.sim_empty = ttk.Label(self.sim_body, text="No simulated motor is selected yet: connect and select the motors (Robots page) and they are drawn here.", foreground=MUTED, wraplength=460)
+            self.sim_empty.pack(anchor="w", padx=10, pady=16)
+        multi = len(mos) > 1
+        for mo in mos:
+            fr = ttk.Frame(self.sim_body); fr.pack(fill="both", expand=True, pady=(0, 2))
+            view = ActuatorView(fr, height=self.SIM_VIEW_H if multi else 190); view.pack(fill="both", expand=True)
+            self.sim_views.append({"mo": mo, "frame": fr, "view": view})
+        if multi:
+            try:                                              # room for every drawing: taller, the same width
+                self.sim_win.geometry("%dx%d" % (max(300, int(self.sim_win.winfo_width() or 520)), self._sim_height(len(mos))))
+            except Exception:
+                pass
+
+    def _draw_sim_views(self):
+        """Redraw every actuator from its own master's telemetry (the Move page's limits are drawn on the active motor's only)."""
+        for v in getattr(self, "sim_views", []):
+            mo = v["mo"]; mm = mo["master"]
+            t = mm.telemetry; sw = int(t.get("status_word", 0)); enabled = bool(sw & D.SW_OPERATION_ENABLED)
+            n = int(mo.get("node", 1) or 1)
+            c = self.runner.nodes.get(n) if (hasattr(self, "runner") and self.runner._cal_valid(n)) else None
+            sn, sp = (c.stop_neg_rad, c.stop_pos_rad) if c else (mm.b.STOP_NEG, mm.b.STOP_POS)    # the simulator knows its own stops
+            unit = self._sim_unit(mm.motor_type)
+            ln = lp = None
+            if mm is self.master_:
+                try:                                          # the Move page's definition limits, +/- from center
+                    fk = self._file_k(mm.motor_type)          # display -> file unit (deg | mm)
+                    conv = (lambda x: math.radians(x)) if mm.motor_type == "rotary" else (lambda x: x / 1000.0)
+                    ln = -conv(float(self.mv_vars["minus_limit"].get()) * fk)
+                    lp = conv(float(self.mv_vars["plus_limit"].get()) * fk)
+                except Exception:
+                    pass
+            mc = mo.get("cfg")
+            v["view"].draw(mm.motor_type, mm.position(), mm.targets.position_rad if enabled else None, c.center_rad if c else None, sn, sp,
+                           unit, self.UNIT_K[unit], enabled, float(t.get("motor__effort__a__fxp", 0.0)), ln, lp,
+                           title=(mc.label() if mc else "node %d" % n) if len(self.sim_views) > 1 else None)
 
     def _close_sim_window(self):
         if self.sim_win is not None and self.sim_win.winfo_exists():
             self.sim_win.destroy()
         self.sim_win = None
+        self.sim_views = []
 
     def _collapse_log_at_start(self):
         if not self.log_collapsed:
@@ -1123,9 +1199,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 lab.configure(text=msg)
         return True
 
+    def refresh_change_badges(self):
+        """Show how many parameters are unsaved on the sidebar's Parameters item (like QGroundControl's modified marker, but visible from every page)."""
+        try:
+            n = self.param_frame.mgr.summary()["unsaved"] if getattr(self, "param_frame", None) is not None else 0
+            self.sidebar.set_badge("parameters", str(n) if n else "")
+        except Exception:
+            pass
+
     def _set_cfg_dirty(self, dirty=True):
         self.syscfg.dirty = dirty
         self._syscfg_status()
+        self.refresh_change_badges()
         for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move", "btn_save_cfg_params"):
             b = getattr(self, name, None)
             if b is not None:
@@ -2012,9 +2097,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         """A bus is open and scanned: in developer mode go to the Robots page; there the robot is identified from the motors found, its system
         configuration loaded and the motors selected (robots page: auto_setup). In user mode the same happens without leaving the Test page."""
         try:
+            if getattr(getattr(self, "engine", None), "running", False):
+                return                                                   # a test is running: its own steps connect, load and select
             if self.app_mode == "developer":
-                self.open_app("developer")
-                self.goto(CP.PAGE["robots"])
+                self.open_app("developer", CP.PAGE["robots"])
             rf = getattr(self, "robots_frame", None)
             if rf is not None:
                 rf.auto_setup()
@@ -3145,20 +3231,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # simulator window: drawn actuator following the live position, in its own window so it stays
         # visible while the Move or Test page is in use (simulator only)
         if self.sim_win is not None and self.sim_win.winfo_exists() and m.cycles % 4 == 0:
-            n = int(getattr(self, "active_node", 1) or 1)
-            c = self.runner.nodes.get(n) if (hasattr(self, "runner") and self.runner._cal_valid(n)) else None
-            sn, sp = (c.stop_neg_rad, c.stop_pos_rad) if c else (m.b.STOP_NEG, m.b.STOP_POS)    # the simulator knows its own stops
-            ln = lp = None
-            try:                                          # the Move page's definition limits, +/- from center
-                fk = self._file_k(m.motor_type)           # display -> file unit (deg | mm)
-                conv = (lambda v: math.radians(v)) if m.motor_type == "rotary" else (lambda v: v / 1000.0)
-                ln = -conv(float(self.mv_vars["minus_limit"].get()) * fk)
-                lp = conv(float(self.mv_vars["plus_limit"].get()) * fk)
-            except Exception:
-                pass
-            self.sim_view.draw(m.motor_type, m.position(), m.targets.position_rad if (sw & D.SW_OPERATION_ENABLED) else None,
-                               c.center_rad if c else None, sn, sp,
-                               self.unit_name, self._k(), bool(sw & D.SW_OPERATION_ENABLED), float(t.get("motor__effort__a__fxp", 0.0)), ln, lp)
+            self._sim_sync_views()                       # (the selected motors may have changed)
+            self._draw_sim_views()
         # motion generator at the GUI rate (jog / sine / step / ramp / sweep from the Move page)
         if self.move_gen and sw & D.SW_OPERATION_ENABLED:
             kind = self.move_gen[0]
@@ -3206,6 +3280,47 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self._redraw_chart()
 
     # ---------------------------------------------------------------- launch screen hooks
+    def open_settings(self):
+        """The Settings window (the launch menu's Settings item): default mode, units, color theme. Not parameters: see appsettings.py."""
+        try:
+            if self.launch is not None:
+                self.launch.show_settings()
+                return
+            top = getattr(self, "_settings_top", None)
+            if top is None or not top.winfo_exists():
+                from .gui_settings import SettingsFrame
+                top = self._settings_top = tk.Toplevel(self)
+                top.title("AxonDrive Settings"); top.geometry("860x560")
+                self._settings_frame = SettingsFrame(top, self); self._settings_frame.pack(fill="both", expand=True)
+            top.deiconify(); top.lift(); self._settings_frame.refresh()
+        except Exception as e:
+            self.log("the Settings window could not be opened (%s: %s)" % (type(e).__name__, e))
+
+    def apply_setting(self, key, value):
+        """A setting changed in the Settings window: the units take effect at once; the default mode and the theme at the next start."""
+        if key == "units":
+            self.units = value
+        elif key == "units_linear":
+            self.units_linear = value
+        if key in ("units", "units_linear"):
+            try:
+                self._apply_units()
+            except Exception as e:
+                self.log("the units could not be applied at once (%s: %s); they apply at the next start" % (type(e).__name__, e))
+
+    def restart_app(self):
+        """Start AxonDrive again with the same arguments (for the theme). Not while a test runs or a drive is enabled."""
+        busy = bool(getattr(getattr(self, "engine", None), "running", False)) or any(
+            m["master"].running and (m["master"].status_word & D.SW_OPERATION_ENABLED) for m in getattr(self, "motors", []))
+        if busy:
+            messagebox.showwarning("Restart", "A test is running or a drive is enabled. Stop and disable first, then restart.")
+            return False
+        if not messagebox.askyesno("Restart", "Restart AxonDrive now? The connection is closed and the motors are de-energized."):
+            return False
+        self.restart_requested = True
+        self._on_close()
+        return True
+
     def open_help(self, topic=None, query=None):
         """The Help window (the launch menu's Help item, and F1). Inside the launch frame it is a window like the application's;
         without a launch screen (--direct) it is a window of its own. topic: a topic id to open at; query: words to search for."""
@@ -3241,13 +3356,16 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.open_help(tid)
         return "break"
 
-    def open_app(self, mode):
-        """Launch screen: Configure (developer) and Test (user) show the application in that mode."""
+    def open_app(self, mode, page=None):
+        """Launch screen: Configure (developer) and Test (user) show the application in that mode. page: the page to show (the menu's
+        Configure passes the Robots page, where the work of a session starts)."""
         self.app_mode = mode                      # not saved; the Mode button still toggles and saves
         self.btn_mode.configure(text="Mode: %s" % mode.capitalize())
         self._apply_mode()
         if self.launch is not None:
             self.launch.show_window("configure" if mode == "developer" else "test")
+        if page is not None:
+            self.goto(page)
 
     def status_snapshot(self):
         """What the launch screen's status panel shows: the same texts and colours as the top row."""
@@ -3446,3 +3564,5 @@ def main(argv=None):
         app.mainloop()
     finally:
         app.deenergize("process exit")
+    if getattr(app, "restart_requested", False):                       # Settings: Restart now (the theme)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
