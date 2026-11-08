@@ -13,6 +13,14 @@ def fit_rect(bounds, margin=12):
     return (x0 + margin, y0 + margin, max(1, x1 - x0 - 2 * margin), max(1, y1 - y0 - 2 * margin))
 
 
+def centered_rect(bounds, fraction=0.75):
+    """A window `fraction` of the bounds in each direction, centered in them (the default size of an application window)."""
+    x0, y0, x1, y1 = bounds
+    bw, bh = x1 - x0, y1 - y0
+    w, h = max(1, round(bw * fraction)), max(1, round(bh * fraction))
+    return (x0 + (bw - w) // 2, y0 + (bh - h) // 2, w, h)
+
+
 def clamp_rect(rect, bounds, min_w, min_h):
     """Keep a window inside the bounds and no smaller than its minimum. When the bounds are smaller than the
     minimum the window keeps its minimum and sits at the bounds' top left (it overflows rather than shrinks)."""

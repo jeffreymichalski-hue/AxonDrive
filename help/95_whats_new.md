@@ -1,0 +1,183 @@
+# What's New in 0.8 and How to Test It
+
+*Release notes for the 0.8 series and a checklist for trying the current version. Tick each line as you go; anything that does not behave as written is a finding - note what you did and what you saw.*
+
+## 1. What changed in 0.8
+
+| Version | What changed |
+|---|---|
+| 0.8.0 | the 0.8 design document and the control-station prototype |
+| 0.8.1 | the **launch screen**: Apollo picture, QGroundControl-style menu, a live status panel with an E-STOP button; the version in the menu footer |
+| 0.8.2 | fix: the Home button on the launch screen |
+| 0.8.3 | the application opens in a **window inside the frame** that moves and resizes; a **dark theme** for the Configure and Test screens |
+| 0.8.4 | the launch screen says why it could not start instead of guessing |
+| 0.8.5 | the window opens at three quarters of the frame, centered; **square and house icons** for Fit and Home; the **Connected / Disconnected banner** at the top right; the cycle, WKC and position readouts moved onto the banner; the **parameter manager** (page 8 Parameters) |
+| 0.8.6 | this **help**, with contents, topics and search, opened by the menu's Help item and by F1; the guides brought up to date and given PDF versions |
+| 0.8.7 | the **Robots** page: the five robot types as cards, and the system configurations that go with each, in the style of QGroundControl's Airframe setup |
+| 0.8.8 | the **Configure sidebar**, in the style of QGroundControl's Vehicle Configuration: a searchable list of setup areas (Overview, Robots, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Motors, Ports, Radio, Return & Dock, Sensors, Parameters, Firmware, Test, Monitor); the old numbered pages became Ports, the tabs of Motors, Test and Monitor; the launch menu's **Analyze** opens the Monitor page |
+| 0.8.9 | a **Search** box on the Test page (filters the list of tests) and in the Monitor page's *Signals to plot* panel (filters the signals); the test plan below is split into the simulator first, then the bench |
+| 0.8.10 | the launch screen's **status panel is small** and sits in a strip of its own under the Apollo picture, so it no longer covers the robots; the window **opens nearly screen-size** |
+| 0.8.11 | **Connect** and **Select** are sidebar items under Robots; **Failsafes** opens the Limits page (with the failsafe timing at its foot); Motors has the tabs Enable and Move; the Connect page has a **vertical scrollbar** |
+| 0.8.12 | the **E-STOP and the cycle counts stay visible** at the bottom right of the launch frame while the Configure, Test, Analyze or Help window is open; the windows stop above their strip |
+| 0.8.13 | the sidebar order changes: **Connection** (the old Ports / Connect page) is above Robots, then Select, **Motors** and **Sensors**, then the rest |
+| 0.8.14 | every window has the same top: the **banner** (logo, **AxonDrive Configure / Test / Analyze / Help / Simulator**, the running figure) with the **E-STOP state and button** under it; the old "Test Suite" title is gone; the Help and Simulator windows gained the banner and the E-STOP |
+| 0.8.15 | the simulator's three buses are listed **linear, linear (1.7), rotary** so the motors come out ML_001, ML_002, MR_003 and `arm.json` / `arm_rcm.json` load; the Configure, Test, Analyze and Help windows can again be **resized** and moved anywhere in the frame (only the default size and Fit keep above the status panel) |
+| 0.8.16 | fix: the **Simulator view** window (and the Help window) failed to open with a Tk error, because the new banner header overwrote a name Tk keeps for each widget; the tests now check for that |
+| 0.8.17 | the **Robots page** is one flow - choose the robot, choose its system configuration, Apply - and Apply now loads the configuration **and selects the motors** (the Select page's work); the robot cards use **photos** (A2, A2.5, A3, the Torso Arm cleaned on white, an A3 Wheelbase mock-up) with the type label drawn on them |
+| 0.8.18 | the top bar has the connection **state** (plain coloured text with a dot) and a **Connect / Disconnect button** (solid, raised, green or slate) that changes it; Disconnect brings the motors to rest and closes the buses |
+| 0.8.19 | after a connect the **Robots page opens by itself** and identifies the robot from the motors found; when exactly one saved configuration fits it is loaded and the motors are selected with no further step; the **motor names and the system configuration controls moved from Connection to Robots**; **Load file ...** and **Browse ...** load any system configuration file; the top bar's state and button are documented with a picture |
+
+## 2. Testing this version
+
+Test in two parts. **Part 1 runs everything in the simulator** (`python run_axondrive.py --sim`), which needs no hardware, so a failure there is a software problem. Only when Part 1 is clean go on to **Part 2, live on the bench** (`python run_axondrive.py`), where the hardware can also be at fault.
+
+## Part 1 - in the simulator
+
+### Start and the launch screen
+
+- [ ] The window title reads AxonDrive 0.8.19 and the menu footer reads v0.8.19.
+- [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
+- [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
+- [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.
+
+### The simulator window and the whole simulated run
+
+- [ ] With `--sim`: Connection, tick the simulator box, Connect; Select, select all three motors: the **Simulator view** window opens (the drawn actuator, under a banner reading AxonDrive Simulator with the E-STOP state and button), and the terminal shows no traceback. Click each motor's tab: the window follows, with no traceback.
+- [ ] Enable a motor, open Test, run the simulated test **t_R001** (select it in the list, Run): it runs to a PASS and writes its report, with the Simulator view moving along and no traceback in the terminal.
+- [ ] Open Help: the window opens with its banner (AxonDrive Help) and the E-STOP row, with no traceback.
+
+### The simulator order and resizing the windows
+
+- [ ] With `--sim`, tick the simulator box on Connection: the three buses are listed **sim-linear, sim-linear17, sim-rotary** and connect in that order. On Select the motors are named **ML_001, ML_002, MR_003**.
+- [ ] At the foot of the Robots page choose `arm_rcm.json` (or `arm.json`) in the System config box and press **Load**: it loads with no message, and the system line reads "3 motor(s): ML_001, ML_002, MR_003". (A file that does not match still gives the message that says what differs.)
+- [ ] Drag each **edge** and each **corner** of the Configure window: it resizes, down to the smallest size (960 x 680) and up to the whole frame. Drag the title bar: it moves. Try the same on the Help window. Fit and the double-click on the title bar still work, and a double-click again returns the window to its default size.
+
+### The banner and the E-STOP at the top of every window
+
+- [ ] Open Configure. The top of the window shows the logo (with its version badge) at the left, **AxonDrive Configure** in blue, and the running figure at the right. Under the banner is the row with the AxonDrive version, Mode, Units, the E-STOP state and the red **E-STOP** button. "Test Suite" appears nowhere.
+- [ ] Switch Mode to user: the banner reads **AxonDrive Test**. On the launch menu choose **Analyze**: it reads **AxonDrive Analyze**. Back in Configure it reads AxonDrive Configure again.
+- [ ] Open **Help** (the menu's Help item or F1). It opens with its contents tree, the search box and a topic, under a banner that reads **AxonDrive Help**, with the E-STOP state and the **E-STOP** button under it. Press it with a motor enabled: the drive turns off, and the state label follows (ESTOP OFF / ASSERTED) as it does elsewhere.
+- [ ] With `--sim`, select the motors: the **simulator window** opens (one window, not several) with the drawn actuator, under the banner **AxonDrive Simulator**. Press **Simulator view**: its window has the banner (**AxonDrive Simulator**) and the E-STOP state and button at its top.
+- [ ] Resize each window: the banner scales to its width and keeps its proportions. With `--direct` (no launch screen) the banner says Configure in developer mode and Test in user mode.
+
+### The E-STOP and the cycle counts with a window open
+
+- [ ] Open Configure, then Test, then Analyze, then Help (the house icon between them). Each time the small panel stays at the bottom right, drawn over the frame and above the window: the bus state, the cycle counts and the E-STOP button.
+- [ ] With a motor selected and a window open, the **cycles** number keeps counting up and wkc miss stays at 0. (On the bench the same numbers are also in the window's own banner.)
+- [ ] Click the panel's **E-STOP** with the Configure window open: the drives are disabled and the ESTOP line changes, as it does from the launch page.
+- [ ] Press the window's **Fit** icon: the window fills the frame down to the panel's strip and does not cover the panel. Drag the bottom edge down: the window grows to the bottom of the frame and the panel is drawn over its corner, still in view. Make the main window smaller: the panel is still in view.
+
+### After a connect: identify, load, select
+
+- [ ] Start with `--sim`. Do not open any page. Press **Connect** at the top right. The state turns amber, then green, and the **Robots page opens by itself**. The line under the strip at the top says "Found 3 motors (linear PB320, linear PB320, rotary RB430)."
+- [ ] With the shipped `systems/arm.json` and `arm_rcm.json` both present, the line goes on: "2 saved configurations fit them: arm, arm_rcm. Choose one (step 2) and press Apply, or Load file ... to use another." Nothing is loaded and the state stays **Connected - 3 buses**.
+- [ ] Choose the Torso Arm card, press **Assign file ...** and pick `arm_rcm.json`, click it in the list and press **Apply**. After you confirm: "arm_rcm.json loaded for the Torso Arm. 3 of 3 motors selected." and the state reads **Connected - 3 motors**.
+- [ ] Press **Disconnect**. Rename `systems/arm.json` to `arm.json.bak` (so exactly one file fits). Press **Connect** again: the Robots page opens, the line reads "Identified: Torso Arm - arm_rcm.json.", the file is loaded and the motors are selected **with no further action**. Rename the file back.
+- [ ] Press **Load file ...**, pick a file: it asks first, loads it and selects the motors (the tick *Also select the motors* decides the last part). Cancel the dialog: nothing changes. Try a file for a different number of motors: the message says what differs and nothing is selected.
+- [ ] At the foot of the Robots page: the motors with a name box each, **Apply names**, the **System config** box with **Load** and **Browse ...**, **Save system config** and **Save as ...**. Change a name, press Apply names and Save system config. The Connection page does **not** have these controls any more and tells you the Robots page opens by itself.
+- [ ] **Rescan** on the Connection page stays on that page. With no interface ticked, **Connect** opens the Connection page and says to tick them.
+- [ ] Start a test and press **Disconnect**: it asks and says it will stop the test (the result is saved as ABORTED).
+
+### The connection state and its button
+
+- [ ] Top right: the state, **Disconnected** with a red dot, as plain text, and beside it a solid green **Connect** button with a light edge and a shadow. They look different: the words have no box, the button is clearly something to press. The button lightens when the mouse is over it; the words do not react.
+- [ ] Press **Connect** (with `--sim` the three simulated buses are ticked by default; live, the wired ports are). The state shows amber **Connecting ...** with a grey **Connecting ...** button that does nothing, then green **Connected - N bus(es)** and a slate **Disconnect** button.
+- [ ] On Select (or from Robots) select the motors: **Connected - N motor(s)**.
+- [ ] Press **Disconnect**. If a drive is enabled it asks first and **No** leaves everything as it was. After Yes: the motors are brought to rest, the state is **Disconnected** again, the Connection page's tables and the motor tabs are empty and the page says "disconnected". Press **Connect** again: it reconnects.
+- [ ] Open the Connection page and untick every interface, close the window (house icon), press **Connect**: the Connection page opens and says to tick the interfaces; nothing connects.
+- [ ] Clicking the words **Disconnected / Connected** does nothing. The button works from every window and from the launch screen.
+- [ ] Live: unplug a cable with the drives **disabled**: the state turns amber **Link lost** and the button offers **Connect**. Plug it back and press Connect. (Never pull a cable with a drive enabled.)
+
+### The window
+
+- [ ] Configure opens a window at about three quarters of the frame, centered, with the Apollo picture visible around it.
+- [ ] Drag the title bar: the window moves and stops at the frame's edges and below the top bar.
+- [ ] Drag each edge and each corner: it resizes, stays inside the frame, and stops at its minimum size.
+- [ ] Click the **square icon**: the window fills the frame. Click again: three quarters and centered. Double-click the title bar: the same toggle.
+- [ ] Resize the main window with the window untouched: it stays centered at three quarters. Move it, then resize the main window: it stays inside.
+- [ ] Hover each title-bar icon: its name shows in the title bar.
+- [ ] Click the **house icon**: the launch screen returns. Open Configure again: the window is where you left it and the bus is still open.
+- [ ] Open the menu while the window is open: the menu appears above the window.
+
+### The banner readouts and the theme
+
+- [ ] Under the title on the banner (bottom left) you see the cycle, wkc miss and cycle time, and the position (abs, rel, delta). They update while a motor is selected; without one they show dashes.
+- [ ] The top row has Mode, Units, the bus state, the ESTOP state and the E-STOP button, and no cycle readout.
+- [ ] Every page is dark and readable:
+- [ ] `AXONDRIVE_THEME=light python run_axondrive.py` brings back the light look.
+
+### The Configure sidebar
+
+- [ ] Choose Configure: a list runs down the left with a search box above it. Each item has an icon; the divider falls between Sensors and Parameters; Parameters, Firmware, Test and Monitor are under it.
+- [ ] Click each item in turn: its page opens, the line under the banner changes, and the item is highlighted. Pages that are not built say **Coming soon** and list what is planned.
+- [ ] The list reads Overview, **Connection** (directly above Robots), Robots, Select, **Motors**, **Sensors**, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock; then the divider and Parameters, Firmware, Test, Monitor. **Failsafes** opens the Limits page (title "Failsafes - the software limits") and highlights Failsafes; at its foot is the failsafe timing (deadman, link lost, enable). Motors opens the Enable page with the tabs **Enable, Move** under the banner line; the tabs switch pages and the Motors item stays highlighted.
+- [ ] Type `deadman` in the search box: only Failsafes is left. Try `home`, then `kp`, then `zzzz` ("No matches."). Press Esc: the full list returns.
+- [ ] Overview shows the robot (or "Robot is not set"), the configuration file, the readiness list and the motors; connect and select motors, open it again: the lines turn from amber to green.
+- [ ] Select the motors. On Battery change the minimum bus voltage (press Return): a message says "not saved yet"; Failsafes shows the new value in its Min bus voltage row. Return & Dock shows the six home settings. Sensors lists each motor's encoder and absolute sensor.
+- [ ] Switch Mode to user: the sidebar lists Test and Monitor only. On the launch menu, **Analyze** opens the Monitor page and **Test** opens user mode.
+
+### The Connection page scrollbar
+
+- [ ] On Connection make the window shorter (or Fit, then drag the bottom edge up): a vertical scrollbar appears and the mouse wheel scrolls the page, so the interfaces, the slave table and the names section can all be reached. Nothing else on the page moves.
+
+### Search on the Test and Monitor pages
+
+- [ ] Test: a **Search** box sits above the table of tests, with a count such as "9 tests". Type part of an id, a name, a DUT or a description: the list narrows and the count reads "N of 9 tests". Type two words in any order: both must match. `zzzz` empties the list; **Clear** (or Esc) brings it back.
+- [ ] Click a test, then type a search that still lists it: it stays selected. Type one that hides it: nothing is selected and **Run** asks you to select a test.
+- [ ] Monitor: open **Signals to plot**. A **Search** box with a count ("N signals") is in its top row and has the cursor. Type `pos`: only matching signals are listed. Tick one, then search for something else: the ticked signal is still plotted. Clear the box: the full list returns with your ticks.
+- [ ] Both search boxes work in user mode too.
+
+### Parameters
+
+- [ ] Parameters is in the sidebar in developer mode and not in user mode (toggle Mode).
+- [ ] The motor list at the top has Application and each selected motor. Choose a motor: groups Limits, Home, Manual, Control and Mechanics appear on the left with counts.
+- [ ] Double-click a value, type a new one, press Return: the row turns amber (unsaved) and the status line says what changed. Type a bad value (letters, or too large): it is refused with a sentence.
+- [ ] Go to Failsafes (the Limits page) for that motor: the value you changed shows there. Change it there instead; go back to Parameters: it shows there.
+- [ ] Search for `home`: only matching rows remain. Tick Modified only: only your changes.
+- [ ] **Save**, then the row turns green (differs from the default, saved). **Reset selected** returns it to the default (amber until saved). **Revert** goes back to the saved file.
+- [ ] **Export** writes a JSON file; change a value; **Import** that file: the value returns.
+
+### Robots
+
+- [ ] Robots is in the sidebar in developer mode and not in user mode.
+- [ ] Five cards with **photos**: Torso Arm (the black arm on white), A2 with the label **A2**, A2.5 Wheelbase with **A2.5**, A3 with **A3**, and A3 Wheelbase (the A3's upper body on the wheelbase column) with **A3**. Each card shows its category and "N configurations". The top strip says "Robot is not set". The page scrolls when the window is short.
+- [ ] Click the chips All, Arm, Walking, Wheelbase: the cards filter and the note says how many are showing.
+- [ ] Click a card: it highlights, and the right panel shows its photo, the line **2 CHOOSE ITS SYSTEM CONFIGURATION**, and either its configurations or "No system configuration is saved for this robot yet".
+- [ ] Connect the three simulated buses (Connection). Click the Torso Arm card and press **Save current as new ...**: name it. The card now says 1 configuration, the strip shows the Torso Arm, the file name and "3 motors found", and the card carries a green Current mark. Open the saved file in `systems/`: it has `"robot": "torso_arm"` next to the version.
+- [ ] **The new flow.** Restart the program, Connect the simulated buses again, but do **not** use Select. Open Robots, click the Torso Arm card, click your configuration (or `arm_rcm.json` after **Assign file ...**), and press **Apply**. The message mentions that the motors are then selected. After you confirm: the status line reads "... loaded for the Torso Arm. 3 of 3 motors selected."; the strip reads "3 motors found, 3 selected"; the top bar reads **Connected - 3 motors**; the Select page shows the three motors ticked and each has its tab.
+- [ ] Click the **Also select the motors** tick: it turns to an empty box. Apply again: the file is loaded and nothing is re-selected. Press **Select motors**: the motors are selected.
+- [ ] With nothing connected (a fresh start), press Apply or **Select motors**: a message sends you to Connection and nothing changes.
+- [ ] **Unassign selected** removes the robot from a file again. On the Robots page the system configuration line at its foot also names the robot.
+
+### Help
+
+- [ ] Choose **Help** in the menu: a window with the contents on the left and a welcome page on the right.
+- [ ] Open a book, a chapter and a section from the contents. Use Back and Forward.
+- [ ] Type `find home` in the search box: results list topics with a line of text; click one: the words are highlighted in the topic. F3 steps to the next one.
+- [ ] Press F1 on the Move tab of Motors: the help opens at the Move chapter of Training, Part 2. F1 on Parameters: the Parameter Manager. F1 on Battery: the Battery chapter of The Configure Window.
+- [ ] Press Esc in the search box: the contents return.
+
+### Everything else still works
+
+- [ ] Run a test on the simulator (Test page, Run): PASS, report written to `axddata/`.
+- [ ] Enable a motor, move it, Find Home on the simulator.
+- [ ] Close from the menu: the program ends, the terminal shows no traceback.
+
+## Part 2 - live on the bench
+
+Only after Part 1 is clean. Before you start: the Axon is powered (32 V bench supply), each Axon is cabled straight to its own Ethernet interface with no switch in the EtherCAT path, the E-stop is wired and released, and the program may open raw Ethernet (`getcap $(readlink -f venv/bin/python)` shows `cap_net_admin,cap_net_raw`). Keep every drive **disabled** until the step that enables one, keep a hand near E-STOP, and make the first moves small.
+
+- [ ] Start `python run_axondrive.py`. The launch screen shows no Simulator tag, and the top bar says **Disconnected** with a green **Connect** button beside it.
+- [ ] Connection: the interfaces list shows your adapters. Tick them (not the simulator box) and press **Connect** at the top right. The state turns green, **Connected - N bus(es)**, the slave table lists the real devices, and the **Robots** page opens by itself.
+- [ ] Robots: the line under the strip lists the motors found. If exactly one saved configuration fits, the robot is identified, its file loaded and the motors selected by themselves; otherwise choose the robot and a configuration and press **Apply**. The state reads **Connected - N motors** and the Status Log shows each drive's identity.
+- [ ] Overview: the readiness lines for interfaces, motors and link are green. Sensors lists the encoders of your real parts.
+- [ ] Robots: choose the robot, then **Save current as new ...** (or Assign file ...). **Disconnect**, then press **Connect** again: the robot is identified and its configuration loaded by itself (if exactly one saved configuration fits), and the strip at the top names the robot and the file.
+- [ ] Failsafes (the Limits page): check the ceilings
+- [ ] Motors, tab Enable:
+- [ ] Motors, tab Move: a small jog, then Find Home on one motor with a safe load. On the banner the cycles count up and **wkc miss** stays at 0.
+- [ ] With the drives **disabled**, unplug one motor's cable: the top bar turns amber **Link lost** and the button offers **Connect**. Plug it back and press **Connect**. Never pull a cable with a drive enabled.
+- [ ] Test: search for the test you want (for example `tm01`), run it only when the fixture is ready: PASS, and a report in `axddata/`.
+- [ ] Monitor: in **Signals to plot** search `pos`, tick a signal: it draws live. **Save CSV ...** writes to `monitor_data/`.
+- [ ] Close from the menu: the motors are brought to a stop and de-energized, and the terminal shows no traceback.
+
+Report anything that fails with the terminal output and the Status Log.

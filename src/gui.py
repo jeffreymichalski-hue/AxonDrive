@@ -28,9 +28,10 @@ from .master import AxonMaster, PysoemBackend, SimBackend, Limits
 from .gui_test import TestPagesMixin
 from .syscfg import SystemConfig, SYSCFG_DIR, SYSCFG_TEMPLATE, MODE_GAIN_DEFAULTS
 
-STEPS = ["1  Connect", "2  Select", "3  Limits", "4  Enable", "5  Move", "6  Test", "7  Monitor"]
+# the pages (frames) of the Configure window are numbered by config_pages.PAGE; the sidebar (gui_config.py) lists them
 CONNECT_TIMEOUT_S = 20.0
 from . import theme as T
+from . import config_pages as CP
 from .theme import ACCENT, OK, BAD, WARN, MUTED, TEXT
 BG_DARK, BG_PANEL = T.BG, T.BG
 
@@ -177,13 +178,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
         from . import __version__ as _v
         self.title("AxonDrive %s  -  EtherCAT master for Apptronik Axon actuators" % _v)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry("%dx%d+0+0" % (min(1400, sw - 40), min(1060, sh - 80)))
+        gw, gh = max(1000, min(2400, sw - 90)), max(700, min(1500, sh - 100))          # nearly the whole screen: room for the picture, the menu and the status panel
+        self.geometry("%dx%d+%d+%d" % (gw, gh, min(70, max(0, sw - gw)), 28))
         self.minsize(1000, 700)
         self.simulate = simulate
         self.master_: AxonMaster = None
         self.logq = queue.Queue()
         self.step = 0
         self.closing = False
+        self._connecting = False                  # True from the moment a connect starts until it ends (the top bar shows "Connecting ...")
         self.move_gen = None       # motion generator state (the active motor)
         self.gens = {}             # id(master) -> (master, gen) for the other motors when "All motors" is on
         self.buses = []                 # one entry per opened NIC: {"ifname", "master", "slaves"}
@@ -215,7 +218,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._units_applied = "deg"
         self._apply_units()
         self.after(100, self._apply_mode)
-        self.after(250, self._collapse_log_at_start)      # the log starts hidden so the whole Connect page is in view
+        self.after(250, self._collapse_log_at_start)      # the log starts hidden so the whole Connection page is in view
         icon = self._load_logo(128)
         if icon:
             try:
@@ -229,6 +232,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.log("warning: gui %s and master %s are different versions; copy both files" % (__version__, getattr(_m, "__version__", "<0.1.8")))
         self.after(50, self._tick)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<F1>", self._on_f1)             # help at the page being worked on
 
     # ---------------------------------------------------------------- layout
     def _build(self):
@@ -253,14 +257,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
         style.map("BigGreen.TButton", background=[("active", "#17542d"), ("disabled", "#9aa5ab")])
         style.configure("Big.TLabel", font=("TkDefaultFont", 13, "bold"))
 
-        # banner first: images/axondrive_banner.png (logo + "AxonDrive Test Suite" + runner), scaled to the window width
+        # banner first: the logo, "AxonDrive <window>" and the running figure (banner.py draws it from images/axondrive_banner*.png), scaled
+        # to the window width; the title is the window it is in: Configure, Test or Analyze (set_banner_title)
         self.banner_src = None
         self.banner_img = None
         self.lbl_banner = None
+        self.banner_title = "Configure" if getattr(self, "app_mode", "developer") == "developer" else "Test"
         try:
             from PIL import Image as _PImage
+            from . import banner as _bn
             self._pil_image = _PImage
-            self.banner_src = _PImage.open(self._asset(self._banner_file())).convert("RGB")
+            self.banner_src = _bn.render(self.banner_title)
         except Exception:
             self._pil_image = None
         if self.banner_src is None:
@@ -274,6 +281,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self.banner_img = None
         self.lbl_banner = tk.Label(self.host, image=self.banner_img, bg=T.BANNER_BG, bd=0)
         self.lbl_banner.pack(fill="x", side="top")
+        # the cycle / WKC and position readouts sit on the banner, bottom left, under the title (_sync_banner_info feeds them)
+        self.banner_info = tk.Frame(self.lbl_banner, bg=T.BANNER_BG, bd=0, highlightthickness=0)
+        self.lbl_info_cycle = tk.Label(self.banner_info, text="", bg=T.BANNER_BG, fg=T.MUTED, font=("TkDefaultFont", 9), bd=0, padx=0, pady=0)
+        self.lbl_info_cycle.pack(side="left")
+        self.lbl_info_pos = tk.Label(self.banner_info, text="", bg=T.BANNER_BG, fg=T.MUTED, font=("TkFixedFont", 9), bd=0, padx=0, pady=0)
+        self.lbl_info_pos.pack(side="left", padx=(16, 0))
+        self._place_banner_info(1.0)
         self.host.bind("<Configure>", self._on_resize)
         top = ttk.Frame(self.host, padding=6)
         top.pack(fill="x")
@@ -289,9 +303,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Button(top, text="E-STOP", style="Estop.TButton", command=self.estop, width=10).pack(side="right")
         self.lbl_estop = ttk.Label(top, text="ESTOP ?", font=("TkDefaultFont", 11, "bold"), foreground=MUTED)
         self.lbl_estop.pack(side="right", padx=12)
-        cyc = ttk.Frame(top); cyc.pack(side="right", padx=12)
-        self.lbl_cycle = ttk.Label(cyc, text=""); self.lbl_cycle.pack(anchor="e")
-        self.lbl_pos = ttk.Label(cyc, text="abs ---   rel ---   delta ---", font=("TkFixedFont", 9)); self.lbl_pos.pack(anchor="e")
+        cyc = ttk.Frame(top)       # not shown: these two labels hold the cycle / WKC and position texts that _tick writes; the banner shows them
+        self.lbl_cycle = ttk.Label(cyc, text="")
+        self.lbl_pos = ttk.Label(cyc, text="abs ---   rel ---   delta ---", font=("TkFixedFont", 9))
 
         # vertical split: panels on top, Status Log below. The top pane has a minimum height so the
         # step list and the Connect controls can never be squeezed away; the sash can be dragged.
@@ -300,23 +314,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.split.pack(fill="both", expand=True)
         body = ttk.Frame(self.split)
         self.split.add(body, minsize=TOP_MIN, stretch="never")
-        nav = ttk.Frame(body, width=180, padding=(6, 10))
-        nav.pack(side="left", fill="y")
-        self.step_labels = []
-        for i, s in enumerate(STEPS):
-            lbl = ttk.Label(nav, text=s, style="Step.TLabel", width=16, cursor="hand2")
-            lbl.pack(fill="x", pady=2)
-            lbl.bind("<Button-1>", lambda e, i=i: self.goto(i))
-            self.step_labels.append(lbl)
-        ttk.Separator(nav).pack(fill="x", pady=8)
-        self.btn_back = ttk.Button(nav, text="< Back", command=lambda: self.goto(self.step - 1))
-        self.btn_back.pack(fill="x", pady=2)
-        self.btn_next = ttk.Button(nav, text="Next >", command=lambda: self.goto(self.step + 1))
-        self.btn_next.pack(fill="x", pady=2)
-
-        self.panels = ttk.Frame(body, padding=8)
-        self.panels.pack(side="left", fill="both", expand=True)
-        self.frames = [self._p_interface(), self._p_select(), self._p_limits(), self._p_enable(), self._p_move(), self._p_test(), self._p_monitor()]
+        # the sidebar (QGroundControl's Vehicle Configuration list), the subtitle and motor tabs, and the pages
+        from .gui_config import ConfigSidebar, PageHeader
+        self.page_widgets = {}                       # page number -> the widget that redraws the page when it is shown
+        self.sidebar = ConfigSidebar(body, self)
+        self.sidebar.pack(side="left", fill="y", padx=(0, 4), pady=6)
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True)
+        self.header = PageHeader(right, self)
+        self.header.pack(fill="x", padx=8, pady=(8, 0))
+        self.panels = ttk.Frame(right, padding=8)
+        self.panels.pack(fill="both", expand=True)
+        self.frames = [self._p_interface(), self._p_select(), self._p_limits(), self._p_enable(), self._p_move(), self._p_test(), self._p_monitor(), self._p_parameters(), self._p_robots()] + [self._p_new(n) for n in self._NEW_PAGES]
 
         logf = ttk.LabelFrame(self.split, text="Status Log", padding=4)
         self.logf = logf
@@ -365,6 +374,23 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception:
             return None
 
+    BANNER_INFO_X = 128            # banner pixels: just right of the logo, under the title
+
+    def _place_banner_info(self, scale):
+        self.banner_info.place(x=int(self.BANNER_INFO_X * scale), rely=1.0, y=-3, anchor="sw")
+
+    def _sync_banner_info(self):
+        """Copy the cycle / WKC and position readouts onto the banner (the top row no longer shows them)."""
+        def col(c):
+            return T.TEXT if (not c or str(c) in ("black", "#000000")) else str(c)
+        cyc = str(self.lbl_cycle.cget("text")) or "cycles ---   wkc miss ---   cycle --- us"
+        pos = str(self.lbl_pos.cget("text")) or "abs ---   rel ---   delta ---"
+        color = col(self.lbl_cycle.cget("foreground")) if str(self.lbl_cycle.cget("text")) else T.MUTED
+        if (cyc, pos, color) != getattr(self, "_banner_txt", None):          # only touch the labels when the text changed
+            self._banner_txt = (cyc, pos, color)
+            self.lbl_info_cycle.configure(text=cyc, fg=color)
+            self.lbl_info_pos.configure(text=pos)
+
     def _on_resize(self, event):
         """Scale the banner to the window width (aspect kept) when Pillow is available."""
         if event.widget is not self.host or self.banner_src is None:
@@ -372,7 +398,25 @@ class AxonGui(TestPagesMixin, tk.Tk):
         w = max(200, self.host.winfo_width())
         if getattr(self, "_banner_w", 0) == w:
             return
+        self._apply_banner(w)
+
+    def set_banner_title(self, title):
+        """The banner names the window it is in (Configure, Test, Analyze): the launch frame calls this when it opens one."""
+        if title == self.banner_title:
+            return
+        self.banner_title = title
+        if self._pil_image is None:
+            return
+        try:
+            from . import banner as _bn
+            self.banner_src = _bn.render(title)
+        except Exception:
+            return
+        self._apply_banner(max(200, self.host.winfo_width()))
+
+    def _apply_banner(self, w):
         self._banner_w = w
+        self._place_banner_info(w / float(self.banner_src.width))
         h = max(40, int(self.banner_src.height * w / self.banner_src.width))
         try:
             from PIL import ImageTk
@@ -382,11 +426,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
             pass
 
     def goto(self, i):
-        i = max(0, min(len(STEPS) - 1, i))
+        """Show a page (see config_pages.PAGE). User mode has only Test and Monitor."""
+        if self.app_mode != "developer" and i not in CP.USER_PAGES:
+            i = CP.USER_PAGES[0]
+        i = max(0, min(len(self.frames) - 1, i))
         if i != 5 and hasattr(self, "_hide_result_screen"):
             self._hide_result_screen()
-        for k, lbl in enumerate(self.step_labels):
-            lbl.configure(style="StepActive.TLabel" if k == i else "Step.TLabel")
         for k, f in enumerate(self.frames):
             f.pack_forget()
         self.frames[i].pack(fill="both", expand=True)
@@ -404,8 +449,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self.node_tabs.select(idx)
             else:
                 self._sync_strips(idx)
-        self.btn_back.state(["disabled"] if i == 0 else ["!disabled"])
-        self.btn_next.state(["disabled"] if i == len(STEPS) - 1 else ["!disabled"])
+        self.sidebar.select_page(i)
+        self.header.show(i)
+        w = self.page_widgets.get(i)
+        if w is not None:
+            w.refresh()                                   # the motors, values, files and robot may have changed since it was last shown
 
     def log(self, msg):
         self.logq.put("%s  %s" % (time.strftime("%H:%M:%S"), msg))
@@ -595,9 +643,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
         selected, re-openable from the header button, closed with the bus."""
         if self.sim_win is not None and self.sim_win.winfo_exists():
             self.sim_win.deiconify(); self.sim_win.lift(); return
-        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True); w.minsize(300, 170)
-        w.geometry("520x260+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 150))
+        w = tk.Toplevel(self); w.title("AxonDrive simulator"); w.resizable(True, True); w.minsize(300, 250)
+        w.geometry("520x370+%d+%d" % (self.winfo_rootx() + self.winfo_width() - 560, self.winfo_rooty() + 150))
         w.attributes("-topmost", True)
+        try:
+            from .gui_banner import BannerHeader
+            self.sim_header = BannerHeader(w, self, "Simulator"); self.sim_header.pack(fill="x", side="top")   # logo, title, running figure, E-STOP
+        except Exception as e:                                       # decoration: the actuator view still opens without it
+            self.sim_header = None
+            self.log("the simulator window's banner could not be built (%s: %s)" % (type(e).__name__, e))
         self.sim_view = ActuatorView(w); self.sim_view.pack(fill="both", expand=True)
         ttk.Label(w, text="follows the simulated actuator live; leave it open while using the Move or Test page", foreground=MUTED).pack(anchor="w", padx=6, pady=(0, 4))
         w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
@@ -708,11 +762,69 @@ class AxonGui(TestPagesMixin, tk.Tk):
     # ------------------------------------------------------------- panels
     def _panel(self, title):
         f = ttk.Frame(self.panels)
-        ttk.Label(f, text=title, style="Big.TLabel").pack(anchor="w", pady=(0, 8))
+        ttk.Label(f, text=title.lstrip("0123456789 "), style="Big.TLabel").pack(anchor="w", pady=(0, 8))      # the sidebar names the pages: no numbers
         return f
 
+    def _p_parameters(self):
+        """8  Parameters: the parameter manager (see params.py and gui_params.py)."""
+        f = self._panel("8  Parameters")
+        from .gui_params import ParameterManagerFrame
+        self.param_frame = ParameterManagerFrame(f, self)
+        self.param_frame.pack(fill="both", expand=True)
+        self.page_widgets[CP.PAGE["parameters"]] = self.param_frame
+        return f
+
+    def _p_robots(self):
+        """9  Robots: choose the robot type and its system configuration (see robots.py and gui_robots.py)."""
+        outer, f = self._scroll_panel("9  Robots")                   # the photos are tall: the page scrolls on a small window
+        self.robots_frame = None
+        try:
+            from .gui_robots import RobotsFrame
+            self.robots_frame = RobotsFrame(f, self)
+            self.robots_frame.pack(fill="both", expand=True)
+            self.page_widgets[CP.PAGE["robots"]] = self.robots_frame
+            self._build_names_box(self.robots_frame.names_host)
+        except ImportError:
+            ttk.Label(f, text="The Robots page needs Pillow: pip install pillow", foreground=WARN).pack(anchor="w", pady=10)
+            self._build_names_box(f)                                      # the profile controls are still needed without the pictures
+        return outer
+
+    # the sidebar's new pages, in page-number order (config_pages.PAGE)
+    _NEW_PAGES = [name for name, num in sorted(CP.PAGE.items(), key=lambda kv: kv[1]) if num >= 9]
+
+    def _p_new(self, name):
+        """A page of the Configure sidebar made of parameters, or a summary (see gui_config.py)."""
+        item = CP.BY_ID[name]
+        f = self._panel(item.label)
+        try:
+            from .gui_config import OverviewFrame, SectionFrame, SensorsFrame
+            w = OverviewFrame(f, self) if name == "overview" else SensorsFrame(f, self) if name == "sensors" else SectionFrame(f, self, name)
+            w.pack(fill="both", expand=True)
+            self.page_widgets[CP.PAGE[name]] = w
+        except ImportError as e:
+            ttk.Label(f, text="This page could not be built (%s)" % e, foreground=WARN).pack(anchor="w", pady=10)
+        return f
+
+    def open_monitor(self):
+        """Analyze in the launch menu: the Monitor page in the application window."""
+        if self.launch is not None:
+            self.launch.show_window("analyze")
+        self.goto(CP.PAGE["monitor"])
+
+    def param_changed(self, motor=None):
+        """The parameter manager changed a value: show it on the pages. The page set of the active motor is reloaded from the
+        configuration (the same reload as switching to its tab), so a later save does not write the old page values back."""
+        try:
+            self._syscfg_status()
+            for mo in self.motors:
+                mc = mo.get("cfg")
+                if mc is not None and self.master_ is mo["master"] and (motor is None or self.syscfg.motor(motor) is mc):
+                    self._activate_motor(mo)
+        except Exception as e:
+            self.log("parameters: the pages could not be refreshed (%s)" % e)
+
     def _p_interface(self):
-        f = self._panel("1  Connect")
+        outer, f = self._scroll_panel("1  Connection")                 # taller than the pane on a small window: it scrolls
         ttk.Label(f, text="Host PC (EtherCAT master) Ethernet interfaces - one EtherCAT bus per ticked NIC; each bus gets its own master and cyclic exchange.", wraplength=900).pack(anchor="w", pady=(4, 2))
         self.var_sim = tk.BooleanVar(value=self.simulate)
         srow = ttk.Frame(f); srow.pack(anchor="w", pady=2)
@@ -722,7 +834,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.if_vars = {}                                              # ifname -> BooleanVar
         brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
         self.btn_connect = ttk.Button(brow, text="Connect", style="BigGreen.TButton", command=self._open); self.btn_connect.pack(side="left")
-        self.btn_rescan = ttk.Button(brow, text="Rescan", command=self._open, state="disabled"); self.btn_rescan.pack(side="left", padx=6)
+        self.btn_rescan = ttk.Button(brow, text="Rescan", command=lambda: self._open(auto=False), state="disabled"); self.btn_rescan.pack(side="left", padx=6)
         self.lbl_connect = ttk.Label(brow, text=""); self.lbl_connect.pack(side="left", padx=10)
         ttk.Label(f, text="Slaves found on the bus", style="Big.TLabel").pack(anchor="w", pady=(10, 4))
         cols = (("bus", "BUS (NIC)", 110), ("pos", "ECAT NODE #", 90), ("mid", "MOTOR #", 80), ("mname", "MOTOR NAME", 120), ("node", "NODE TYPE", 90), ("motor", "MOTOR TYPE", 100), ("hw", "HW VER", 80),
@@ -733,24 +845,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.tree_slaves.heading(key, text=head, anchor="w" if left else "center")
             self.tree_slaves.column(key, width=w, anchor="w" if left else "center")
         self.tree_slaves.pack(fill="x")
-        # motor names and the system configuration file
-        self.names_box = ttk.LabelFrame(f, text="Motor names and system configuration (saved under systems/)", padding=6)
-        self.names_box.pack(anchor="w", fill="x", pady=(4, 0))
-        self.name_rows = ttk.Frame(self.names_box); self.name_rows.pack(anchor="w")
-        self.name_vars = {}
-        crow = ttk.Frame(self.names_box); crow.pack(anchor="w", pady=(6, 0))
-        ttk.Button(crow, text="Apply names", command=self._apply_motor_names).pack(side="left")
-        ttk.Label(crow, text="System config:").pack(side="left", padx=(16, 4))
-        self.v_syscfg_file = tk.StringVar()
-        self.cmb_syscfg = ttk.Combobox(crow, textvariable=self.v_syscfg_file, state="readonly", width=28, postcommand=self._refresh_syscfg_files); self.cmb_syscfg.pack(side="left")
-        ttk.Button(crow, text="Load", command=self._load_syscfg_selected).pack(side="left", padx=4)
-        self.btn_save_cfg_connect = ttk.Button(crow, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=6)
-        ttk.Button(crow, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
-        self.row_cfg_connect = crow
-        self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground=MUTED); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
-        self._refresh_syscfg_files()
+        ttk.Label(f, text="When the buses are open the Robots page opens by itself: it identifies the robot from the motors found, loads its system "
+                          "configuration and selects the motors. The motor names and the system configuration controls are on that page.",
+                  foreground=MUTED, wraplength=900, justify="left").pack(anchor="w", pady=(8, 0))
         self._refresh_adapters()
-        return f
+        return outer
 
     @staticmethod
     def _native_ethernet(adapters):
@@ -767,8 +866,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 return n
         return wired[0] if wired else None
 
-    SIM_BUSES = (("sim-rotary", "simulated rotary actuator (3.0 interface)"), ("sim-linear", "simulated linear actuator (3.0 interface)"),
-                 ("sim-linear17", "simulated linear actuator (1.7 interface, SDO mode)"))
+    # in this order: the motors are numbered in bus order, and the arm configurations (systems/arm.json, arm_rcm.json) are linear, linear, rotary
+    SIM_BUSES = (("sim-linear", "simulated linear actuator (3.0 interface)"), ("sim-linear17", "simulated linear actuator (1.7 interface, SDO mode)"),
+                 ("sim-rotary", "simulated rotary actuator (3.0 interface)"))
 
     def _refresh_adapters(self):
         """Rebuild the interface checklist: real NICs, or the three simulated motors in simulator mode.
@@ -809,7 +909,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.row_cfg_select = srow
         self.btn_save_cfg_select.pack(side="left", padx=(16, 3))
         self.lbl_cfg_saved_select = ttk.Label(srow, text="", foreground=OK); self.lbl_cfg_saved_select.pack(side="left", padx=4)
-        # progress of Select and Read, in the style of the Connect page's "connected:" text
+        # progress of Select and Read, in the style of the Connection page's "connected:" text
         self.lbl_select_status = ttk.Label(srow, text="", foreground=OK); self.lbl_select_status.pack(side="left", padx=(12, 0))
         self.cmb_slave = None
         self.node_tabs = ttk.Notebook(f); self.node_tabs.pack(fill="both", expand=True, pady=4)
@@ -818,6 +918,28 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return f
 
     # ---------------- system configuration: names, file, motor tab strips ----------------
+    def _build_names_box(self, parent):
+        """The motor names and the system configuration controls (Apply names, the System config box with Load and Browse, Save system config,
+        Save as ...): the robot's profile, built at the foot of the Robots page."""
+        self.names_box = ttk.LabelFrame(parent, text="Motor names and system configuration (saved under systems/)", padding=6)
+        self.names_box.pack(anchor="w", fill="x", pady=(4, 0))
+        self.name_rows = ttk.Frame(self.names_box); self.name_rows.pack(anchor="w")
+        self.name_vars = {}
+        crow = ttk.Frame(self.names_box); crow.pack(anchor="w", pady=(6, 0))
+        ttk.Button(crow, text="Apply names", command=self._apply_motor_names).pack(side="left")
+        ttk.Label(crow, text="System config:").pack(side="left", padx=(16, 4))
+        self.v_syscfg_file = tk.StringVar()
+        self.cmb_syscfg = ttk.Combobox(crow, textvariable=self.v_syscfg_file, state="readonly", width=28, postcommand=self._refresh_syscfg_files); self.cmb_syscfg.pack(side="left")
+        ttk.Button(crow, text="Load", command=self._load_syscfg_selected).pack(side="left", padx=4)
+        ttk.Button(crow, text="Browse ...", command=self._load_syscfg_dialog).pack(side="left")
+        self.btn_save_cfg_connect = ttk.Button(crow, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=6)
+        ttk.Button(crow, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
+        self.row_cfg_connect = crow
+        self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground=MUTED); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
+        self._refresh_syscfg_files()
+        self._rebuild_name_rows()
+        self._syscfg_status()
+
     def _rebuild_name_rows(self):
         for w in self.name_rows.winfo_children():
             w.destroy()
@@ -834,7 +956,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if not self.syscfg.motors:
             self.lbl_syscfg.configure(text="no motors discovered yet", foreground=MUTED); return
         src = os.path.relpath(self.syscfg.path) if self.syscfg.path and os.path.exists(self.syscfg.path) else "discovery defaults (not saved)"
-        self.lbl_syscfg.configure(text="%d motor(s): %s   source: %s%s" % (len(self.syscfg.motors), ", ".join(self.syscfg.labels()), src, "   [unsaved changes]" if self.syscfg.dirty else ""),
+        try:
+            from .robots import robot_name
+            rob = ("   robot: %s" % robot_name(self.syscfg.robot)) if getattr(self.syscfg, "robot", "") else ""
+        except Exception:
+            rob = ""
+        self.lbl_syscfg.configure(text="%d motor(s): %s   source: %s%s%s" % (len(self.syscfg.motors), ", ".join(self.syscfg.labels()), src, rob, "   [unsaved changes]" if self.syscfg.dirty else ""),
                                   foreground=WARN if self.syscfg.dirty else OK)
 
     def _apply_motor_names(self):
@@ -1331,7 +1458,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return None
 
     def _p_limits(self):
-        f = self._panel("3  Software limits (enforced in the master every cycle)")
+        f = self._panel("Failsafes - the software limits (enforced in the master every cycle)")
         ttk.Label(f, text="One set of limits per motor: the tab that is showing is the motor these values belong to. These are ceilings, not speeds: every move, jog and Find Home runs at its own speed and is clamped here. Apply sends them to that motor's master and keeps them for the system configuration.", wraplength=900).pack(anchor="w")
         self.lim_strip = self._motor_strip(f); self.lim_strip.pack(anchor="w", fill="x", pady=(6, 4))
         self.lim_vars = {}
@@ -1383,6 +1510,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._load_skew_fields()
         self.lbl_cfg_saved_limits = ttk.Label(brow, text="", foreground=OK); self.lbl_cfg_saved_limits.pack(side="left", padx=4)
         ttk.Label(f, text="The limits are applied by AxonDrive at the EtherCAT interface.\nThe firmware has its own limits. These are intended to keep the AxonDrive testing safe.", wraplength=700, justify="left").pack(anchor="w")
+        from .master import DEADMAN_S, WKC_MISS_LIMIT, ENABLE_STEP_TIMEOUT_S
+        ff = ttk.LabelFrame(f, text="Failsafe timing (fixed in the code; also listed under Parameters, group Safety)", padding=8)
+        ff.pack(anchor="w", fill="x", pady=(10, 0))
+        ttk.Label(ff, text="Deadman: the motor is brought to a quick stop if the application does not refresh it within %.1f s.\n"
+                           "Link lost: after %d bad cycles in a row (%.0f ms at 400 Hz) the master stops the motor and reports the link lost.\n"
+                           "Enable: each step of the enable sequence must be confirmed within %.1f s."
+                           % (DEADMAN_S, WKC_MISS_LIMIT, WKC_MISS_LIMIT * 2.5, ENABLE_STEP_TIMEOUT_S), justify="left", wraplength=900).pack(anchor="w")
         return f
 
     def _p_enable(self):
@@ -1422,7 +1556,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _scroll_panel(self, title):
         """A page whose content can be taller than the pane: canvas + inner frame + scrollbar."""
         outer = ttk.Frame(self.panels)
-        ttk.Label(outer, text=title, style="Big.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(outer, text=title.lstrip("0123456789 "), style="Big.TLabel").pack(anchor="w", pady=(0, 6))
         canvas = tk.Canvas(outer, highlightthickness=0)
         sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=sb.set)
@@ -1596,6 +1730,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         outer = ttk.Frame(p, padding=6, relief="solid", borderwidth=1); outer.pack(fill="both", expand=True)
         bar = ttk.Frame(outer); bar.pack(fill="x")
         ttk.Label(bar, text="tick the signals to plot").pack(side="left")
+        ttk.Label(bar, text="   Search").pack(side="left")
+        self.var_signal_q = tk.StringVar()                                  # filters the grid below; the ticks of hidden signals are kept
+        sent = ttk.Entry(bar, textvariable=self.var_signal_q, width=20); sent.pack(side="left", padx=4)
+        sent.bind("<Escape>", lambda e: self.var_signal_q.set(""))
+        self.var_signal_q.trace_add("write", lambda *a: self._fill_signal_panel())
+        self.lbl_signal_count = ttk.Label(bar, text="", foreground=MUTED); self.lbl_signal_count.pack(side="left", padx=6)
+        self.after(60, lambda: sent.winfo_exists() and sent.focus_force())
         ttk.Button(bar, text="All off", width=7, command=lambda: self._set_plots([]) or self._fill_signal_panel()).pack(side="right", padx=2)
         ttk.Button(bar, text="Done", width=7, command=lambda: (p.destroy(), setattr(self, "signal_panel", None))).pack(side="right", padx=2)
         # the checkbox grid lives in a Canvas (for the scrollbar), and a Canvas clips its embedded
@@ -1637,7 +1778,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return
         for w in self.signal_inner.winfo_children():
             w.destroy()
-        names = sorted(self.plot_vars)
+        from .search import matches
+        q = self.var_signal_q.get() if getattr(self, "var_signal_q", None) is not None else ""
+        names = [k for k in sorted(self.plot_vars) if matches(q, k)]
+        if getattr(self, "lbl_signal_count", None) is not None:
+            self.lbl_signal_count.configure(text=("%d of %d signals" % (len(names), len(self.plot_vars))) if q else "%d signals" % len(self.plot_vars))
         p = self.signal_panel
         screen_w = p.winfo_screenwidth()
         avail = screen_w - 60                                        # room for the panel border and the scrollbar
@@ -1647,6 +1792,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 w.destroy()
             for i, k in enumerate(names):
                 ttk.Checkbutton(self.signal_inner, text=k, variable=self.plot_vars[k], command=self._plots_changed).grid(row=i // cols, column=i % cols, sticky="w", padx=6, pady=1)
+            if not names:
+                ttk.Label(self.signal_inner, text="No signals match.", foreground=MUTED).grid(row=0, column=0, sticky="w", padx=8, pady=8)
             self.signal_inner.update_idletasks()
             need_w = self.signal_inner.winfo_reqwidth()
             if need_w <= avail or cols == 1:
@@ -1788,8 +1935,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return SimBackend(linear=name != "sim-rotary", legacy=(name == "sim-linear17"))
         return PysoemBackend(name)
 
-    def _open(self):
-        """Open one master per ticked interface and scan each bus."""
+    def _open(self, auto=True):
+        """Open one master per ticked interface and scan each bus. auto: when the scan ends go on to the Robots page (Rescan does not)."""
+        self._auto_after_connect = auto
         self.deenergize("reconnect") if self.master_ else None
         for b in self.buses:
             try:
@@ -1815,6 +1963,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         """Open every bus and scan it, in a worker so the window stays responsive; spinner cursor
         until it finishes or CONNECT_TIMEOUT_S passes."""
         self.log("connecting on %s ..." % ", ".join(b["ifname"] for b in self.buses))
+        self._connecting = True
         self.btn_connect.state(["disabled"]); self.btn_rescan.state(["disabled"])
         self.lbl_connect.configure(text="connecting ...", foreground=WARN)
         self.configure(cursor="watch"); self.update_idletasks()
@@ -1842,6 +1991,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if th.is_alive() and time.monotonic() - t0 < CONNECT_TIMEOUT_S:
             self.after(100, self._poll_connect, th, result, t0); return
         self.configure(cursor="")
+        self._connecting = False
         self.btn_connect.state(["!disabled"])
         if th.is_alive():
             self.lbl_connect.configure(text="timed out after %.0f s" % CONNECT_TIMEOUT_S, foreground=BAD)
@@ -1855,6 +2005,21 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return
         self.btn_rescan.state(["!disabled"])
         self._show_slaves(result["slaves"])
+        if getattr(self, "_auto_after_connect", False):
+            self._after_connect()
+
+    def _after_connect(self):
+        """A bus is open and scanned: in developer mode go to the Robots page; there the robot is identified from the motors found, its system
+        configuration loaded and the motors selected (robots page: auto_setup). In user mode the same happens without leaving the Test page."""
+        try:
+            if self.app_mode == "developer":
+                self.open_app("developer")
+                self.goto(CP.PAGE["robots"])
+            rf = getattr(self, "robots_frame", None)
+            if rf is not None:
+                rf.auto_setup()
+        except Exception as e:                                           # the automatic step must never break a connect
+            self.log("after connect: %s: %s" % (type(e).__name__, e))
 
     def _show_slaves(self, slaves):
         """slaves: list of (bus ifname, SlaveInfo) across every bus."""
@@ -1921,6 +2086,22 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self._select_status("stopped: %s" % e); raise
         finally:
             self._selecting = False
+
+    def auto_select_motors(self):
+        """Tick every Axon found and press Select and Read Node Information. The Robots page does this after it has loaded a robot's configuration.
+        Returns (ok, a sentence for the status line)."""
+        if not self.buses:
+            return False, "No interface is connected (Connection in the sidebar)."
+        n_ax = sum(1 for r in self.select_rows if r["slave"].is_axon)
+        if not n_ax:
+            return False, "No Axon was found on the buses."
+        for iid, r in enumerate(self.select_rows):
+            r["on"] = bool(r["slave"].is_axon)
+            vals = list(self.tree_nodes.item(str(iid), "values")); vals[0] = "\u2611" if r["on"] else "\u2610"
+            self.tree_nodes.item(str(iid), values=vals)
+        self._select()
+        n = len(self.motors)
+        return n == n_ax, ("%d of %d motors selected." % (n, n_ax)) if n == n_ax else ("%d of %d motors selected - see the message or the Status Log." % (n, n_ax))
 
     def _select_status(self, text):
         """Progress line under the Select button, drawn immediately (the reads run in the GUI thread)."""
@@ -2877,6 +3058,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.closing:
             return
         try:
+            self._sync_banner_info()
+        except Exception:
+            pass
+        try:
             for b in self.buses:              # every bus's deadman is fed before anything that can fail
                 bm = b["master"]
                 if bm.running:
@@ -3021,6 +3206,41 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self._redraw_chart()
 
     # ---------------------------------------------------------------- launch screen hooks
+    def open_help(self, topic=None, query=None):
+        """The Help window (the launch menu's Help item, and F1). Inside the launch frame it is a window like the application's;
+        without a launch screen (--direct) it is a window of its own. topic: a topic id to open at; query: words to search for."""
+        try:
+            if self.launch is not None:
+                self.launch.show_help(topic, query)
+                return
+            top = getattr(self, "_help_top", None)
+            if top is None or not top.winfo_exists():
+                from .gui_help import HelpFrame
+                top = self._help_top = tk.Toplevel(self)
+                top.title("AxonDrive Help")
+                top.geometry("1100x760")
+                self._help_frame = HelpFrame(top, self)
+                self._help_frame.pack(fill="both", expand=True, padx=8, pady=8)
+            if topic:
+                self._help_frame.show_topic(topic)
+            if query:
+                self._help_frame.var_q.set(query)
+            top.deiconify()
+            top.lift()
+            top.focus_force()
+        except Exception as e:
+            self.log("help could not open (%s)" % e)
+
+    def _on_f1(self, _e=None):
+        """F1: the help topic for the page being worked on (Connect ... Parameters)."""
+        try:
+            from . import helpsys
+            tid = helpsys.load().context_topic(self.step)
+        except Exception:
+            tid = None
+        self.open_help(tid)
+        return "break"
+
     def open_app(self, mode):
         """Launch screen: Configure (developer) and Test (user) show the application in that mode."""
         self.app_mode = mode                      # not saved; the Mode button still toggles and saves
@@ -3036,11 +3256,113 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 return (str(w.cget("text")), str(w.cget("foreground")))
             except tk.TclError:
                 return ("", "")
+        connected, conn_text = self._connection_summary()
+        cstate = self._connection_state()[0]
         try:
             return {"state": lab(self.lbl_state), "cycle": lab(self.lbl_cycle),
-                    "pos": str(self.lbl_pos.cget("text")), "estop": lab(self.lbl_estop)}
+                    "pos": str(self.lbl_pos.cget("text")), "estop": lab(self.lbl_estop),
+                    "connected": connected, "conn_text": conn_text, "conn_state": cstate}
         except AttributeError:                    # the window is still being built
-            return {"state": ("no bus", ""), "cycle": ("", ""), "pos": "", "estop": ("ESTOP ?", "")}
+            return {"state": ("no bus", ""), "cycle": ("", ""), "pos": "", "estop": ("ESTOP ?", ""),
+                    "connected": False, "conn_text": conn_text, "conn_state": cstate}
+
+    def _connection_state(self):
+        """(state, text) for the launch frame's top bar. state: 'connected' (a bus is open: the text says how many motors are running), 'connecting'
+        (a connect is under way), 'lost' (the master reports the link lost) or 'disconnected'."""
+        try:
+            if self._connecting:
+                return "connecting", "Connecting ..."
+            masters = [mo["master"] for mo in self.motors] or [b["master"] for b in self.buses]
+            if any(getattr(m, "link_lost_at", None) is not None for m in masters):
+                return "lost", "Link lost"
+            if self.motors:
+                n = len(self.motors)
+                return "connected", "Connected - %d motor%s" % (n, "" if n == 1 else "s")
+            if self.buses:
+                n = len(self.buses)
+                return "connected", "Connected - %d bus%s" % (n, "" if n == 1 else "es")
+        except Exception:
+            pass
+        return "disconnected", "Disconnected"
+
+    def _connection_summary(self):
+        """(connected, text) for the launch frame's top bar: Connected when a bus is open (with how many motors are running),
+        Disconnected otherwise, Connecting ... while a connect runs, and Link lost when the master reports it."""
+        state, text = self._connection_state()
+        return state == "connected", text
+
+    def show_connect(self):
+        """Open Configure on the Connection page."""
+        self.open_app("developer")
+        self.goto(0)
+
+    def toggle_connection(self):
+        """The top bar's button: Disconnect when a bus is open, Connect when nothing is (or the link was lost)."""
+        state = self._connection_state()[0]
+        if state == "connecting":
+            return
+        if state == "connected":
+            self.disconnect()
+        else:
+            self.connect_from_bar()
+
+    def connect_from_bar(self):
+        """Connect on the interfaces ticked on the Connection page (wired ports are ticked by default; the simulator's buses with --sim).
+        With none ticked the Connection page opens so they can be chosen."""
+        if not any(v.get() for v in self.if_vars.values()):
+            self.show_connect()
+            self.lbl_connect.configure(text="tick the interfaces, then press Connect", foreground=WARN)
+            self.log("connect: no interface is ticked; tick them on the Connection page")
+            return False
+        self._open()                               # reconnects too: it brings any open motor to rest first
+        return True
+
+    def disconnect(self):
+        """Bring every motor to rest (soft release, drive disabled), stop the cyclic exchanges, close every bus and clear what the
+        Connection, Select and Enable pages showed. Asks first when a drive is enabled. Returns True when it disconnected."""
+        masters = [mo["master"] for mo in self.motors] + [b["master"] for b in self.buses]
+        if not masters and self.master_ is None:
+            return False
+        live = [m for m in {id(m): m for m in masters}.values()
+                if getattr(m, "running", False) and (getattr(m, "status_word", 0) & D.SW_OPERATION_ENABLED) and getattr(m, "link_lost_at", None) is None]
+        test_running = bool(getattr(getattr(self, "engine", None), "running", False))
+        if (live or test_running) and not messagebox.askyesno(
+                "Disconnect", ("A test is running: disconnecting stops it (the result is saved as ABORTED).\n\n" if test_running else "") +
+                ("%d drive%s enabled.\n\nDisconnecting brings %s to rest (a soft release) and turns %s off, then closes the bus%s.\n\n" % (
+                    len(live), " is" if len(live) == 1 else "s are", "it" if len(live) == 1 else "them", "it" if len(live) == 1 else "them",
+                    "" if len(self.buses) == 1 else "es") if live else "") + "Disconnect?", parent=self):
+            return False
+        self.deenergize("disconnect")
+        self._connection_cleared()
+        self.log("disconnected")
+        return True
+
+    def _connection_cleared(self):
+        """The pages after a disconnect: no motors, no tabs, no tables, the system line back to empty (unsaved configuration changes are kept)."""
+        self._close_sim_window()
+        self.select_rows = []
+        for tab in self.node_tabs.tabs():
+            self.node_tabs.forget(tab)
+        self.tree_slaves.delete(*self.tree_slaves.get_children())
+        self.tree_nodes.delete(*self.tree_nodes.get_children())
+        self._fill_motor_strips()
+        if hasattr(self, "tree_motors"):
+            self._refresh_enable_table(force=True)
+        self.lbl_state.configure(text="no bus", foreground=WARN)
+        self.lbl_connect.configure(text="disconnected", foreground=MUTED)
+        self.btn_rescan.state(["disabled"])
+        if hasattr(self, "lbl_select_status"):
+            self.lbl_select_status.configure(text="")
+        if not self.syscfg.dirty:
+            self.syscfg = SystemConfig()          # nothing is found any more; a configuration with unsaved changes stays so it can be saved
+        self._group_armed = {}
+        try:
+            self._rebuild_name_rows()
+            self._syscfg_status()
+            self._refresh_node_choices()
+        except Exception:
+            pass
+        self.goto(self.step)                      # the page that is showing redraws itself (Robots, Overview, ...)
 
     def _on_close(self):
         self.closing = True

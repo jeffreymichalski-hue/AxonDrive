@@ -1,0 +1,80 @@
+# The Launch Screen and Windows
+
+*How AxonDrive starts, what the top bar and the menu do, and how to work with the application window inside the frame.*
+
+## 1. The launch screen
+
+AxonDrive opens on the launch screen: the Apollo picture, a **top bar** with the AxonDrive logo at the left and the connection state at the right, and the **menu** open at the left. The launch screen is the frame around everything else: when you open Configure or Test, the application appears as a window inside it, and the top bar stays in view above it.
+
+Click the logo to open or close the menu. A click anywhere outside the menu closes it, and so does **Esc**.
+
+## 2. The top bar and the connection state
+
+At the top right the bar shows the connection state and, next to it, a button that changes it. They look different on purpose: the **state** is plain coloured text with a dot (nothing to press), the **button** is a solid, raised rectangle with a verb on it that lightens under the mouse.
+
+![The connection state and its button in each state](../documentation/images/topbar_connection.png)
+
+| State (text and dot) | Button | Means |
+|---|---|---|
+| **Disconnected** (red) | **Connect** (green) | no EtherCAT bus is open. Connect opens the buses on the interfaces ticked on the Connection page (wired ports are ticked by default; with `--sim` the three simulated buses). If none is ticked the Connection page opens so you can tick them. When the scan ends, the **Robots** page opens by itself (in developer mode): it identifies the robot from the motors found, loads its system configuration and selects the motors. |
+| **Connecting ...** (amber) | **Connecting ...** (grey) | the buses are being opened and scanned; the button does nothing until it ends |
+| **Connected - N bus(es)** (green) | **Disconnect** (slate) | one or more buses are open and scanned; no motors are selected yet |
+| **Connected - N motor(s)** (green) | **Disconnect** (slate) | N motors are selected and their cyclic exchange is running |
+| **Link lost** (amber) | **Connect** (green) | a master reported that the link to its motor was lost; the motor has been stopped. Connect opens the buses again |
+
+**Disconnect** brings every motor to rest (a soft release, then the drive is disabled), stops the cyclic exchange, closes every bus and clears the Connection, Select and Enable pages. If a drive is enabled it asks first. A system configuration with unsaved changes is kept so you can still save it. Alongside the state and the button, **Simulator** (an amber tag) shows that AxonDrive was started with `--sim`: the motors are simulated.
+
+The bar stays in view whichever page or window is showing.
+
+## 3. The menu
+
+| Item | What it does |
+|---|---|
+| **Work** | the Apollo robots page - coming soon |
+| **Test** | opens the application in **user mode**: the Test and Monitor pages, for running tests |
+| **Analyze** | opens the application window on the **Monitor** page: the motors' signals plotted live |
+| **Configure** | opens the application in **developer mode**: the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
+| **Settings** | coming soon |
+| **Help** | this help |
+| **Close** | shuts AxonDrive down in order: every motor is brought to a stop and de-energized first |
+
+The footer of the menu shows the AxonDrive version (and, when AxonDrive is running from a git checkout, the commit it is at).
+
+## 4. The status panel
+
+The bottom right of the launch frame holds a small panel, in a strip of its own under the picture so it never covers a robot at any window size. **It stays in view while the Configure, Test, Analyze or Help window is open**: the default size and **Fit** keep the window above the strip, a window you drag lower is drawn under the panel, so the cycle counts keep moving and the E-STOP button can always be pressed. It shows the state of the bus, the cycle count, **wkc miss** (lost or late frames), the cycle time, the motor's position, the E-STOP state and a red **E-STOP** button. It is live whichever page of the launch screen you are on, so you can leave the application window and still see the bus. While the application window is open the same readouts are on its banner, bottom left, and its own E-STOP button is in its top row.
+
+**E-STOP** quick-stops every motor and turns every drive off. It is available from the launch screen and from the application window. After an E-STOP the drives stay off until you enable them again.
+
+## 5. The application window
+
+Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Analyze, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
+
+**Configure** and **Test** open the application in a window inside the frame. It opens at three quarters of the frame, centered.
+
+### Move, resize and fit
+
+- **Move** the window by dragging its title bar.
+- **Resize** it by dragging any edge or corner. The window always stays inside the frame and never gets smaller than its minimum size.
+- The **square icon** in the title bar (or a double-click on the title bar) makes the window fill the frame; click it again to go back to three quarters and centered. When you resize the main window, a window that you have not moved follows it.
+- The **house icon** returns to the launch screen. The application keeps running behind it: an open bus stays open, a running test keeps running, and the connection banner stays live.
+- Pause the mouse over an icon and its name appears in the title bar.
+
+### Mode
+
+The title bar says Configure (developer mode) or Test (user mode). The **Mode** button in the application's top row toggles the mode and the title follows it. The mode you start in is a parameter (`APP_MODE`).
+
+## 6. Colors
+
+AxonDrive uses a dark theme to match the launch screen. To go back to the light look, start it with `AXONDRIVE_THEME=light python run_axondrive.py`, or set `APP_THEME` to light in the Parameters page and restart.
+
+## 7. Starting options
+
+| Command | Result |
+|---|---|
+| `python run_axondrive.py` | the launch screen, real EtherCAT interfaces |
+| `python run_axondrive.py --sim` | the launch screen with a simulated motor (no hardware) |
+| `python run_axondrive.py --direct` | skips the launch screen and opens the application at once, in the saved mode |
+| `AXONDRIVE_THEME=light python run_axondrive.py` | the light theme |
+
+If the launch screen cannot start (a missing file, or Pillow not installed), AxonDrive opens without it and says why in the terminal and in the Status Log. See [Troubleshooting](30_troubleshooting.md).

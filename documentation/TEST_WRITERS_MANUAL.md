@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.7.2.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.19.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -36,8 +36,8 @@ hand are picked up without restarting. Ids must match file names: `moves/mR_B004
 | torque, feed-forward | N·m at the output | N |
 | time | seconds | seconds |
 
-The **Units** button on the header shows deg or rad on a rotary node and mm or in on a linear node; it
-changes what the operator types and reads (Move page, Limits page, Monitor plots, header readout) and
+The **Units** button in the top row shows deg or rad on a rotary node and mm or in on a linear node; it
+changes what the operator types and reads (Move page, Limits page, Monitor plots, the position readout on the banner) and
 is remembered per type. Move files are always degrees (rotary) or mm (linear) and reports are always
 degrees or mm from center, whatever the display setting.
 
@@ -326,8 +326,8 @@ rather than a tracked unit leave `require_serial` false.
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
 Steps run against whichever master is current: a test that starts with `connect` and `select` is
-self-contained; one that omits them assumes the GUI has already connected. For User mode write
-self-contained tests.
+self-contained; one that omits them assumes the GUI has already connected (the **Connect** button at the top right of the frame, which also
+selects the motors; **Disconnect** stops a running test). For User mode write self-contained tests.
 
 ### 4.3 Test types
 

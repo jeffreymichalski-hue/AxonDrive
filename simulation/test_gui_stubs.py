@@ -1,0 +1,1256 @@
+"""Run the Tk window code (floating window, launch overlay, Help, Parameters page) against a stand-in for Tk that remembers
+what it is asked to do. It finds wrong names, wrong arguments and broken logic in code that otherwise needs a display; it does not
+check how anything looks. Run as its own process (python simulation/test_gui_stubs.py): it replaces tkinter for the whole process."""
+import json, os, re, sys, tempfile, types
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+STACK = []                                         # every Misc.lift(widget), in order
+
+
+class Var:
+    def __init__(self, master=None, value=None, name=None):
+        self._v = "" if value is None else value
+        self._traces = []
+
+    def get(self):
+        return self._v
+
+    def set(self, v):
+        self._v = v
+        for cb in self._traces:
+            cb()
+
+    def trace_add(self, mode, cb):
+        self._traces.append(lambda: cb("n", "", mode))
+
+
+class W:
+    """A widget that accepts any call and remembers it in .calls."""
+    _count = 0
+
+    def __init__(self, master=None, *a, **k):
+        W._count += 1
+        self._w = ((master._w + ".") if isinstance(master, W) else ".") + "w%d" % W._count       # as in Tk: the widget's path; a child's path is built from the master's,
+        self.master, self.opts, self.calls, self.binds, self.kids = master, dict(k), [], {}, []   # so a subclass that overwrites _w breaks its own children
+        if isinstance(master, W):
+            master.kids.append(self)
+        if isinstance(k.get("textvariable"), Var):
+            self.var = k["textvariable"]
+
+    def configure(self, *a, **k):
+        self.opts.update(k)
+        return None
+    config = configure
+
+    def cget(self, key):
+        return self.opts.get(key, "")
+
+    def __setitem__(self, key, value):
+        self.opts[key] = value
+
+    def __getitem__(self, key):
+        return self.opts.get(key, "")
+
+    def bind(self, seq, fn=None, add=None):
+        self.binds[seq] = fn
+
+    def tag_bind(self, tag, seq, fn=None, add=None):
+        self.binds[(tag, seq)] = fn
+
+    def after(self, ms, fn=None, *a):
+        self.calls.append(("after", ms))
+        return "after#"
+
+    def winfo_width(self): return self.opts.get("_w", 1400)
+    def winfo_height(self): return self.opts.get("_h", 1000)
+    def winfo_exists(self): return True
+
+    def destroy(self):
+        self.calls.append(("destroy", (), {}))
+        if isinstance(self.master, W) and self in self.master.kids:
+            self.master.kids.remove(self)
+        for k in list(self.kids):
+            k.destroy()
+    def winfo_children(self): return list(self.kids)
+    def tabs(self): return []
+    def winfo_reqwidth(self): return 100
+    def winfo_reqheight(self): return 60
+    def tabs(self): return ()
+    def pack_slaves(self): return []
+    def grid_slaves(self, *a, **k): return []
+    def sashpos(self, *a): return 0
+    def winfo_manager(self): return "place"
+    def winfo_screenwidth(self): return 1920
+    def winfo_screenheight(self): return 1080
+    def winfo_ismapped(self): return True
+    def winfo_rootx(self): return 0
+    def winfo_rooty(self): return 0
+    def winfo_toplevel(self): return self
+    def state(self, *a): return []
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        def rec(*a, **k):
+            self.calls.append((name, a, k))
+        return rec
+
+    def called(self, name):
+        return [c for c in self.calls if c[0] == name]
+
+
+class Root(W):
+    """The window class the application derives from. Unlike a widget it must not invent attributes: the application tests
+    hasattr(self, ...) for things it has not made yet, and a stand-in that says yes to everything would hide real errors."""
+    METHODS = {"title", "geometry", "minsize", "maxsize", "protocol", "iconphoto", "option_add", "update_idletasks", "update", "mainloop", "destroy",
+               "focus_set", "focus_force", "lift", "lower", "deiconify", "withdraw", "attributes", "clipboard_clear", "clipboard_append",
+               "event_generate", "grab_set", "grab_release", "wait_window", "resizable", "tk_focusNext", "bell", "after_idle", "quit",
+               "pack", "place", "grid", "bindtags", "focus_get", "state", "after_cancel", "bind_all", "unbind_all", "unbind", "focus", "clipboard_get", "selection_get", "tk_setPalette", "columnconfigure", "rowconfigure", "grid_columnconfigure", "grid_rowconfigure", "register", "nametowidget", "children"}
+
+    def __getattr__(self, name):
+        if name.startswith("__") or not (name in self.METHODS or name.startswith("winfo_")):
+            raise AttributeError(name)
+        return W.__getattr__(self, name)
+
+
+class Text(W):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.buf, self.tags, self.see_at, self.windows = "", {}, [], 0
+
+    def _off(self, idx):
+        if idx == "end":
+            return len(self.buf)
+        base, _, plus = idx.partition("+")
+        if base == "end-1c":
+            off = len(self.buf)
+        else:
+            line, col = (int(x) for x in base.split("."))
+            lines = self.buf.split("\n")
+            off = sum(len(l) + 1 for l in lines[:line - 1]) + col
+        return off + (int(plus[:-1]) if plus else 0)
+
+    def _idx(self, off):
+        head = self.buf[:off]
+        return "%d.%d" % (head.count("\n") + 1, off - (head.rfind("\n") + 1))
+
+    def insert(self, index, s, *tags):
+        assert index in ("end", "1.0"), index
+        self.buf = self.buf + s if index == "end" else s + self.buf
+        for t in tags:
+            for tg in (t if isinstance(t, tuple) else (t,)):
+                self.tags.setdefault(tg, []).append(s)
+
+    def delete(self, a, b=None):
+        self.buf = ""
+        self.tags = {k: [] for k in self.tags}
+
+    def get(self, a="1.0", b="end"):
+        return self.buf
+
+    def index(self, i):
+        return self._idx(self._off(i))
+
+    def search(self, pat, start, stopindex=None, nocase=False, count=None):
+        hay, p = (self.buf.lower(), pat.lower()) if nocase else (self.buf, pat)
+        at = hay.find(p, self._off(start))
+        if at < 0 or (stopindex and at > self._off(stopindex)):
+            return ""
+        if count is not None:
+            count.set(len(pat))
+        return self._idx(at)
+
+    def tag_configure(self, name, **k): self.tags.setdefault(name, [])
+    def tag_add(self, tag, a, b=None): self.tags.setdefault(tag + ":range", []).append((a, b))
+    def tag_remove(self, tag, a, b=None): self.tags[tag + ":range"] = []
+    def tag_names(self): return tuple(self.tags)
+    def tag_delete(self, name): self.tags.pop(name, None)
+    def see(self, i): self.see_at.append(i)
+    def window_create(self, i, window=None): self.windows += 1
+    def image_create(self, i, image=None): self.windows += 1
+    def yview(self): return (0.0, 1.0)
+
+
+class Tree(W):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.items, self.sel = {}, ()
+
+    def insert(self, parent, pos, iid=None, **k):
+        self.items[iid] = dict(parent=parent, **k)
+        return iid
+
+    def delete(self, *ids):
+        for i in ids:
+            self.items.pop(i, None)
+        self.sel = tuple(i for i in self.sel if i in self.items)             # a deleted row is no longer selected, as in Tk
+
+    def get_children(self, item=""):
+        return tuple(i for i, v in self.items.items() if v["parent"] == item)
+
+    def selection(self): return self.sel
+    def selection_set(self, x): self.sel = (x,) if isinstance(x, str) else tuple(x)
+    def selection_remove(self, *x): self.sel = ()
+    def item(self, iid, **k): self.items[iid].update(k) if k else None
+    def bbox(self, *a): return (10, 10, 100, 20)
+    def identify_row(self, y): return next(iter(self.items), "")
+    def identify_column(self, x): return "#2"
+
+
+class Listbox(W):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.items, self.sel = [], ()
+
+    def insert(self, pos, s): self.items.append(s)
+    def delete(self, a, b=None): self.items = []
+    def curselection(self): return self.sel
+    def selection_set(self, i): self.sel = (i,)
+
+
+class Combo(W):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.idx = -1
+
+    def current(self, i=None):
+        if i is None:
+            return self.idx
+        self.idx = i
+
+
+class Misc:
+    @staticmethod
+    def lift(widget, above=None):
+        STACK.append(widget)
+
+
+class Font(W):
+    def actual(self, key=None): return "Sans"
+
+
+def install():
+    tk = types.ModuleType("tkinter")
+    ttk = types.ModuleType("tkinter.ttk")
+    font = types.ModuleType("tkinter.font")
+    fd = types.ModuleType("tkinter.filedialog")
+    mb = types.ModuleType("tkinter.messagebox")
+    for n in ("Frame", "Canvas", "Label", "Toplevel", "PhotoImage"):
+        setattr(tk, n, W)
+    tk.Tk = Root
+    tk.Text, tk.Listbox, tk.Misc = Text, Listbox, Misc
+    tk.StringVar = tk.BooleanVar = tk.IntVar = Var
+    tk.TclError = type("TclError", (Exception,), {})
+    for n in ("Frame", "Label", "Button", "Entry", "Scrollbar", "Checkbutton", "Panedwindow", "Style", "Separator", "Notebook"):
+        setattr(ttk, n, W)
+    ttk.Treeview, ttk.Combobox = Tree, Combo
+    font.nametofont = lambda name: Font()
+    font.Font = Font
+    fd.asksaveasfilename = lambda **k: fd.save_to
+    fd.askopenfilename = lambda **k: fd.open_from
+    fd.save_to = fd.open_from = ""
+    mb.askyesno = lambda *a, **k: True
+    mb.showwarning = mb.showinfo = mb.showerror = lambda *a, **k: None
+    def any_widget(name):                              # a widget class the stand-in does not name: a plain permissive widget
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return W
+    tk.__getattr__ = ttk.__getattr__ = any_widget
+    tk.ttk, tk.font, tk.filedialog, tk.messagebox = ttk, font, fd, mb
+    sys.modules.update({"tkinter": tk, "tkinter.ttk": ttk, "tkinter.font": font, "tkinter.filedialog": fd, "tkinter.messagebox": mb})
+    return tk
+
+
+TK = install()
+import PIL.ImageTk
+PIL.ImageTk.PhotoImage = lambda *a, **k: W()            # no display: pictures are stand-ins
+from src import config_pages as CP, launch_screen as LS, gui_config as GC, gui_help as GH, gui_params as GP, gui_robots as GR, helpsys, params as P, robots as R, syscfg as S, motion as M, winframe as WF   # noqa: E402
+
+
+class Ev:
+    def __init__(self, **k):
+        self.x = self.y = self.x_root = self.y_root = self.width = 0
+        self.widget = None
+        self.__dict__.update(k)
+
+
+class App(W):
+    """What the launch overlay needs from the application."""
+    def __init__(self):
+        super().__init__(None)
+        self.simulate, self.conn, self.conn_state, self.toggles = False, (False, "Disconnected"), "disconnected", 0
+        self.log_, self.estops, self.opened, self.help_opened, self.connects = [], 0, [], [], 0
+        self.syscfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
+        self.dirty_calls, self.changed, self.saved = 0, [], 0
+        self.errors, self.save_as_calls, self.save_as_to, self.refreshed = [], 0, "", 0
+        self.gotos, self.buses, self.motors, self.monitors, self.titles = [], [], [], 0, []
+        self.estop_state, self.cycle_text = ("ESTOP ?", ""), ""
+        self.auto_calls, self.auto_result = 0, (True, "2 of 2 motors selected.")
+
+    def status_snapshot(self):
+        return {"state": ("no bus", ""), "cycle": (self.cycle_text, ""), "pos": "", "estop": self.estop_state,
+                "connected": self.conn[0], "conn_text": self.conn[1], "conn_state": self.conn_state}
+
+    def estop(self): self.estops += 1
+    def open_app(self, mode): self.opened.append(mode); self.overlay.show_window("configure" if mode == "developer" else "test")
+    def open_help(self, topic=None, query=None): self.help_opened.append(topic); self.overlay.show_help(topic, query)
+    def show_connect(self): self.connects += 1
+    def toggle_connection(self): self.toggles += 1
+    def goto(self, page): self.gotos.append(page)
+    def auto_select_motors(self): self.auto_calls += 1; return self.auto_result
+    def set_banner_title(self, title): self.titles.append(title)
+    def open_monitor(self): self.monitors += 1; self.overlay.show_window("analyze")
+    def _on_close(self): self.closed = True
+    def _set_cfg_dirty(self, d=True): self.dirty_calls += 1
+    def param_changed(self, motor=None): self.changed.append(motor)
+    def _save_syscfg(self): self.saved += 1; return True
+
+    # what the Robots page asks of the application
+    def _try_load_syscfg(self, path):
+        other = S.SystemConfig.load(path)
+        why = other.mismatch([(m.type, m.part) for m in self.syscfg.motors])
+        if why:
+            self.errors.append(why)
+            return False
+        self.syscfg.adopt(other)
+        return True
+
+    def _save_syscfg_as(self):
+        self.save_as_calls += 1
+        if self.save_as_to:
+            self.syscfg.path = self.save_as_to
+            self.syscfg.save()
+
+    def _refresh_syscfg_files(self): self.refreshed += 1
+    def _syscfg_status(self): pass
+
+
+def overlay():
+    app = App()
+    ov = LS.LaunchOverlay(app)
+    app.overlay = ov
+    return app, ov
+
+
+# ------------------------------------------------------------------ the floating window
+def test_floating_window_default_move_resize_fit():
+    app = App()
+    bounds = lambda: (0, 66, 1400, 1060)
+    homes = []
+    w = LS.FloatingWindow(app, bounds, lambda: homes.append(1))
+    w.apply_default()
+    assert w.mode == "default" and w.rect == WF.clamp_rect(WF.centered_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)
+    x, y, ww, hh = w.rect
+    w._start("move", Ev(x_root=500, y_root=500))
+    w._motion(Ev(x_root=540, y_root=520))
+    assert w.rect == (x + 40, y + 20, ww, hh) and w.mode == "custom"
+    w._motion(Ev(x_root=9000, y_root=9000))                           # dragged far away: held inside the frame
+    assert w.rect[0] + w.rect[2] == 1400 and w.rect[1] + w.rect[3] == 1060
+    w._end()
+    w._motion(Ev(x_root=1, y_root=1))                                 # no drag in progress: nothing moves
+    keep = w.rect
+    w._start("se", Ev(x_root=0, y_root=0))
+    w._motion(Ev(x_root=-60, y_root=-40))
+    assert w.rect[:2] == keep[:2] and w.rect[2] == keep[2] - 60 and w.rect[3] == keep[3] - 40
+    w._motion(Ev(x_root=-900, y_root=-900))                           # shrunk as far as it goes: the minimum size
+    assert w.rect[2:] == (LS.MIN_W, LS.MIN_H)
+    w._motion(Ev(x_root=-60, y_root=-40))
+    w._start("nw", Ev(x_root=0, y_root=0))
+    w._motion(Ev(x_root=-10000, y_root=-10000))                       # the top left edge stops at the frame
+    assert w.rect[0] == 0 and w.rect[1] == 66
+    w.toggle_fit()
+    assert w.mode == "fit" and w.rect == WF.clamp_rect(WF.fit_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)
+    w.toggle_fit()
+    assert w.mode == "default"
+    w.apply((100, 100, 1000, 700)); w.mode = "custom"
+    bounds = lambda: (0, 66, 800, 600)                                # the frame shrank: a hand-placed window stays inside
+    w._bounds = bounds
+    w.refit()
+    assert w.rect[0] + w.rect[2] <= 800 or w.rect[2] == LS.MIN_W
+    w.set_title("Test")
+    assert w.lbl_title.called("configure") is not None
+    assert len([c for c in w.calls if c[0] == "place"]) >= 4
+
+
+# ------------------------------------------------------------------ the launch overlay
+def test_overlay_pages_windows_and_stacking():
+    app, ov = overlay()
+    assert ov.menu_open and not ov.window_open and not ov.help_open
+    ov._redraw()                                                      # draws the picture with the real renderer
+    assert ov._base is not None and ov._base.size == (1400, 1000)
+    STACK.clear(); ov.show_window("configure")
+    assert ov.window_open and ov.page == "configure" and not ov.menu_open and app.titles[-1] == "Configure"     # the banner names the window
+    assert STACK.index(ov.backdrop) < len(STACK) - 1 and STACK[STACK.index(ov.backdrop) + 1] is ov.window        # the window is lifted above the backdrop
+    last = [c[0] for c in ov.status_lbl.calls if c[0] in ("place", "place_forget")][-1]
+    assert last == "place" and STACK[-1] is ov.status_lbl            # the status panel stays, above the window: E-STOP and cycle counts in view
+    assert ov._bounds() == (0, LS.L.BAR_H, 1400, 1000)                # a window can be moved and resized anywhere in the frame
+    fx0, fy0, fx1, fy1 = ov._fit_bounds()
+    sx0, sy0, sx1, sy1 = LS.L.status_layout(1400, 1000)["panel"]
+    assert (fx0, fy0, fx1) == (0, LS.L.BAR_H, 1400) and fy1 <= sy0 - LS.L.STATUS_MARGIN + 1    # the default size and Fit end above the panel's strip
+    ov.window.fit(); x, y, wd, ht = ov.window.rect
+    assert ov.window.mode == "fit" and y + ht <= fy1 and wd > 1300                              # Fit leaves the panel clear
+    ov.window._start("s", Ev(x_root=0, y_root=0)); ov.window._motion(Ev(x_root=0, y_root=5000))  # by hand the window grows to the frame bottom ...
+    x, y, wd, ht = ov.window.rect
+    assert y + ht == 1000 and ov.window.mode == "custom"
+    ov.window._motion(Ev(x_root=0, y_root=-5000))                                                # ... and shrinks back to its minimum height
+    assert ov.window.rect[3] == LS.MIN_H
+    ov.window._start("e", Ev(x_root=0, y_root=0)); ov.window._motion(Ev(x_root=-300, y_root=0))    # the sides resize too
+    assert ov.window.rect[2] < wd
+    ov.window._end(); ov.window.apply_default()
+    app.cycle_text = "cycles 99   wkc miss 0   cycle 200 us"; before = ov._snap
+    ov._poll()                                                       # a window is open and the numbers moved: the panel is redrawn
+    assert ov._snap != before and ov._snap["cycle"][0] == app.cycle_text and ov.window_open
+    ov.estop_clicks = 0
+    ov.mode_changed("user"); assert ov.page == "test" and app.titles[-1] == "Test"
+    ov.mode_changed("developer"); assert ov.page == "configure" and app.titles[-1] == "Configure"
+    ov.go_home()
+    assert ov.page == "home" and ov.menu_open and not ov.window_open
+    STACK.clear(); ov._stack()
+    assert STACK[STACK.index(ov.window) + 1] is ov.backdrop           # hidden again: the backdrop covers the window
+    for key in ("work", "settings"):
+        ov._select(key)
+        assert ov.page == key and not ov.window_open and not ov.help_open and not ov.menu_open
+    ov._select("analyze")                                             # Analyze opens the Monitor page in the window
+    assert app.monitors == 1 and ov.window_open and ov.page == "analyze" and ov.window.lbl_title.opts["text"].endswith("Analyze")
+    assert app.titles[-1] == "Analyze"
+    ov.mode_changed("user"); assert ov.page == "analyze"              # the Mode button does not turn it into Test
+    ov._select("configure"); assert app.opened == ["developer"] and ov.window_open
+    ov._select("test"); assert app.opened == ["developer", "user"] and ov.page == "test"
+    ov._select("close"); assert app.closed is True
+
+
+def test_overlay_help_window():
+    app, ov = overlay()
+    ov.menu_open = True
+    ov._select("help")
+    assert app.help_opened == [None] and ov.help_open and ov.page == "help" and not ov.menu_open and not ov.window_open
+    assert isinstance(ov.help_frame, GH.HelpFrame) and ov.help_window.mode == "default"
+    STACK.clear(); ov._stack()
+    assert STACK[STACK.index(ov.backdrop) + 1] is ov.help_window
+    topic = ov.help_frame.idx.find("parameter manager")
+    ov.show_window("configure")                                       # opening the application closes the help window
+    assert not ov.help_open and ov.window_open
+    ov.show_help(topic)
+    assert ov.help_open and not ov.window_open and ov.help_frame.current == topic
+    ov.show_help(None, "find home")
+    assert ov.help_frame.var_q.get() == "find home"
+    ov._on_root_configure(Ev(widget=app))                             # the main window resized: both windows refit
+    ov._on_escape(); assert ov.help_open                              # Esc is not for the launch page while a window is open
+    ov.go_home(); assert not ov.help_open and ov.page == "home"
+    assert any(c[0] == "place" for c in ov.help_window.calls)
+
+
+def test_overlay_connection_banner_and_clicks():
+    app, ov = overlay()
+    ov._redraw()
+    assert ov._conn == ("Disconnected", False, "disconnected")
+    app.conn, app.conn_state = (True, "Connected - 2 motors"), "connected"
+    before = len(app.calls)
+    ov._poll()
+    assert any(c[0] == "after" for c in app.calls[before:])           # a changed state schedules a redraw
+    ov._redraw(); assert ov._conn == ("Connected - 2 motors", True, "connected")
+    from src import launcher as L
+    cr, _ = L.conn_rects(1400)
+    ov._bd_click(Ev(x=(cr[0] + cr[2]) // 2, y=(cr[1] + cr[3]) // 2))
+    assert app.toggles == 1 and app.connects == 0                       # the button changes the state; it does not just open a page
+    st = L.conn_status_rect(1400)
+    ov._bd_click(Ev(x=(st[0] + st[2]) // 2, y=(st[1] + st[3]) // 2)); assert app.toggles == 1      # the status text is not a button
+    ov._bd_motion(Ev(x=(cr[0] + cr[2]) // 2, y=(cr[1] + cr[3]) // 2))
+    assert ov.hover == "conn"
+    lx0, ly0, lx1, ly1 = L.layout()["logo"]
+    ov.menu_open = False
+    ov._bd_click(Ev(x=lx0 + 5, y=ly0 + 5)); assert ov.menu_open
+    ov._bd_click(Ev(x=900, y=500)); assert not ov.menu_open           # a click away closes it
+    ov._redraw()
+    sx, sy = ov._status_pos
+    es = L.status_layout(1400, 1000)["estop"]
+    ov._status_click(Ev(x=es[0] - sx + 5, y=es[1] - sy + 5)); assert app.estops == 1
+    ov.menu_open = True; ov._redraw()
+    mx, my = ov._menu_pos
+    tile = L.layout()["tiles"]["configure"]
+    ov._menu_motion(Ev(x=tile[0] - mx + 5, y=tile[1] - my + 5)); assert ov.hover == "tile:configure"
+    ov._menu_click(Ev(x=tile[0] - mx + 5, y=tile[1] - my + 5)); assert app.opened == ["developer"]
+    ov.menu_open = True
+    ov._any_click(Ev(widget=ov.window)); assert not ov.menu_open     # a click in the application window closes the menu too
+
+
+# ------------------------------------------------------------------ the Help window
+def test_help_window_flows():
+    f = GH.HelpFrame(W(), App())
+    idx = f.idx
+    assert "AxonDrive Help" in f.txt.buf and "Training" in f.txt.buf and f.current is None
+    assert len(f.tree.get_children()) == len(idx.books) and len(f.tree.items) == len(idx.order)
+    tid = idx.find("training, part 2", "6. move")
+    f.show_topic(tid)
+    assert "6. Move" in f.txt.buf and f.current == tid and f.tree.sel == (tid,) and "Move definition" in f.txt.buf
+    assert f.lbl_crumb.opts["text"].endswith("6. Move") and "Topic" in f.lbl_status.opts["text"]
+    assert f.txt.windows >= 0
+    f.var_q.set("find home")                                          # the search runs as typed (after its delay)
+    f._do_search()
+    assert "topics contain" in f.res.buf and f.res.buf.count("\n") > 5 and f.terms == ["find", "home"]
+    first = idx.search("find home")[0].topic.id
+    f.res.binds[("res0", "<Button-1>")](None)                         # click the first result
+    assert f.current == first and f.marks and f.mark_i == 0
+    n = len(f.marks)
+    f.next_mark(1); assert f.mark_i == (1 % n)
+    f.next_mark(-1); f.next_mark(-1); assert f.mark_i == (n - 1) % n
+    assert f.txt.see_at
+    back_to = f.history[f.pos - 1]
+    f.back(); assert f.current == back_to and f.pos == len(f.history) - 2
+    f.forward(); assert f.current == first
+    h = len(f.history)
+    f._on_tree_select(); assert f.current == first and len(f.history) == h        # a late tree event adds nothing
+    f.clear_search(); assert f.var_q.get() == "" and f.terms == []
+    f._follow("topic:" + tid); assert f.current == tid
+    f._follow("Training_1_User_Mode.md"); assert f.current == "training-1-user-mode"
+    f._follow("topic:nope/none"); assert "not in the help" in f.lbl_status.opts["text"]
+    f.show_topic("nope"); assert "not in the help" in f.lbl_status.opts["text"]
+    f.var_q.set("zzzzqqq"); f._do_search(); assert "Nothing found" in f.res.buf
+    f.var_q.set("   "); f._do_search(); assert f.var_q.get() == ""
+    f.show_topic(None); assert f.current is None
+    f.show_topic(idx.find("training, part 1", "4. running"))          # a chapter with pictures, tables and a numbered list
+    assert "Run" in f.txt.buf and f.txt.windows >= 1
+    for t in idx.order:                                               # every topic draws without an error
+        f.show_topic(t)
+        assert f.txt.buf.strip()
+    f.focus_search()
+    f._rerender()
+
+
+# ------------------------------------------------------------------ the Parameters page
+def test_parameters_page_flows():
+    app = App()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app.syscfg.path = os.path.join(tmp, "bench.json")
+        f = GP.ParameterManagerFrame(W(), app)
+        assert f.cb_motor.opts["values"][0] == GP.APP_ITEM and len(f.cb_motor.opts["values"]) == 3
+        assert f.cb_motor.idx == 1 and f._motor() == 0                 # the first motor is chosen
+        assert f.lst.items[0] == "All  (25)" and len(f.tree.items) == 25 and "Limits" in " ".join(f.lst.items)
+        f.cb_motor.current(0); f._motor_changed()                      # the application's own parameters
+        assert len(f.tree.items) == 7 and f.lst.items[0].startswith("All  (7)")
+        f.cb_motor.current(2); f._motor_changed()                      # the rotary motor
+        f.tree.selection_set("LIM_MAX_VEL"); f._show_detail()
+        assert "LIM_MAX_VEL" in f.txt_detail.buf and "Range: 0 to 720 deg/s" in f.txt_detail.buf
+        f._begin_edit(Ev(x=50, y=15))                                  # the row under the pointer is the first one
+        assert f._edit is not None
+        f._edit[1].set("90"); f._end_edit(True)
+        assert f._edit is None and f.mgr.value("LIM_MAX_VEL", 1) == 90.0 and "LIM_MAX_VEL = 90" in f.lbl_status.opts["text"]
+        assert app.dirty_calls >= 1 and app.changed[-1] == 1           # the page was told to reload its motor
+        f._edit = ("LIM_MAX_VEL", Var(value="abc"), W()); f._end_edit(True)
+        assert "needs a number" in f.lbl_status.opts["text"] and f.mgr.value("LIM_MAX_VEL", 1) == 90.0
+        f.tree.selection_set("LIM_MAX_VEL"); f._reset_selected()
+        assert abs(f.mgr.value("LIM_MAX_VEL", 1) - 60.0) < 1e-9
+        f.var_search.set("home"); f._fill()
+        assert set(f.tree.items) == {r.name for r in f.mgr.rows(1, text="home")} and len(f.tree.items) == 6
+        f.var_search.set(""); f.var_mod.set(True); f._fill()
+        assert len(f.tree.items) == 0                                  # nothing differs from the default or the (absent) file
+        f.mgr.set("MAN_JOG", "3", 1); f._fill()
+        assert set(f.tree.items) == {"MAN_JOG"}
+        f.mgr.reset("MAN_JOG", 1)
+        f.var_mod.set(False)
+        f.mgr.set("HOME_FAST", "20", 1); f.lst.selection_set(f._groups.index("Home")); f._reset_group()
+        assert f.mgr.value("HOME_FAST", 1) == 30.0
+        f._save(); assert app.saved == 1
+        f.mgr.set("HOME_SLOW", "5", 1); app.syscfg.save()
+        GP.filedialog.save_to = os.path.join(tmp, "p.json"); f._export()
+        assert os.path.exists(GP.filedialog.save_to) and "Exported" in f.lbl_status.opts["text"]
+        f.mgr.set("HOME_SLOW", "6", 1)
+        GP.filedialog.open_from = GP.filedialog.save_to; f._import()
+        assert f.mgr.value("HOME_SLOW", 1) == 5.0 and "Imported 1 change" in f.lbl_status.opts["text"]
+        f._revert()
+        f.refresh()
+        f.cb_motor.current(0); f._motor_changed()
+        f.tree.selection_set("SAF_WKC_MISS"); f._begin_edit(Ev(x=50, y=15))
+        assert f._edit is None                                          # a fixed parameter cannot be edited
+    finally:
+        M.settings_path = old
+
+
+def test_robots_identify_load_and_select_after_a_connect():
+    app = App()
+    tmp = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    os.chdir(tmp)
+    try:
+        os.makedirs("systems")
+        found = [("linear", "PB320"), ("rotary", "RB430")]
+        cfg = S.SystemConfig.from_discovery(found); cfg.robot = "torso_arm"; cfg.save("systems/arm_a.json")
+        f = GR.RobotsFrame(W(), app)
+        assert f.names_host is not None and f.lbl_ident is not None                # where the application puts the names and system configuration controls
+        # exactly one saved configuration fits: the robot is identified, the file loaded and the motors selected, with no question
+        f.auto_setup()
+        assert app.syscfg.robot == "torso_arm" and app.auto_calls == 1 and f._sel == "torso_arm"
+        assert "Identified: Torso Arm - arm_a.json" in f.lbl_ident.opts["text"] and "linear PB320, rotary RB430" in f.lbl_ident.opts["text"]
+        assert "arm_a.json loaded for the Torso Arm." in f.lbl_status.opts["text"] and "2 of 2 motors selected." in f.lbl_status.opts["text"]
+        # a second file fits too (another version or make): it asks, and loads nothing
+        c2 = S.SystemConfig.from_discovery(found); c2.save("systems/arm_other.json")
+        app.syscfg = S.SystemConfig.from_discovery(found); app.auto_calls = 0
+        f._sel = None; f.auto_setup()
+        assert app.auto_calls == 0 and app.syscfg.robot == "" and f._sel == "torso_arm"                 # the one robot among the candidates is shown
+        assert "2 saved configurations fit them: arm_a, arm_other" in f.lbl_ident.opts["text"] and "Load file ..." in f.lbl_ident.opts["text"]
+        assert f.lbl_ident.opts["fg"] == GR.T.WARN
+        # none fits
+        app.syscfg = S.SystemConfig.from_discovery([("rotary", "RB150")])
+        f.auto_setup()
+        assert app.auto_calls == 0 and "No saved configuration fits them" in f.lbl_ident.opts["text"] and "rotary RB150" in f.lbl_ident.opts["text"]
+        # nothing found at all
+        app.syscfg = S.SystemConfig(); f.auto_setup()
+        assert "No motor was found" in f.lbl_ident.opts["text"] and app.auto_calls == 0
+        # a file picked by hand, for a version or make that has no card: loaded (after a question), kept for the card that is selected
+        app.syscfg = S.SystemConfig.from_discovery(found); f._sel = "torso_arm"; f._auto = False
+        GR.filedialog.open_from = os.path.abspath("systems/arm_other.json")
+        f._load_file()
+        assert os.path.basename(app.syscfg.path) == "arm_other.json" and app.syscfg.robot == "torso_arm" and "arm_other.json loaded for the Torso Arm." == f.lbl_status.opts["text"]
+        assert app.auto_calls == 0                                                                        # the tick was off: nothing was selected
+        GR.filedialog.open_from = ""; before = app.syscfg.path; f._load_file()                           # the dialog was cancelled
+        assert app.syscfg.path == before
+        # a file of another robot: that robot's card is chosen
+        cfg.robot = "a2_biped"; cfg.save("systems/arm_a.json")
+        GR.filedialog.open_from = os.path.abspath("systems/arm_a.json"); f._load_file()
+        assert f._sel == "a2_biped" and app.syscfg.robot == "a2_biped"
+        # not connected: no question, no change
+        saved = app.syscfg; app.syscfg = S.SystemConfig(); n = app.auto_calls
+        GR.filedialog.open_from = os.path.abspath("systems/arm_other.json"); f._load_file()
+        assert "Connect the EtherCAT interfaces first" in f.lbl_status.opts["text"] and app.auto_calls == n
+        app.syscfg = saved
+    finally:
+        os.chdir(cwd)
+
+
+def test_robots_apply_loads_then_selects_the_motors():
+    app = App()
+    tmp = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    os.chdir(tmp)
+    try:
+        os.makedirs("systems")
+        cfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
+        cfg.robot = "torso_arm"; cfg.save("systems/arm_a.json")
+        f = GR.RobotsFrame(W(), app)
+        assert f._auto is True and f.chk_auto.opts["text"].startswith("\u2611") and "Also select the motors" in f.chk_auto.opts["text"]
+        f._select("torso_arm")
+        c = [x for x in f._configs if x.name == "arm_a"][0]
+        f._pick(c); f._apply()                                                   # steps 1-3: robot, configuration, Apply
+        assert app.syscfg.robot == "torso_arm" and app.auto_calls == 1           # the configuration is loaded and the motors are selected
+        assert "arm_a.json loaded for the Torso Arm." in f.lbl_status.opts["text"] and "2 of 2 motors selected." in f.lbl_status.opts["text"]
+        assert f.lbl_status.opts["foreground"] == GR.T.OK
+        app.motors = [{"cfg": None}, {"cfg": None}]; f.refresh()
+        assert "2 motors found, 2 selected" in f.lbl_head_sub.opts["text"]       # the strip says how many are selected
+        f._toggle_auto()                                                          # with the tick off Apply only loads
+        assert f._auto is False and f.chk_auto.opts["text"].startswith("\u2610")
+        f._pending = c; f._apply()
+        assert app.auto_calls == 1 and f.lbl_status.opts["text"] == "arm_a.json loaded for the Torso Arm."
+        f._select_now()                                                           # the Select motors button works on its own
+        assert app.auto_calls == 2 and "2 of 2 motors selected." in f.lbl_status.opts["text"]
+        f._toggle_auto(); assert f._auto is True
+        app.auto_result = (False, "1 of 2 motors selected - see the message or the Status Log.")
+        f._pending = c; f._apply()                                                # a selection that did not finish is a warning, not an error
+        assert "1 of 2 motors selected" in f.lbl_status.opts["text"] and f.lbl_status.opts["foreground"] == GR.T.WARN and app.syscfg.robot == "torso_arm"
+        saved = app.syscfg.motors; app.syscfg.motors = []
+        n = app.auto_calls
+        f._select_now()
+        assert app.auto_calls == n and "Connect the EtherCAT interfaces first" in f.lbl_status.opts["text"]
+        app.syscfg.motors = saved
+    finally:
+        os.chdir(cwd)
+
+
+# ------------------------------------------------------------------ the Robots page
+def test_robots_page_flows():
+    app = App()
+    tmp = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    os.chdir(tmp)
+    try:
+        os.makedirs("systems")
+        cfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
+        cfg.robot = "torso_arm"; cfg.save("systems/arm_a.json")
+        cfg.robot = "";          cfg.save("systems/bench_b.json")
+        S.SystemConfig.from_discovery([("rotary", "RB430")]).save("systems/one_motor.json")
+        open("systems/broken.json", "w").write("{")
+        f = GR.RobotsFrame(W(), app)
+        assert sorted(f._cards) == sorted(r.id for r in R.ROBOTS) and len(f._cards) == 5
+        assert f.lbl_head_name.opts["text"] == "Robot is not set" and "Select a robot type" in f.lbl_head_sub.opts["text"]
+        assert f.lbl_summary.opts["text"] == "Showing 5 of 5 robot types."
+        f._set_filter(R.CATEGORIES.index("Arm") + 1)                         # the Arm chip
+        assert sorted(f._cards) == ["torso_arm"] and f.lbl_summary.opts["text"] == "Showing 1 of 5 robot types."
+        f._set_filter(R.CATEGORIES.index("Wheelbase") + 1)
+        assert sorted(f._cards) == ["a2_5_wheelbase", "a3_wheelbase"]
+        f._set_filter(0)
+        assert len(f._cards) == 5
+        assert f._n_configs("torso_arm") == 1 and f._n_configs("a3") == 0
+        # choosing a robot and one of its configurations
+        f._select("torso_arm")
+        assert f._sel == "torso_arm" and f.lbl_d_name.opts["text"] == "TORSO ARM" and "1 configuration" in f.lbl_d_sub.opts["text"]
+        c = [x for x in f._configs if x.name == "arm_a"][0]
+        f._pick(c)
+        assert f._pending is c and "Selected: arm_a" in f.lbl_pending.opts["text"] and f.btn_apply.called("pack")
+        f._discard(); assert f._pending is None
+        f._pick(c)
+        # the motors are matched against the file: apply refuses a mismatch and keeps what was there
+        saved_motors = app.syscfg.motors
+        app.syscfg.motors = []
+        f._apply()
+        assert "Connect the EtherCAT interfaces first" in f.lbl_status.opts["text"] and app.syscfg.robot == "" and app.auto_calls == 0
+        app.syscfg.motors = saved_motors
+        f._select("a3")
+        f._assign_file([x for x in f._configs if x.name == "one_motor"][0])   # 1 motor in the file, 2 on the bench
+        f._pick([x for x in f._configs if x.name == "one_motor"][0])
+        f._apply()
+        assert app.errors and "motor" in app.errors[0] and app.syscfg.robot == "" and "was not loaded" in f.lbl_status.opts["text"]
+        f._select("torso_arm")
+        f._pick(c)
+        f._apply()                                                           # a matching file loads, and its robot becomes the current one
+        assert app.errors[1:] == [] and app.syscfg.robot == "torso_arm" and os.path.basename(app.syscfg.path) == "arm_a.json"
+        assert f.lbl_head_name.opts["text"] == "Torso Arm" and "arm_a.json" in f.lbl_head_sub.opts["text"] and "2 motors" in f.lbl_head_sub.opts["text"]
+        assert app.refreshed >= 1 and "loaded for the Torso Arm" in f.lbl_status.opts["text"]
+        f._pick(c); assert f._pending is None                                # the configuration in use: nothing to apply
+        # giving a robot a configuration
+        f._select("a2_biped")
+        assert "No system configuration is saved" in " ".join(str(w.opts.get("text", "")) for w in f.options.winfo_children())
+        d = [x for x in f._configs if x.name == "bench_b"][0]
+        f._assign_file(d)
+        assert json.load(open("systems/bench_b.json"))["robot"] == "a2_biped" and f._n_configs("a2_biped") == 1
+        f._pick([x for x in f._configs if x.name == "bench_b"][0])
+        f._unassign()
+        assert "robot" not in json.load(open("systems/bench_b.json")) and f._pending is None
+        f._unassign(); assert "Pick a configuration" in f.lbl_status.opts["text"]
+        f._assign_dialog()                                                   # builds the chooser; the pick itself goes through _assign_file
+        app.save_as_to = ""
+        f._select("a3_wheelbase")
+        f._save_new()                                                        # the dialog was cancelled: the robot is not changed
+        assert app.save_as_calls == 1 and app.syscfg.robot == "torso_arm" and "Not saved" in f.lbl_status.opts["text"]
+        app.save_as_to = os.path.join("systems", "wheels.json")
+        f._save_new()
+        assert app.syscfg.robot == "a3_wheelbase" and json.load(open("systems/wheels.json"))["robot"] == "a3_wheelbase"
+        assert f._n_configs("a3_wheelbase") == 1 and f.lbl_head_name.opts["text"] == "A3 Wheelbase" and "Saved wheels.json" in f.lbl_status.opts["text"]
+        app.syscfg.motors = []
+        f._save_new(); assert "Connect and select the motors first" in f.lbl_status.opts["text"]
+        f.refresh()
+    finally:
+        os.chdir(cwd)
+
+
+# ------------------------------------------------------------------ the Configure sidebar and its pages
+def GC_text(widget):
+    """Every text under a widget, as one string (the stand-in remembers what each label was given)."""
+    out = [str(widget.opts.get("text", ""))]
+    for k in widget.kids:
+        out.append(GC_text(k))
+    return "\n".join(t for t in out if t)
+
+
+def _rows_showing(sidebar):
+    """Ids of the sidebar rows that were last packed (not forgotten)."""
+    out = []
+    for iid, (row, _kids) in sidebar._rows.items():
+        last = [c[0] for c in row.calls if c[0] in ("pack", "pack_forget")]
+        if last and last[-1] == "pack":
+            out.append(iid)
+    return out
+
+
+def test_sidebar_search_selection_and_clicks():
+    app = App()
+    sb = GC.ConfigSidebar(W(), app)
+    assert [i for i in sb._rows] == [i.id for i in CP.ITEMS] and sb.query() == "" and sb.var.get() == GC.PLACEHOLDER      # the placeholder is not a search
+    assert _rows_showing(sb) == [i.id for i in CP.ITEMS] and sb._sep.called("pack")                                     # all of them, with the divider
+    sb._hide_placeholder(); assert sb.var.get() == "" and not sb._placeholder_on
+    sb.var.set("deadman")
+    assert _rows_showing(sb) == ["failsafes"] and sb.query() == "deadman"
+    sb.var.set("zzzz"); assert _rows_showing(sb) == [] and sb._none.called("pack")
+    sb.var.set("battery")
+    assert _rows_showing(sb) == ["battery"]
+    sb.clear_search()
+    assert sb.query() == "" and sb.var.get() == GC.PLACEHOLDER and _rows_showing(sb) == [i.id for i in CP.ITEMS]
+    sb.set_mode(False)
+    assert _rows_showing(sb) == ["test", "monitor"] and sb.dev is False
+    sb.set_mode(True)
+    sb.select_page(3)                                                 # a motor page highlights the Motors item
+    assert sb._active == "motors" and sb._rows["motors"][0].opts["bg"] == GC.T.ROW_ACTIVE
+    sb.select_page(0)
+    assert sb._active == "connect" and sb._rows["motors"][0].opts["bg"] == GC.T.BG                # and the old one is released
+    sb.select_page(1); assert sb._active == "select"
+    sb.select_page(2); assert sb._active == "failsafes"                                           # the Limits page is the Failsafes item
+    row, kids = sb._rows["failsafes"]
+    row.binds["<Button-1>"](None)
+    assert app.gotos == [CP.PAGE["limits"]]                                                       # Failsafes opens the Limits page
+    kids[-1].binds["<Button-1>"](None); assert app.gotos[-1] == CP.PAGE["limits"]                  # the label takes the click as well
+    brow, bkids = sb._rows["battery"]                                 # an item that is not the active one: hover paints and releases it
+    bkids[0].binds["<Enter>"](None); assert brow.opts["bg"] == GC.T.PANEL2
+    bkids[0].binds["<Leave>"](None); assert brow.opts["bg"] == GC.T.BG
+    kids[0].binds["<Enter>"](None); assert row.opts["bg"] == GC.T.ROW_ACTIVE      # the active one stays highlighted under the mouse
+
+
+def test_page_header_subtitle_and_motor_tabs():
+    app = App()
+    h = GC.PageHeader(W(), app)
+    h.show(CP.PAGE["battery"]); assert h.lbl.opts["text"] == CP.BY_ID["battery"].subtitle and h.tabs.calls[-1][0] == "pack_forget"
+    h.show(CP.PAGE["limits"])                                          # the Failsafes (Limits) page has no tabs
+    assert h.lbl.opts["text"] == CP.BY_ID["failsafes"].subtitle and h.tabs.calls[-1][0] == "pack_forget"
+    h.show(CP.PAGE["select"]); assert h.tabs.calls[-1][0] == "pack_forget" and h.lbl.opts["text"] == CP.BY_ID["select"].subtitle
+    h.show(CP.PAGE["enable"])
+    assert h.lbl.opts["text"] == CP.BY_ID["motors"].subtitle and h.tabs.calls[-1][0] == "pack"
+    assert h._tab[CP.PAGE["enable"]].opts["bg"] == GC.T.ROW_ACTIVE and h._tab[CP.PAGE["move"]].opts["bg"] == GC.T.BG
+    h._tab[CP.PAGE["move"]].binds["<Button-1>"](None); assert app.gotos == [CP.PAGE["move"]]
+    assert list(h._tab) == [CP.PAGE["enable"], CP.PAGE["move"]]
+
+
+def test_sections_edit_parameters_and_say_coming_soon():
+    app = App()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        f = GC.SectionFrame(W(), app, "battery")
+        assert f.has_motor_params and f.cb.opts["values"] == ["ML_001  (linear)", "MR_002  (rotary)"] and f._motor() == 0
+        text = GC_text(f._rows)
+        assert "LIM_MIN_BUS_V" in text and "default 0" in text and "A move fails when the bus voltage sags" in text
+        f._vars["LIM_MIN_BUS_V"].set("30"); f._commit("LIM_MIN_BUS_V", 0)
+        assert "LIM_MIN_BUS_V = 30 V - not saved yet" in f.lbl_status.opts["text"] and app.syscfg.motors[0].limits["min_bus_voltage_v"] == 30.0
+        assert app.changed[-1] == 0 and app.dirty_calls >= 1
+        f._vars["LIM_MIN_BUS_V"].set("-5"); f._commit("LIM_MIN_BUS_V", 0)
+        assert "at least 0 V" in f.lbl_status.opts["text"] and app.syscfg.motors[0].limits["min_bus_voltage_v"] == 30.0     # a bad value changes nothing
+        f.cb.current(1); f._draw_rows()
+        assert f.mgr.value("LIM_MIN_BUS_V", 1) == 0.0 and f._vars["LIM_MIN_BUS_V"].get() == "0"                            # the other motor has its own
+        app.syscfg.motors = []; f.refresh()
+        assert "Connect and select the motors" in GC_text(f._rows) and "LIM_MIN_BUS_V" not in GC_text(f._rows)
+        assert "failsafes" not in CP.SECTIONS                              # the Failsafes item opens the Limits page
+        for name, n in (("return_dock", 6), ("drive_modes", 2), ("collision", 3)):
+            app.syscfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
+            g = GC.SectionFrame(W(), app, name)
+            assert len(g._vars) == n and "PLANNED" in GC_text(g), name
+        for name in ("joystick", "radio", "failure_injection", "firmware"):
+            g = GC.SectionFrame(W(), app, name)
+            assert "Coming soon" in GC_text(g) and "PLANNED" in GC_text(g) and g._vars == {}, name
+    finally:
+        M.settings_path = old
+
+
+def test_overview_and_sensors_pages():
+    app = App()
+    f = GC.OverviewFrame(W(), app)
+    t = GC_text(f.body)
+    assert "Robot is not set" in t and "not saved yet" in t and "2 motors found" in t
+    assert "\u25cb  Ethernet interfaces connected" in t and "\u25cb  Robot chosen" in t and "\u25cb  System configuration saved" in t      # nothing is ready yet
+    assert "ML_001   PB320 (linear)   found, not selected" in t
+    app.buses = [{}]
+    app.motors = [{"cfg": app.syscfg.motors[0], "master": types.SimpleNamespace(link_lost_at=None)}]
+    app.syscfg.robot = "a3"
+    f.refresh()
+    t = GC_text(f.body)
+    assert "\u25cf  Ethernet interfaces connected" in t and "\u25cf  Motors selected and running" in t and "\u25cf  Link healthy" in t and "\u25cf  Robot chosen" in t
+    assert "\nA3\n" in "\n" + t + "\n" and "ML_001   PB320 (linear)   selected" in t and "MR_002   RB430 (rotary)   found, not selected" in t
+    app.motors[0]["master"].link_lost_at = 3.0; f.refresh()
+    assert "\u25cb  Link healthy" in GC_text(f.body)                    # a lost link is not healthy
+    sf = GC.SensorsFrame(W(), app)
+    t = GC_text(sf.table)
+    assert "MOTOR ENCODER" in t and "ABSOLUTE POSITION SENSOR" in t and "ADMT4000" in t and "ML_001" in t and "MR_002" in t
+    app.syscfg.motors = []; sf.refresh()
+    assert "Connect and select the motors" in GC_text(sf.table)
+
+
+# ------------------------------------------------------------------ search on the Test and Monitor pages
+def test_test_page_and_monitor_search():
+    G = _gui()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        n = len(app.tests)
+        assert n >= 2 and len(app.tree_tests.items) == n and app.lbl_test_count.opts["text"] == "%d tests" % n          # the whole list when the box is empty
+        some = next(iter(app.tests.values()))
+        app.var_test_q.set(some.test_id.upper())                             # the id, in capitals
+        shown = set(app.tree_tests.items)
+        assert some.test_id in shown and shown <= set(app.tests) and app.lbl_test_count.opts["text"] == "%d of %d tests" % (len(shown), n)
+        app.var_test_q.set("zzzzqqq")
+        assert not app.tree_tests.items and app.lbl_test_count.opts["text"] == "0 of %d tests" % n
+        app.var_test_q.set(""); app.tree_tests.selection_set(some.test_id)
+        app.var_test_q.set(some.test_id)
+        assert app.tree_tests.sel == (some.test_id,)                           # the chosen test stays chosen while it is listed
+        assert app._selected_test() is app.tests[some.test_id]
+        app.var_test_q.set("zzzzqqq"); assert app.tree_tests.sel == ()         # a hidden test is no longer chosen
+        app.var_test_q.set(""); assert len(app.tree_tests.items) == n
+        words = some.name.split()[:2]                                          # words from its name, in any order, from different fields
+        app.var_test_q.set(" ".join(reversed(words)).lower()); assert some.test_id in app.tree_tests.items
+        app.tests_before = dict(app.tests)
+        app.var_test_q.set("x"); app.var_test_q.set("")
+        assert app.tests == app.tests_before                                  # typing does not reload the files
+        # Monitor: the signal panel
+        keys = ["Sensing__Joint__Pos__value_ro", "Sensing__Joint__Vel__value_ro", "Status__Fault"]
+        app._sync_signal_menu(keys)
+        app.plot_vars["Status__Fault"].set(True)
+        app._toggle_signal_panel()
+        assert app.signal_panel is not None and len(app.signal_inner.kids) == 3 and app.lbl_signal_count.opts["text"] == "3 signals"
+        app.var_signal_q.set("pos")
+        assert [k.opts["text"] for k in app.signal_inner.kids] == ["Sensing__Joint__Pos__value_ro"] and app.lbl_signal_count.opts["text"] == "1 of 3 signals"
+        app.var_signal_q.set("joint")
+        assert len(app.signal_inner.kids) == 2
+        app.var_signal_q.set("zzzz")
+        assert [k.opts["text"] for k in app.signal_inner.kids] == ["No signals match."] and app.lbl_signal_count.opts["text"] == "0 of 3 signals"
+        assert app.plot_vars["Status__Fault"].get() is True                    # the tick of a hidden signal is kept
+        app.var_signal_q.set(""); assert len(app.signal_inner.kids) == 3
+        app._sync_signal_menu(keys + ["Extra__Signal"])                       # a new signal appears while the panel is open
+        assert len(app.signal_inner.kids) == 4
+        app._toggle_signal_panel()                                            # the button again closes the panel
+    finally:
+        M.settings_path = old
+
+
+# ------------------------------------------------------------------ the top bar's Connect / Disconnect button
+class FakeMaster:
+    """Just enough of an AxonMaster for the application's shutdown path."""
+    def __init__(self, running=False, status_word=0):
+        self.running, self.status_word, self.link_lost_at = running, status_word, None
+        self.targets, self.sweep_active, self.slaves, self.bus_name, self.stops = object(), False, [], "sim-x", 0
+    def disable(self): pass
+    def kick(self): pass
+    def motor_confirmed_off(self): return True
+    def stop(self): self.stops += 1
+
+
+def test_top_bar_button_connects_and_disconnects():
+    G = _gui()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        assert app._connection_state()[0] == "disconnected" and len(app.if_vars) == 3 and all(v.get() for v in app.if_vars.values())
+        opened = []
+        app._open = lambda: opened.append(1)
+        app.toggle_connection()                                        # Disconnected: the button connects, on the interfaces that are ticked
+        assert opened == [1]
+        for v in app.if_vars.values():
+            v.set(False)
+        app.toggle_connection()                                        # none ticked: the Connection page opens with a hint, nothing is opened
+        assert opened == [1] and app.launch.window_open and app.step == 0 and "tick the interfaces" in app.lbl_connect.opts["text"]
+        app.launch.go_home()
+        for v in app.if_vars.values():
+            v.set(True)
+        app._connecting = True
+        app.toggle_connection(); assert opened == [1]                  # while it connects the button does nothing
+        app._connecting = False
+        assert app.disconnect() is False                               # nothing open: nothing to disconnect
+        # connected: the button disconnects
+        fm = FakeMaster()
+        app.buses = [{"ifname": "sim-x", "master": fm, "slaves": []}]
+        app.master_ = fm
+        app.motors = [{"master": fm, "cfg": None, "node": 1, "bus": app.buses[0], "pos": 0, "layout": None, "frame": W(None)}]
+        app.select_rows = [{"on": True}]
+        app.tree_slaves.insert("", "end", iid="r0", values=("x",)); app.tree_nodes.insert("", "end", iid="0", values=("x",))
+        app.syscfg = S.SystemConfig.from_discovery([("linear", "PB320")])
+        assert app._connection_state() == ("connected", "Connected - 1 motor")
+        app.toggle_connection()
+        assert app.buses == [] and app.motors == [] and app.master_ is None and fm.stops >= 1               # brought to rest, the exchange stopped
+        assert app._connection_state() == ("disconnected", "Disconnected") and app.status_snapshot()["conn_state"] == "disconnected"
+        assert app.lbl_state.opts["text"] == "no bus" and app.lbl_connect.opts["text"] == "disconnected" and app.select_rows == []
+        assert not app.tree_slaves.items and not app.tree_nodes.items and app.syscfg.motors == []           # the tables and the found motors are gone
+        # unsaved changes to the system configuration are kept
+        app.syscfg = S.SystemConfig.from_discovery([("linear", "PB320")]); app.syscfg.dirty = True
+        fm2 = FakeMaster(); app.buses = [{"ifname": "sim-x", "master": fm2, "slaves": []}]; app.master_ = fm2
+        assert app.disconnect() is True and len(app.syscfg.motors) == 1
+        # a drive that is enabled: it asks first, and a No leaves everything as it was
+        live = FakeMaster(running=True, status_word=G.D.SW_OPERATION_ENABLED)
+        app.buses = [{"ifname": "sim-x", "master": live, "slaves": []}]; app.master_ = live
+        asked = []
+        real_ask = G.messagebox.askyesno
+        G.messagebox.askyesno = lambda title, text, **k: (asked.append(text), False)[1]
+        try:
+            assert app.disconnect() is False and len(app.buses) == 1 and asked and "1 drive is enabled" in asked[0] and "soft release" in asked[0]
+            real_engine = app.engine
+            app.engine = types.SimpleNamespace(running=True, stop=lambda: None)                  # a test is running: Disconnect says it will stop it
+            idle = FakeMaster(); app.buses = [{"ifname": "sim-x", "master": idle, "slaves": []}]; app.master_ = idle
+            assert app.disconnect() is False and "A test is running" in asked[-1] and len(app.buses) == 1
+            app.engine = real_engine
+            app.buses = [{"ifname": "sim-x", "master": live, "slaves": []}]; app.master_ = live
+            released = []
+            app.deenergize = lambda why="exit": (released.append(why), setattr(app, "buses", []), setattr(app, "motors", []), setattr(app, "master_", None))
+            G.messagebox.askyesno = lambda title, text, **k: True
+            assert app.disconnect() is True and released == ["disconnect"] and app.buses == []
+        finally:
+            G.messagebox.askyesno = real_ask
+    finally:
+        M.settings_path = old
+
+
+# ------------------------------------------------------------------ the banner and the E-STOP at the top of every window
+def _find(widget, text):
+    if widget.opts.get("text") == text:
+        return widget
+    for k in widget.kids:
+        f = _find(k, text)
+        if f is not None:
+            return f
+    return None
+
+
+def test_help_and_simulator_windows_carry_the_banner_and_the_estop():
+    app, ov = overlay()
+    ov.show_help()
+    hh = ov.help_header
+    assert hh is not None and hh.title == "Help" and hh.src.size == (1400, 105) and hh.src is not None
+    assert hh in ov.help_window.body.kids and ov.help_frame in ov.help_window.body.kids                       # the header is in the window, above the help text
+    pk = hh.called("pack")
+    assert pk and pk[0][2].get("fill") == "x" and pk[0][2].get("side") == "top"
+    t = GC_text(hh)
+    assert "AxonDrive" in t and "Help" in t and "E-STOP" in t and "ESTOP ?" in t
+    hh._on_configure(Ev(widget=hh))                                                                           # scaled to the window width
+    assert hh.lbl.opts.get("image") is not None and hh._bw >= 200
+    btn = _find(hh, "E-STOP")
+    btn.opts["command"](); assert app.estops == 1                                                             # the button stops the motors
+    app.estop_state = ("ESTOP OFF", "#2b8a3e"); hh.refresh()                                                  # and the state follows the application
+    assert hh.lbl_estop.opts["text"] == "ESTOP OFF" and hh.lbl_estop.opts["foreground"] == "#2b8a3e"
+    app.estop_state = ("ESTOP ASSERTED", ""); hh.refresh()
+    assert hh.lbl_estop.opts["text"] == "ESTOP ASSERTED" and hh.lbl_estop.opts["foreground"] == GC.T.MUTED
+    n = len(hh.called("after")); hh._poll()
+    assert len(hh.called("after")) == n + 1 and hh.called("after")[-1][1] == 300                              # it polls itself, every 300 ms
+    hh.set_title("Help 2"); assert hh.title == "Help 2"
+    # the Simulator window of the application has it too
+    G = _gui()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        gapp = G.AxonGui(simulate=True, launcher=True)
+        gapp._open_sim_window()
+        sh = gapp.sim_header
+        assert sh.title == "Simulator" and _find(sh, "E-STOP") is not None and "ESTOP" in GC_text(sh)
+        _find(sh, "E-STOP").opts["command"]()                                                                  # the application's own E-STOP
+    finally:
+        M.settings_path = old
+
+
+def test_a_banner_that_fails_does_not_leave_a_window_empty():
+    from src import gui_banner as GB, gui_help as GHH
+    real_banner, real_help = GB.BannerHeader, GHH.HelpFrame
+    def boom(*a, **k):
+        raise RuntimeError("it broke")
+    try:
+        GB.BannerHeader = boom
+        app, ov = overlay()
+        ov.show_help()                                                                  # Help opens with its contents, without the banner
+        assert ov.help_header is None and ov.help_frame is not None and ov.help_window is not None
+        assert ov.help_frame in ov.help_window.body.kids
+        assert any(c[0] == "log" and "Help banner could not be built" in str(c[1][0]) and "it broke" in str(c[1][0]) for c in app.calls)     # and says why
+        GB.BannerHeader = real_banner
+        GHH.HelpFrame = boom                                                            # the help text itself failing leaves no half-built window behind
+        app2, ov2 = overlay()
+        try:
+            ov2.show_help()
+            assert False, "the error should have reached the caller"
+        except RuntimeError:
+            pass
+        assert ov2.help_window is None and ov2.help_frame is None and ov2.help_header is None
+        GHH.HelpFrame = real_help
+        ov2.show_help()                                                                 # the next try builds it properly: banner and contents
+        assert ov2.help_frame is not None and ov2.help_header is not None
+        G = _gui()                                                                      # the simulator window: the actuator view opens without the banner
+        tmp = tempfile.mkdtemp()
+        old = M.settings_path
+        M.settings_path = lambda: os.path.join(tmp, "s.json")
+        try:
+            GB.BannerHeader = boom
+            gapp = G.AxonGui(simulate=True, launcher=True)
+            gapp._open_sim_window()
+            assert gapp.sim_header is None and gapp.sim_win is not None and gapp.sim_view is not None
+            assert any("simulator window's banner could not be built" in str(x) for x in gapp.logq.queue)
+        finally:
+            M.settings_path = old
+    finally:
+        GB.BannerHeader, GHH.HelpFrame = real_banner, real_help
+
+
+# ------------------------------------------------------------------ the application's own hooks, on a fake self
+def _gui():
+    from src import gui as G
+    return G
+
+
+def test_application_connection_summary_and_snapshot():
+    G = _gui()
+    me = types.SimpleNamespace(motors=[], buses=[], _connecting=False)
+    me._connection_state = types.MethodType(G.AxonGui._connection_state, me)
+    me._connection_summary = types.MethodType(G.AxonGui._connection_summary, me)
+    assert me._connection_summary() == (False, "Disconnected") and me._connection_state() == ("disconnected", "Disconnected")
+    m = types.SimpleNamespace(link_lost_at=None)
+    me.buses = [{"master": m}]
+    assert me._connection_summary() == (True, "Connected - 1 bus")
+    me.buses = [{"master": m}, {"master": m}]
+    assert me._connection_summary() == (True, "Connected - 2 buses")
+    me.motors = [{"master": m}]
+    assert me._connection_summary() == (True, "Connected - 1 motor")
+    me.motors = [{"master": m}] * 3
+    assert me._connection_summary() == (True, "Connected - 3 motors") and me._connection_state()[0] == "connected"
+    m.link_lost_at = 12.5
+    assert me._connection_summary() == (False, "Link lost") and me._connection_state() == ("lost", "Link lost")
+    me._connecting = True                                              # a connect under way beats everything else
+    assert me._connection_state() == ("connecting", "Connecting ...") and me._connection_summary() == (False, "Connecting ...")
+    me._connecting = False
+    # status_snapshot before the window is built, and after
+    snap = G.AxonGui.status_snapshot(me)
+    assert snap["connected"] is False and snap["conn_text"] == "Link lost" and snap["conn_state"] == "lost" and snap["state"] == ("no bus", "")
+    me.lbl_state, me.lbl_cycle, me.lbl_estop = W(None, text="3 buses", foreground="green"), W(None, text="cycles 5", foreground="black"), W(None, text="ESTOP OFF")
+    me.lbl_pos = W(None, text="abs 1")
+    snap = G.AxonGui.status_snapshot(me)
+    assert snap["state"] == ("3 buses", "green") and snap["cycle"] == ("cycles 5", "black") and snap["pos"] == "abs 1" and snap["estop"][0] == "ESTOP OFF"
+
+
+def test_application_banner_readouts():
+    G = _gui()
+    me = types.SimpleNamespace(lbl_cycle=W(None, text="", foreground=""), lbl_pos=W(None, text="abs ---   rel ---   delta ---"),
+                               lbl_info_cycle=W(None), lbl_info_pos=W(None))
+    G.AxonGui._sync_banner_info(me)
+    assert me.lbl_info_cycle.opts["text"].startswith("cycles ---") and me.lbl_info_pos.opts["text"].startswith("abs ---")
+    me.lbl_cycle.opts.update(text="cycles 100  wkc miss 3  cycle 205 us", foreground="red")
+    G.AxonGui._sync_banner_info(me)
+    assert me.lbl_info_cycle.opts["text"].startswith("cycles 100") and me.lbl_info_cycle.opts["fg"] == "red"
+    n = len(me.lbl_info_cycle.calls) + len(me.lbl_info_pos.calls)
+    G.AxonGui._sync_banner_info(me)                                  # nothing changed: the labels are not touched
+    assert len(me.lbl_info_cycle.calls) + len(me.lbl_info_pos.calls) == n
+    scaled = []
+    me.banner_info = types.SimpleNamespace(place=lambda **k: scaled.append(k))
+    me.BANNER_INFO_X = G.AxonGui.BANNER_INFO_X
+    G.AxonGui._place_banner_info(me, 0.5)
+    assert scaled == [dict(x=64, rely=1.0, y=-3, anchor="sw")]
+
+
+def test_application_param_changed_and_help_hooks():
+    G = _gui()
+    mc0, mc1 = object(), object()
+    m0, m1 = object(), object()
+    seen, status = [], []
+    me = types.SimpleNamespace(motors=[{"cfg": mc0, "master": m0}, {"cfg": mc1, "master": m1}], master_=m1,
+                               syscfg=types.SimpleNamespace(motor=lambda i: (mc0, mc1)[i]), log=lambda s: seen.append(("log", s)))
+    me._syscfg_status = lambda: status.append(1)
+    me._activate_motor = lambda mo: seen.append(("activate", mo["cfg"]))
+    G.AxonGui.param_changed(me, 1); assert seen == [("activate", mc1)] and status
+    seen.clear(); G.AxonGui.param_changed(me, 0); assert seen == []             # motor 0's pages are not the showing ones
+    G.AxonGui.param_changed(me, None); assert seen == [("activate", mc1)]
+    # help without a launch screen: a window of its own, reused
+    me2 = types.SimpleNamespace(launch=None, log=lambda s: seen.append(("log", s)), step=4)
+    G.AxonGui.open_help(me2, helpsys.load().find("parameter manager"))
+    assert isinstance(me2._help_frame, GH.HelpFrame) and me2._help_frame.current == helpsys.load().find("parameter manager")
+    first = me2._help_top
+    G.AxonGui.open_help(me2, None, "find home")
+    assert me2._help_top is first and me2._help_frame.var_q.get() == "find home"
+    # F1: the topic for the page being worked on
+    opened = []
+    me3 = types.SimpleNamespace(step=4, open_help=lambda t=None, q=None: opened.append(t))
+    assert G.AxonGui._on_f1(me3) == "break"
+    assert opened == [helpsys.load().find("training, part 2", "6. move")]
+    # with a launch screen it goes to the launch frame
+    shown = []
+    me4 = types.SimpleNamespace(launch=types.SimpleNamespace(show_help=lambda t, q: shown.append((t, q))))
+    G.AxonGui.open_help(me4, "a/b", "q"); assert shown == [("a/b", "q")]
+
+
+# ------------------------------------------------------------------ the whole application object
+def test_whole_application_builds_and_navigates():
+    G = _gui()
+    tmp = tempfile.mkdtemp()
+    old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        assert len(app.frames) == CP.PAGE_COUNT == 19 and app.launch is not None and app.host is app.launch.body
+        sim = [n for n, _ in G.AxonGui.SIM_BUSES]                      # the simulator's buses come in the order the arm configurations expect
+        assert sim == ["sim-linear", "sim-linear17", "sim-rotary"]
+        types = ["rotary" if n == "sim-rotary" else "linear" for n in sim]
+        for cfgname in ("arm", "arm_rcm"):
+            cfg = S.SystemConfig.load(os.path.join("systems", cfgname + ".json"))
+            assert [m.type for m in cfg.motors] == types
+            assert not cfg.mismatch([(t, "RB430" if t == "rotary" else "PB320") for t in types])         # so the simulated system loads them
+        geo = [c for c in app.calls if c[0] == "geometry"][0][1][0]            # the window opens nearly the size of the screen (stand-in: 1920 x 1080)
+        m = re.match(r"^(\d+)x(\d+)\+(\d+)\+(\d+)$", geo)
+        assert m and tuple(int(v) for v in m.groups()) == (1830, 980, 70, 28), geo
+        assert isinstance(app.param_frame, GP.ParameterManagerFrame) and app.step == 0 and app.app_mode == "developer"
+        assert isinstance(app.sidebar, GC.ConfigSidebar) and isinstance(app.header, GC.PageHeader)
+        def contains(widget, target):
+            return widget is target or any(contains(k, target) for k in widget.kids)
+        assert app.names_box.master is app.robots_frame.names_host                  # the motor names and system configuration controls are on the Robots page ...
+        assert contains(app.frames[CP.PAGE["robots"]], app.names_box) and not contains(app.frames[CP.PAGE["connect"]], app.names_box)    # ... not on the Connection page
+        assert "Browse ..." in GC_text(app.names_box) and "Apply names" in GC_text(app.names_box) and "Save system config" in GC_text(app.names_box)
+        assert "Robots page opens by itself" in GC_text(app.frames[CP.PAGE["connect"]])
+        calls = []
+        app.robots_frame.auto_setup = lambda: calls.append("auto")
+        app.app_mode = "developer"; app.launch.go_home(); app._after_connect()
+        assert app.step == CP.PAGE["robots"] and app.launch.window_open and calls == ["auto"]                     # a connect leads to the Robots page and the setup
+        app.goto(CP.PAGE["connect"]); app.app_mode = "user"; app.step = 5; app._after_connect()
+        assert calls == ["auto", "auto"] and app.step == 5                                                         # in user mode it does the setup but stays where it is
+        app.app_mode = "developer"
+        app._connect_async = lambda: None                                                                          # _open: the flag that says whether to go on to Robots
+        app._open(); assert app._auto_after_connect is True
+        app._open(auto=False); assert app._auto_after_connect is False
+        app.buses, app.motors, app.master_ = [], [], None                                                           # (the masters _open made are not connected to anything)
+        done = []
+        app._show_slaves = lambda slaves: None; app._after_connect = lambda: done.append(1)
+        th = type("Th", (), {"is_alive": staticmethod(lambda: False)})()                                           # (a local named types hides the module here)
+        app._auto_after_connect = True; app._poll_connect(th, {"slaves": []}, 0.0); assert done == [1]            # a finished connect goes on ...
+        app._auto_after_connect = False; app._poll_connect(th, {"slaves": []}, 0.0); assert done == [1]           # ... a Rescan does not
+        ok, msg = app.auto_select_motors()                              # the Robots page's auto-select with no bus connected says so
+        assert ok is False and "No interface is connected" in msg
+        assert sorted(app.page_widgets) == [7, 8] + list(range(9, 19))      # Parameters, Robots and the new pages redraw when shown
+        for i in range(CP.PAGE_COUNT):                                # every page in developer mode
+            app.goto(i)
+            assert app.step == i
+            assert app.sidebar._active == CP.item_for_page(i).id and app.header.lbl.opts["text"] == CP.subtitle(i)
+        app.goto(7)
+        assert app.param_frame.cb_motor.opts["values"][0] == GP.APP_ITEM     # the page refreshed when shown
+        app.goto(8)
+        assert app.robots_frame is not None and len(app.robots_frame._cards) == 5
+        app.goto(9)
+        assert "Robot is not set" in GC_text(app.page_widgets[9].body)       # the Overview was redrawn
+        app.goto(99); assert app.step == CP.PAGE_COUNT - 1               # past the end stays on the last page
+        for p in (3, 4):                                               # the two Motors pages keep the Motors item and show the tabs
+            app.goto(p); assert app.sidebar._active == "motors" and app.header.tabs.calls[-1][0] == "pack"
+        for p, iid in ((0, "connect"), (1, "select"), (2, "failsafes")):
+            app.goto(p); assert app.sidebar._active == iid and app.header.tabs.calls[-1][0] == "pack_forget"
+        lim = GC_text(app.frames[CP.PAGE["limits"]])                    # the Limits page is the Failsafes page: new title and the failsafe timing
+        assert "Failsafes - the software limits" in lim and "Failsafe timing" in lim and "0.5 s" in lim and "40 bad cycles" in lim and "100 ms" in lim
+        con = app.frames[CP.PAGE["connect"]]                            # the Connect page scrolls: a canvas and a vertical scrollbar
+        assert any(type(k).__name__ == "W" and k.opts.get("orient") == "vertical" for k in con.kids) and "Connect" in GC_text(con)
+        app.goto(0)
+        app.app_mode = "user"; app._apply_mode()
+        assert app.step == 5 and app.sidebar.dev is False             # user mode: Test and Monitor only
+        assert [i.id for i in CP.search(app.sidebar.query(), app.sidebar.dev)] == ["test", "monitor"]
+        for p in (0, 2, 7, 8, 9, 15):
+            app.goto(p); assert app.step == 5                          # nothing else can be opened
+        app.goto(6); assert app.step == 6                              # Monitor can
+        app.app_mode = "developer"; app._apply_mode(); app.goto(8); assert app.step == 8 and app.sidebar.dev is True
+        # the launch frame follows the mode
+        app.launch.window_open = True; app.launch.page = "configure"
+        app.app_mode = "user"; app._apply_mode()
+        assert app.launch.page == "test"
+        app.app_mode = "developer"; app._apply_mode()
+        # the connection banner's click, the help key, Analyze, the status readouts
+        app.show_connect()
+        assert app.step == 0 and app.launch.window_open and app.launch.page == "configure" and app.banner_title == "Configure"
+        app.goto(10); app._on_f1()
+        assert app.launch.help_open and app.launch.help_frame.current == helpsys.load().find("configure", "battery")
+        app.launch.go_home()
+        app.open_monitor()
+        assert app.step == 6 and app.launch.window_open and app.launch.page == "analyze" and app.banner_title == "Analyze"
+        src_a = app.banner_src
+        app.launch.show_window("test"); assert app.banner_title == "Test" and app.banner_src is not src_a and app.banner_src.size == (1400, 105)
+        app.launch.show_window("configure"); assert app.banner_title == "Configure"
+        app.launch.go_home()
+        app.launch.go_home()
+        snap = app.status_snapshot()
+        assert snap["connected"] is False and snap["conn_text"] == "Disconnected" and snap["conn_state"] == "disconnected"
+        app._tick()                                                   # one pass of the 50 ms loop with no motors: the readouts sync, nothing breaks
+        assert app.lbl_info_cycle.opts["text"].startswith("cycles ---")
+        app._on_resize(Ev(widget=app.host))                          # the banner scales with the window
+        app.estop()                                                   # the application's E-STOP with nothing connected
+    finally:
+        M.settings_path = old
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn(); print("ok", name)

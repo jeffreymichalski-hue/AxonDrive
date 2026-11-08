@@ -27,7 +27,7 @@ class TestPagesMixin:
         self._results_shown_for = None
 
     def _make_master_for_runner(self):
-        """connect primitive: build a master with the backend chosen on the Connect page."""
+        """connect primitive: build a master with the backend chosen on the Connection page."""
         from .master import AxonMaster, PysoemBackend, SimBackend
         if self.buses:                     # the GUI already opened the buses: the first one is node 1
             return self.buses[0]["master"]
@@ -51,12 +51,7 @@ class TestPagesMixin:
     def _apply_mode(self):
         """User mode shows only Test and Monitor; developer mode shows every page and the editing buttons."""
         dev = self.app_mode == "developer"
-        for i, lbl in enumerate(self.step_labels):
-            if i < 5:                       # Connect, Select, Limits, Enable, Move
-                if dev:
-                    lbl.pack(fill="x", pady=2, before=self.step_labels[5])
-                else:
-                    lbl.pack_forget()
+        self.sidebar.set_mode(dev)          # user mode lists Test and Monitor only
         for w in getattr(self, "dev_only_widgets", []):
             if dev:
                 w.pack(side="left", padx=4, before=self.lbl_test_outcome)
@@ -73,8 +68,10 @@ class TestPagesMixin:
                 row.pack(anchor="w", fill="x", pady=(4, 0))
             else:
                 row.pack_forget()
-        if not dev and self.step < 5:
+        if not dev and self.step not in (5, 6):
             self.goto(5)
+        if getattr(self, "launch", None) is None:                # no launch frame (--direct): the banner follows the Mode button itself
+            self.set_banner_title("Configure" if dev else "Test")
         if getattr(self, "launch", None) is not None:           # the launch frame's title and top bar follow the mode
             self.launch.mode_changed(self.app_mode)
 
@@ -93,6 +90,14 @@ class TestPagesMixin:
         ttk.Button(bar, text="Export ...", command=self._export_test).pack(side="left", padx=4)
         self.row_test_bar = bar
         self.lbl_test_outcome = ttk.Label(bar, text="", font=("TkDefaultFont", 12, "bold")); self.lbl_test_outcome.pack(side="left", padx=16)
+        srow = ttk.Frame(f); srow.pack(anchor="w", fill="x", pady=(6, 0))             # search the list of tests
+        ttk.Label(srow, text="Search").pack(side="left")
+        self.var_test_q = tk.StringVar()
+        ent = ttk.Entry(srow, textvariable=self.var_test_q, width=34); ent.pack(side="left", padx=6)
+        ent.bind("<Escape>", lambda e: self.var_test_q.set(""))
+        ttk.Button(srow, text="Clear", width=6, command=lambda: self.var_test_q.set("")).pack(side="left")
+        self.lbl_test_count = ttk.Label(srow, text="", foreground=MUTED); self.lbl_test_count.pack(side="left", padx=10)
+        self.var_test_q.trace_add("write", lambda *a: self._fill_tests())
         cols = (("id", "TEST ID", 80), ("name", "NAME", 240), ("dut", "DUT / P/N", 200), ("type", "TYPE", 90), ("steps", "STEPS", 60), ("notes", "DESCRIPTION", 420))
         self.tree_tests = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=7, selectmode="browse")
         for k, h, w in cols:
@@ -111,10 +116,25 @@ class TestPagesMixin:
 
     def _refresh_tests(self):
         self.tests = Test.load_all(); self.moves = Move.load_all()
+        self._fill_tests()
+
+    def _fill_tests(self):
+        """The test table: every test whose id, name, DUT, type or description contains all the words in the Search box."""
+        from .search import matches
+        q = self.var_test_q.get() if hasattr(self, "var_test_q") else ""
+        keep = self.tree_tests.selection()
         self.tree_tests.delete(*self.tree_tests.get_children())
+        shown = 0
         for t in self.tests.values():
             dut = ("%s %s%s" % (t.dut.name, t.dut.part_number, " (S/N)" if t.dut.require_serial else "")).strip()
+            if not matches(q, t.test_id, t.name, dut, t.type, t.description):
+                continue
             self.tree_tests.insert("", "end", iid=t.test_id, values=(t.test_id, t.name, dut, t.type, len(t.steps), t.description[:80]))
+            shown += 1
+        if keep and keep[0] in self.tree_tests.get_children():
+            self.tree_tests.selection_set(keep[0])                  # the chosen test stays chosen while it is still listed
+        if hasattr(self, "lbl_test_count"):
+            self.lbl_test_count.configure(text=("%d of %d tests" % (shown, len(self.tests))) if (q or shown != len(self.tests)) else "%d tests" % len(self.tests))
 
     def _selected_test(self):
         sel = self.tree_tests.selection()
@@ -636,7 +656,7 @@ class TestPagesMixin:
             v_sync.set(s.params.get("label", "A") if s.op == "sync" else v_sync.get())
             e_sync.state(["!disabled"] if s.op == "sync" else ["disabled"])
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
-            lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connect page unless the step names one), select every motor",
+            lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connection page unless the step names one), select every motor",
                                      "dwell": "a dwell always has a duration", "move": "duration: how long a sine or sweep runs, or the timeout of a ramp/step; it overrides the move's own timeout for this step",
                                      "sync": "parallel: a barrier every node with this label waits at; timed: a timestamped checkpoint",
                                      "coupled_move": "runs the move on the node's coupled group with the skew guard; duration as for a move"}.get(s.op, "actions have no duration; in a timed test every step starts at its start time, so give actions their own"))
@@ -1058,7 +1078,7 @@ class TestPagesMixin:
                     stage_select(); return                      # already connected and selected: just (re)load the configuration
                 self._open()
                 if not self.buses:
-                    finish(False, "no interface is ticked on the Connect page; tick them or give params.interfaces"); return
+                    finish(False, "no interface is ticked on the Connection page; tick them or give params.interfaces"); return
                 poll_connect(time.monotonic())
             except Exception as e:
                 finish(False, "system step failed: %s" % e)

@@ -121,6 +121,7 @@ class SystemConfig:
     path: str = ""                            # set when saved or loaded; "" = unsaved discovery defaults
     dirty: bool = False
     couplings: Dict[str, Dict] = field(default_factory=dict)   # group letter -> {"skew": float (mm or deg)}
+    robot: str = ""                           # the robot type this configuration is for (robots.py ids: "torso_arm", "a2_biped" ...); "" = not assigned
 
     # ---- coupled groups ----
     def group_members(self, group: str) -> List[int]:
@@ -199,7 +200,10 @@ class SystemConfig:
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
-        data = {"version": 1, "motors": [asdict(m) for m in self.motors], "couplings": self.couplings}
+        data = {"version": 1}
+        if self.robot:
+            data["robot"] = self.robot
+        data.update({"motors": [asdict(m) for m in self.motors], "couplings": self.couplings})
         tmp = p + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f, indent=2)
@@ -219,6 +223,7 @@ class SystemConfig:
                                        group=str(m.get("group", "") or ""), mode_gains={str(k): dict(v) for k, v in m.get("mode_gains", {}).items()},
                                        hold_on_enable=bool(m.get("hold_on_enable", True)), manual=dict(m.get("manual", {}))))
         cfg.couplings = {k: dict(v) for k, v in data.get("couplings", {}).items()}
+        cfg.robot = str(data.get("robot", "") or "")
         for m in cfg.motors:
             m.ensure_gains()
         return cfg
@@ -237,6 +242,7 @@ class SystemConfig:
             mine.manual = dict(theirs.manual)
             mine.ensure_gains()
         self.couplings = {k: dict(v) for k, v in other.couplings.items()}
+        self.robot = other.robot
         self.path = other.path
         self.dirty = False
 

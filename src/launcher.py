@@ -14,9 +14,10 @@ import subprocess
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 BAR_H = 66
+STATUS_PAGES = ("home", "work", "configure", "test", "analyze", "help", "settings")     # every launch page keeps the status panel at the bottom right
 MENU_ITEMS = [("work", "Work"), ("test", "Test"), ("analyze", "Analyze"), ("configure", "Configure"),
               ("settings", "Settings"), ("help", "Help"), ("close", "Close")]
-COMING_SOON_PAGES = ("analyze", "settings", "help")          # plain pages; "work" has the Apollo picture
+COMING_SOON_PAGES = ("settings",)                             # plain pages; "work" has the Apollo picture, "help" and "analyze" open windows
 
 PANEL = (22, 24, 28, 214)
 PANEL_EDGE = (255, 255, 255, 46)
@@ -28,6 +29,7 @@ TEXT = (236, 238, 240, 255)
 MUTED = (186, 192, 198, 255)
 ACCENT = (52, 168, 98, 255)
 AMBER = (240, 160, 60, 255)
+RED = (255, 123, 114, 255)
 
 TILE_W, TILE_H, GAP, PAD = 144, 64, 8, 10
 FOOTER_H = 70
@@ -114,9 +116,9 @@ def _shape(img, rect, radius, fill=None, outline=None, width=1, ss=4):
 _icons = {}
 
 
-def _icon(kind, size=34, color=TEXT):
-    """Line icon on a 100 x 100 grid, drawn at 4x and shrunk."""
-    key = (kind, size, color)
+def _icon(kind, size=34, color=TEXT, weight=7):
+    """Line icon on a 100 x 100 grid, drawn at 4x and shrunk. weight: stroke width on that grid."""
+    key = (kind, size, color, weight)
     if key in _icons:
         return _icons[key]
     S = 4
@@ -124,7 +126,7 @@ def _icon(kind, size=34, color=TEXT):
     k = n / 100.0
     im = Image.new("RGBA", (n, n), color[:3] + (0,))
     d = ImageDraw.Draw(im)
-    lw = max(2, int(round(7 * k)))
+    lw = max(2, int(round(weight * k)))
 
     def pt(x, y):
         return (x * k, y * k)
@@ -179,6 +181,12 @@ def _icon(kind, size=34, color=TEXT):
             d.text(pt(50, 53), "?", font=_font(int(62 * k), True), fill=color, anchor="mm")
         except ValueError:
             d.text(pt(40, 28), "?", font=_font(int(62 * k), True), fill=color)
+    elif kind == "home":                                # a house
+        poly(10, 50, 50, 14, 90, 50)
+        poly(22, 42, 22, 88, 78, 88, 78, 42)
+        poly(42, 88, 42, 62, 58, 62, 58, 88)
+    elif kind == "fit":                                 # a square: fill the frame
+        rr(16, 16, 84, 84, 5)
     elif kind == "close":                               # an open door
         poly(22, 12, 60, 12, 60, 88, 22, 88, closed=True)
         poly(60, 12, 82, 22, 82, 78, 60, 88)
@@ -225,14 +233,15 @@ def _gradient(w, h, top=(34, 39, 46), bottom=(18, 20, 24)):
 
 
 def _background(w, h, page):
-    pic = page in ("home", "work", "configure", "test") and _apollo_src() is not None
-    key = (w, h, pic)
+    pic = page in ("home", "work", "configure", "test", "analyze", "help") and _apollo_src() is not None
+    reserve = BOTTOM_H if page in STATUS_PAGES else 0                  # the pages that show the status panel keep a strip for it under the picture
+    key = (w, h, pic, reserve)
     if key not in _bg_cache:
         if len(_bg_cache) > 4:
             _bg_cache.clear()
         if pic:
             src = _apollo_src()
-            ah = h - BAR_H                                       # the picture fills the window below the top bar
+            ah = max(100, h - BAR_H - reserve)                   # the picture fills the window between the top bar and the status strip
             s = ah / src.height                                  # fit the height so both robots are always whole
             nw, nh = max(1, round(src.width * s)), ah
             pic_im = src.resize((nw, nh), Image.LANCZOS)
@@ -250,6 +259,13 @@ def _background(w, h, page):
                 pic_im = full
             im = Image.new("RGB", (w, h), pic_im.getpixel((w // 2, 0)))     # the strip under the bar takes the picture's top colour
             im.paste(pic_im, (0, BAR_H))
+            if reserve:                                                      # the status strip continues the floor: the picture's bottom row, smoothed
+                fade = min(28, ah // 4)                                       # across and stretched down, with the picture fading into it
+                row = pic_im.crop((0, ah - 1, w, ah)).resize((16, 1), Image.BOX).resize((w, 1), Image.BICUBIC)
+                strip = row.resize((w, h - BAR_H - ah + fade))
+                mask = Image.new("L", (w, h - BAR_H - ah + fade), 255)
+                mask.paste(Image.linear_gradient("L").resize((w, fade)), (0, 0))
+                im.paste(strip, (0, BAR_H + ah - fade), mask)
         else:
             im = _gradient(w, h)
         _bg_cache[key] = im.convert("RGBA")
@@ -272,6 +288,25 @@ def layout():
     return {"logo": (12, 11, 56, 55), "panel": (px, py, px + pw, py + ph), "tiles": tiles}
 
 
+CONNBTN_W, CONNBTN_H, TOPSTAT_W, SIM_W = 128, 36, 250, 104
+BTN_GREEN, BTN_GREEN_HOVER = (30, 107, 58, 255), (40, 139, 76, 255)           # Connect: the application's green button
+BTN_SLATE, BTN_SLATE_HOVER = (74, 82, 92, 255), (96, 106, 118, 255)           # Disconnect: a quieter, neutral button (red belongs to E-STOP)
+
+
+def conn_rects(w):
+    """The Connect / Disconnect button at the top right of the bar, and the Simulator tag to the left of the connection status."""
+    b = (w - 16 - CONNBTN_W, (BAR_H - CONNBTN_H) // 2, w - 16, (BAR_H - CONNBTN_H) // 2 + CONNBTN_H)
+    st = conn_status_rect(w)
+    s = (st[0] - 8 - SIM_W, 17, st[0] - 8, 49)
+    return b, s
+
+
+def conn_status_rect(w):
+    """Where the connection status text (a coloured dot and words, no border: it is not a button) sits, just left of the button."""
+    x1 = w - 16 - CONNBTN_W - 16
+    return (x1 - TOPSTAT_W, 17, x1, 49)
+
+
 def _inside(x, y, r):
     return r[0] <= x < r[2] and r[1] <= y < r[3]
 
@@ -289,6 +324,8 @@ def hit_test(x, y, menu_open, w=0, h=0):
         if _inside(x, y, lay["panel"]):
             return "panel"
     if w and h:
+        if _inside(x, y, conn_rects(w)[0]):                     # the button only: the status text beside it is not clickable
+            return "conn"
         sl = status_layout(w, h)
         if _inside(x, y, sl["estop"]):
             return "estop"
@@ -330,8 +367,50 @@ def _card(img, rect, title, title_size, sub_size, radius=12):
     _text(img, (cx, cy + title_size * 0.62), "Coming soon", sub_size, MUTED, anchor="mm")
 
 
-def render(w, h, page="home", menu_open=False, hover=None, simulate=False, version=None):
-    """The whole screen as an RGB image of size (w, h)."""
+def conn_state_of(conn):
+    """'connected' / 'disconnected' / 'lost' / 'connecting' for a conn tuple (text, ok) or (text, ok, state)."""
+    if len(conn) > 2 and conn[2]:
+        return conn[2]
+    return "connected" if conn[1] else "disconnected"
+
+
+def _draw_connection(img, w, conn, hot):
+    """The connection state and the button that changes it, side by side, drawn to look different: the state is plain coloured
+    text with a dot (nothing to press), the button is a solid raised rectangle with a verb on it - Connect (green) or Disconnect
+    (slate), greyed while it is connecting."""
+    text, _ok = conn[0], conn[1]
+    state = conn_state_of(conn)
+    col = {"connected": ACCENT, "disconnected": RED, "lost": AMBER, "connecting": AMBER}.get(state, RED)
+    sx0, sy0, sx1, sy1 = conn_status_rect(w)
+    f = _font(14, True)
+    shown = _fit(text, 14, TOPSTAT_W - 24, bold=True)
+    try:
+        tw = f.getlength(shown)
+    except Exception:
+        tw = 8 * len(shown)
+    tx = sx1 - tw                                                        # right-aligned, the dot just before the words
+    cy = (sy0 + sy1) // 2
+    d = ImageDraw.Draw(img, "RGBA")
+    d.ellipse([tx - 22, cy - 6, tx - 10, cy + 6], fill=col)
+    _text(img, (tx, cy), shown, 14, col, bold=True, anchor="lm")
+    bx0, by0, bx1, by1 = conn_rects(w)[0]
+    label = {"connected": "Disconnect", "connecting": "Connecting ..."}.get(state, "Connect")
+    if state == "connecting":
+        fill, edge, fg = (58, 62, 68, 255), (255, 255, 255, 40), (150, 156, 162, 255)
+    elif state == "connected":
+        fill, edge, fg = (BTN_SLATE_HOVER if hot else BTN_SLATE), (255, 255, 255, 120 if hot else 70), (255, 255, 255, 255)
+    else:
+        fill, edge, fg = (BTN_GREEN_HOVER if hot else BTN_GREEN), (255, 255, 255, 140 if hot else 80), (255, 255, 255, 255)
+    d.rounded_rectangle([bx0, by0 + 2, bx1, by1 + 2], radius=9, fill=(0, 0, 0, 120))      # a shadow under it: it stands off the bar
+    _shape(img, (bx0, by0, bx1, by1), 9, fill=fill, outline=edge, width=1)
+    if state != "connecting":
+        d.line([(bx0 + 9, by0 + 2), (bx1 - 9, by0 + 2)], fill=(255, 255, 255, 70), width=1)  # the light edge along the top
+    _text(img, ((bx0 + bx1) // 2, (by0 + by1) // 2), label, 15, fg, bold=True, anchor="mm")
+
+
+def render(w, h, page="home", menu_open=False, hover=None, simulate=False, version=None, conn=None):
+    """The whole screen as an RGB image of size (w, h). conn: (text, ok) or (text, ok, state) for the connection status and its
+    Connect / Disconnect button at the top right (state: connected, disconnected, lost, connecting), or None to draw neither."""
     from . import __version__
     version = version or __version__
     w, h = max(int(w), 320), max(int(h), 240)
@@ -357,11 +436,12 @@ def render(w, h, page="home", menu_open=False, hover=None, simulate=False, versi
     else:
         _text(img, ((lx0 + lx1) // 2, (ly0 + ly1) // 2), "AxD", 15, TEXT, bold=True, anchor="mm")
     _text(img, (72, BAR_H // 2), status_text(page), 19, (206, 210, 214, 255), anchor="lm")
+    cr, sr = conn_rects(w)
     if simulate:
-        label = "Simulator"
-        tw = _text_width(label, 15, True)
-        _shape(img, (w - 28 - tw - 12, 21, w - 16, 45), 12, outline=AMBER, width=1, fill=(240, 160, 60, 30))
-        _text(img, (w - 22 - tw / 2 - 0, 33), label, 15, AMBER, bold=True, anchor="mm")
+        _shape(img, sr, 12, outline=AMBER, width=1, fill=(240, 160, 60, 30))
+        _text(img, ((sr[0] + sr[2]) // 2, (sr[1] + sr[3]) // 2), "Simulator", 14, AMBER, bold=True, anchor="mm")
+    if conn is not None:
+        _draw_connection(img, w, conn, hover == "conn")
 
     # menu panel
     if menu_open:
@@ -398,14 +478,16 @@ def render_menu(base, hover=None, version=None, panel_alpha=None):
 
 
 # ------------------------------------------------------------------ bottom-right status panel (where QGroundControl has its compass)
-STATUS_W, STATUS_H, STATUS_MARGIN = 470, 164, 16
+STATUS_W, STATUS_H, STATUS_MARGIN = 400, 92, 12
+BOTTOM_H = STATUS_H + 2 * STATUS_MARGIN                              # the strip under the picture that the panel sits in: it never covers the robots
+ESTOP_W, ESTOP_H, ESTOP_PAD = 100, 38, 14
 ESTOP_RED, ESTOP_RED_HOVER = (201, 42, 42, 255), (160, 30, 30, 255)
 
 
 def status_layout(w, h):
     x1, y1 = w - STATUS_MARGIN, h - STATUS_MARGIN
     x0, y0 = max(0, x1 - STATUS_W), max(BAR_H, y1 - STATUS_H)
-    return {"panel": (x0, y0, x1, y1), "estop": (x1 - 14 - 150, y1 - 14 - 46, x1 - 14, y1 - 14)}
+    return {"panel": (x0, y0, x1, y1), "estop": (x1 - ESTOP_PAD - ESTOP_W, y0 + ESTOP_PAD, x1 - ESTOP_PAD, y0 + ESTOP_PAD + ESTOP_H)}
 
 
 def default_status():
@@ -440,26 +522,31 @@ def _fit(s, size, max_w, bold=False, mono=False):
     return s + "..."
 
 
+def _tight(s):
+    """Runs of spaces collapsed to one, so a long readout fits the small panel."""
+    return " ".join(str(s).split())
+
+
 def render_status(base, w, h, snap=None, hover=None, panel_alpha=None):
-    """The bottom-right panel drawn over the matching piece of base (the full screen image, RGB).
+    """The small bottom-right panel drawn over the matching piece of base (the full screen image, RGB): three lines on the left
+    (bus state, cycles and wkc, position) and on the right the E-STOP button with the ESTOP state under it.
     Returns (patch RGB image, (x, y)) to place on the screen."""
     snap = snap or default_status()
-    x0, y0, x1, y1 = status_layout(w, h)["panel"]
+    lay = status_layout(w, h)
+    x0, y0, x1, y1 = lay["panel"]
     pw, ph = x1 - x0, y1 - y0
     patch = base.crop((x0, y0, x1, y1)).convert("RGBA")
-    _shape(patch, (0, 0, pw, ph), 12, fill=PANEL if panel_alpha is None else PANEL[:3] + (int(panel_alpha),), outline=PANEL_EDGE)
+    _shape(patch, (0, 0, pw, ph), 10, fill=PANEL if panel_alpha is None else PANEL[:3] + (int(panel_alpha),), outline=PANEL_EDGE)
     state_t, state_c = snap.get("state", ("", None))
     cycle_t, cycle_c = snap.get("cycle", ("", None))
     pos_t = snap.get("pos") or ""
     est_t, est_c = snap.get("estop", ("ESTOP ?", None))
-    inner = pw - 32
-    _text(patch, (16, 24), _fit(state_t or "no bus", 14, inner, bold=True), 14, _rgb(state_c, MUTED), bold=True, anchor="lm")
-    _text(patch, (16, 52), _fit(cycle_t or "cycles ---   wkc miss ---   cycle --- us", 13, inner), 13, _rgb(cycle_c), anchor="lm")
-    _text(patch, (16, 78), _fit(pos_t or "abs ---   rel ---   delta ---", 12, inner, mono=True), 12, MUTED, anchor="lm")
-    d = ImageDraw.Draw(patch, "RGBA")
-    d.line([(16, 98), (pw - 16, 98)], fill=(255, 255, 255, 40), width=1)
-    _text(patch, (16, ph - 14 - 23), est_t, 18, _rgb(est_c, MUTED), bold=True, anchor="lm")
-    ex0, ey0, ex1, ey1 = (v - o for v, o in zip(status_layout(w, h)["estop"], (x0, y0, x0, y0)))
-    _shape(patch, (ex0, ey0, ex1, ey1), 9, fill=ESTOP_RED_HOVER if hover == "estop" else ESTOP_RED)
-    _text(patch, ((ex0 + ex1) // 2, (ey0 + ey1) // 2), "E-STOP", 19, (255, 255, 255, 255), bold=True, anchor="mm")
+    inner = pw - 14 - (ESTOP_W + 2 * ESTOP_PAD)                         # the left column ends where the E-STOP button's column begins
+    _text(patch, (14, 20), _fit(_tight(state_t) or "no bus", 12, inner, bold=True), 12, _rgb(state_c, MUTED), bold=True, anchor="lm")
+    _text(patch, (14, 44), _fit(_tight(cycle_t) or "cycles --- wkc miss --- cycle --- us", 11, inner), 11, _rgb(cycle_c), anchor="lm")
+    _text(patch, (14, 68), _fit(_tight(pos_t) or "abs --- rel --- delta ---", 9, inner, mono=True), 9, MUTED, anchor="lm")
+    ex0, ey0, ex1, ey1 = (v - o for v, o in zip(lay["estop"], (x0, y0, x0, y0)))
+    _shape(patch, (ex0, ey0, ex1, ey1), 8, fill=ESTOP_RED_HOVER if hover == "estop" else ESTOP_RED)
+    _text(patch, ((ex0 + ex1) // 2, (ey0 + ey1) // 2), "E-STOP", 14, (255, 255, 255, 255), bold=True, anchor="mm")
+    _text(patch, ((ex0 + ex1) // 2, ey1 + 16), _fit(est_t, 12, ESTOP_W + 2 * ESTOP_PAD - 8, bold=True), 12, _rgb(est_c, MUTED), bold=True, anchor="mm")
     return patch.convert("RGB"), (x0, y0)

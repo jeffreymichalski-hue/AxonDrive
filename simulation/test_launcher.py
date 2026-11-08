@@ -62,14 +62,14 @@ def test_menu_and_hover_change_the_picture():
 def test_apollo_picture_is_used_on_home_and_work_only():
     assert os.path.exists(os.path.join(HERE, "images", "apollo.png"))
     home = L.render(1280, 800, "home", False)
-    plain = L.render(1280, 800, "analyze", False)
+    plain = L.render(1280, 800, "settings", False)
     assert home.getpixel((640, 400)) != plain.getpixel((640, 400))      # robots versus the dark gradient
     assert sum(home.getpixel((640, 700))) > 450                          # the light studio floor
     assert sum(plain.getpixel((640, 700))) < 150                         # the dark page
 
 
 def test_coming_soon_pages():
-    assert set(L.COMING_SOON_PAGES) == {"analyze", "settings", "help"}
+    assert set(L.COMING_SOON_PAGES) == {"settings"}                                           # Help and Analyze open windows
 
 
 def test_status_panel_layout_and_hit_testing():
@@ -83,6 +83,26 @@ def test_status_panel_layout_and_hit_testing():
     assert L.hit_test(px0 + 20, py0 + 20, False, w, h) == "status"
     assert L.hit_test(px0 - 5, py0 + 20, False, w, h) is None
     assert L.hit_test((ex0 + ex1) // 2, (ey0 + ey1) // 2, False) is None            # no size given: no status panel
+
+
+def test_status_panel_is_small_and_sits_in_its_own_strip():
+    assert (L.STATUS_W, L.STATUS_H) == (400, 92) and L.STATUS_W * L.STATUS_H < 470 * 164 / 2            # much smaller than it was
+    for w, h in ((1366, 700), (1830, 980), (1000, 700), (2400, 1300)):
+        px0, py0, px1, py1 = L.status_layout(w, h)["panel"]
+        assert py0 >= h - L.BOTTOM_H and (px1, py1) == (w - L.STATUS_MARGIN, h - L.STATUS_MARGIN)       # inside the strip at the bottom
+        ex0, ey0, ex1, ey1 = L.status_layout(w, h)["estop"]
+        assert px0 <= ex0 and ex1 <= px1 and py0 <= ey0 and ey1 <= py1 and ey1 - ey0 == L.ESTOP_H
+        im = L.render(w, h, "home", False)
+        lum = im.crop((0, h - L.BOTTOM_H + 30, w, h)).convert("L")
+        assert lum.getextrema()[0] > 150, (w, h)                                                          # no robot, and no dark shape, in the strip
+        row = [lum.getpixel((x, lum.height - 4)) for x in range(0, w, 25)]
+        assert max(row) - min(row) < 60, (w, h)                                                          # a smooth floor, not streaks
+        pic_rows = im.crop((0, L.BAR_H, w, h - L.BOTTOM_H)).convert("L").getextrema()
+        assert pic_rows[0] < 100                                                                          # the robots are in the picture above
+    for page in L.STATUS_PAGES:                                                                          # every page keeps the strip, so the panel is
+        pim = L.render(1366, 700, page, False)                                                           # in view with a window open as well
+        assert pim.crop((683, 700 - L.BOTTOM_H + 30, 1366, 700)).convert("L").getextrema()[0] > 150 or page == "settings", page    # the right half, where the panel is
+    assert set(L.STATUS_PAGES) >= {"home", "work", "configure", "test", "analyze", "help"}
 
 
 def test_status_panel_renders_and_follows_the_snapshot():
@@ -200,6 +220,59 @@ def test_theme_switch_and_dark_banner():
     assert Image.open(os.path.join(HERE, "images", T.DARK["BANNER_FILE"])).size == (1400, 105)
 
 
+def test_default_window_is_three_quarters_and_centered():
+    from src import winframe as W
+    b = (0, 66, 1400, 1060)
+    x, y, w, h = W.centered_rect(b, 0.75)
+    assert (w, h) == (1050, 746) and x - b[0] == b[2] - (x + w) and abs((y - b[1]) - (b[3] - (y + h))) <= 1
+    assert W.clamp_rect(W.centered_rect(b), b, 960, 680) == (x, y, w, h)                   # already above the minimum: unchanged
+    small = (0, 66, 1000, 700)                                                              # a small frame: the minimum wins
+    assert W.clamp_rect(W.centered_rect(small), small, 960, 680)[2:] == (960, 680)
+
+
+def test_connection_status_and_button():
+    w, h = 1280, 300
+    cr, sr = L.conn_rects(w)                                      # the button, and the Simulator tag
+    st = L.conn_status_rect(w)                                    # the status text, just left of the button
+    assert cr[2] == w - 16 and cr[3] - cr[1] == L.CONNBTN_H and cr[1] >= 8 and cr[3] <= L.BAR_H - 8 and cr[2] - cr[0] == L.CONNBTN_W
+    assert sr[2] < st[0] and st[2] < cr[0] and st[3] - st[1] == 32                              # Simulator tag, status, button: left to right, no overlap
+    base = L.render(w, h, "home", False)
+    off = L.render(w, h, "home", False, None, False, conn=("Disconnected", False))
+    on = L.render(w, h, "home", False, None, False, conn=("Connected - 3 motors", True))
+    assert ImageChops.difference(base.crop(cr), off.crop(cr)).getbbox() is not None            # a button is drawn ...
+    assert ImageChops.difference(base.crop(st), off.crop(st)).getbbox() is not None            # ... and a status beside it
+    assert ImageChops.difference(off.crop(cr), on.crop(cr)).getbbox() is not None              # Connect (green) becomes Disconnect (slate)
+    assert ImageChops.difference(off.crop(st), on.crop(st)).getbbox() is not None              # red or green, and different words
+    assert ImageChops.difference(base.crop((0, 0, 700, 66)), on.crop((0, 0, 700, 66))).getbbox() is None   # nothing else on the bar moves
+    # the state and the button look different: the button is a solid fill, the status is text on the bar with no fill or border
+    bar = base.getpixel((st[0] - 3, 30))
+    assert off.getpixel((cr[0] + 14, cr[1] + 18)) != bar and off.getpixel((cr[0] + 14, cr[1] + 18))[1] > off.getpixel((cr[0] + 14, cr[1] + 18))[0]    # a green button
+    assert on.getpixel((cr[0] + 14, cr[1] + 18)) != off.getpixel((cr[0] + 14, cr[1] + 18))
+    assert all(off.getpixel((x, y)) == base.getpixel((x, y)) for x in (st[0] + 2, st[0] + 30) for y in (st[1] + 2, st[3] - 2))   # empty bar around the words
+    assert L.conn_state_of(("x", True)) == "connected" and L.conn_state_of(("x", False)) == "disconnected" and L.conn_state_of(("x", False, "lost")) == "lost"
+    lost = L.render(w, h, "home", False, None, False, conn=("Link lost", False, "lost"))
+    busy = L.render(w, h, "home", False, None, False, conn=("Connecting ...", False, "connecting"))
+    assert ImageChops.difference(lost.crop(st), off.crop(st)).getbbox() is not None            # amber, not red
+    assert ImageChops.difference(lost.crop(cr), off.crop(cr)).getbbox() is None                # a lost link offers Connect, like a disconnect
+    assert ImageChops.difference(busy.crop(cr), off.crop(cr)).getbbox() is not None            # greyed while it connects
+    sim = L.render(w, h, "home", False, None, True, conn=("Connected - 3 motors", True))
+    assert ImageChops.difference(on.crop(sr), sim.crop(sr)).getbbox() is not None              # the Simulator tag sits left of the status
+    cx, cy = (cr[0] + cr[2]) // 2, (cr[1] + cr[3]) // 2
+    assert L.hit_test(cx, cy, False, w, h) == "conn" and L.hit_test(cx, cy, False) is None
+    assert L.hit_test((st[0] + st[2]) // 2, (st[1] + st[3]) // 2, False, w, h) is None        # the words are not a button
+    hov = L.render(w, h, "home", False, "conn", False, conn=("Connected - 3 motors", True))
+    assert ImageChops.difference(on.crop(cr), hov.crop(cr)).getbbox() is not None              # the button lightens under the mouse
+    assert L.render(w, h, "home", False, None, True, conn=("x", True)) is not None
+
+
+def test_title_bar_icons():
+    white = (255, 255, 255, 255)
+    home, fit = L._icon("home", 18, white, 9), L._icon("fit", 18, white, 9)
+    assert home.size == fit.size == (18, 18)
+    assert home.getchannel("A").getbbox() and fit.getchannel("A").getbbox()
+    assert ImageChops.difference(home, fit).getbbox() is not None
+
+
 # the launch frame and the application must be wired together correctly (source check, no Tk needed)
 def _src(name):
     return open(os.path.join(HERE, "src", name)).read()
@@ -207,17 +280,26 @@ def _src(name):
 
 def test_wiring_in_source():
     ls, gui, gt = _src("launch_screen.py"), _src("gui.py"), _src("gui_test.py")
-    assert 'COMING_SOON = ("work", "analyze", "settings", "help")' in ls
+    assert 'COMING_SOON = ("work", "settings")' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls
     assert 'self.app.open_app("developer")' in ls and 'self.app.open_app("user")' in ls      # Configure = developer, Test = user
     assert "self.app._on_close()" in ls and "self.app.estop()" in ls                          # Close and the launch screen's E-STOP
     # Canvas.lift raises canvas items; the widget's own raise is Misc.lift - every lift in the file must be that one
     assert not re.search(r"(?<!Misc)\.lift\(", ls), "use tk.Misc.lift(widget)"
-    assert "tk.Misc.lift(self.backdrop)" in ls and "tk.Misc.lift(self.window)" in ls
+    assert "tk.Misc.lift(self.backdrop)" in ls and "tk.Misc.lift(w)" in ls
     for name in ("def open_app(self, mode):", "def status_snapshot(self):", "self.launch = LaunchOverlay(self)", "self.host = self.launch.body",
                  'self.launch.show_window("configure" if mode == "developer" else "test")', 'self.host.bind("<Configure>", self._on_resize)'):
         assert name in gui, name
     assert "except ImportError as e:" in gui and "traceback.print_exc()" in gui                 # a failed launch screen says why
-    assert "self.launch.mode_changed(self.app_mode)" in gt                                    # the Mode button updates the frame
+    assert "self.launch.mode_changed(self.app_mode)" in gt
+    for need in ("def show_help(self, topic=None, query=None):", "win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)", "HelpFrame(win.body"):
+        assert need in ls, need
+    for need in ("def open_help(self, topic=None, query=None):", 'self.bind("<F1>", self._on_f1)', "def _on_f1(self, _e=None):"):
+        assert need in gui, need
+    for need in ('self.mode = "default"', "def toggle_fit(self):", "W.centered_rect(b, 0.75)", 'hit == "conn"', "self.app.toggle_connection()", "_conn_state"):
+        assert need in ls, need
+    for need in ("def _connection_summary(self):", "def show_connect(self):", "self.banner_info = tk.Frame(self.lbl_banner", "self._sync_banner_info()"):
+        assert need in gui, need
+    assert "cyc.pack(" not in gui                                                             # the readouts moved onto the banner                                    # the Mode button updates the frame
     # the three top-level pieces of the application are built in the host, not on the root window
     for bad in ("ttk.Frame(self, padding=6)", "tk.PanedWindow(self, orient", "tk.Label(self, image=self.banner_img"):
         assert bad not in gui, bad

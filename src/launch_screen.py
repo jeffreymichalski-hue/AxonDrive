@@ -2,7 +2,7 @@
 
 The launch screen is the frame: a backdrop (Apollo picture, top bar with the logo button) that fills the
 application window. The application itself (Configure and Test) lives in a FloatingWindow inside that frame:
-it opens fitted to the frame and can be moved by its title bar and resized by its edges and corners, always
+it opens at 3/4 of the frame, centered, and can be moved by its title bar and resized by its edges and corners, always
 inside the frame. The menu panel and the status panel (cycle, WKC, position, ESTOP, E-STOP) are separate small
 widgets so they stay above the window. The application keeps running whichever page is showing, so an open
 bus stays open.
@@ -18,8 +18,8 @@ from . import launcher as L
 from . import theme as T
 from . import winframe as W
 
-COMING_SOON = ("work", "analyze", "settings", "help")
-TITLES = {"configure": "Configure", "test": "Test"}
+COMING_SOON = ("work", "settings")
+TITLES = {"configure": "Configure", "test": "Test", "analyze": "Analyze"}
 POLL_MS = 250
 GRIP, CORNER, TITLE_H = 5, 14, 32
 MIN_W, MIN_H = 960, 680
@@ -29,26 +29,30 @@ class FloatingWindow(tk.Frame):
     """A window inside its parent: title bar to move, edges and corners to resize, Fit and Home buttons.
     The application's widgets are built in .body."""
 
-    def __init__(self, parent, bounds, on_home):
+    def __init__(self, parent, bounds, on_home, fit_bounds=None):
         super().__init__(parent, bg=T.EDGE, bd=0, highlightthickness=0)
-        self._bounds = bounds                              # callable: (x0, y0, x1, y1) the window may use
+        self._bounds = bounds                              # callable: (x0, y0, x1, y1) the window may be moved and resized within: the whole frame
+        self._fit_bounds = fit_bounds or bounds            # callable: where the default size and Fit put it: the frame above the status panel's strip
         self.rect = (12, L.BAR_H + 12, 1000, 700)
-        self.fitted = True
+        self.mode = "default"                              # "default": 3/4 of the frame, centered; "fit": fills it; "custom": moved or resized by hand
         self._drag = None
+        self._icons = {}
         self.bar = tk.Frame(self, bg=T.TITLE_BG, height=TITLE_H, bd=0, highlightthickness=0, cursor="fleur")
         self.bar.pack(fill="x", padx=GRIP, pady=(GRIP, 0))
         self.bar.pack_propagate(False)
         self.lbl_title = tk.Label(self.bar, text="", bg=T.TITLE_BG, fg=T.TEXT, font=("TkDefaultFont", 11, "bold"), cursor="fleur")
         self.lbl_title.pack(side="left", padx=10)
-        self._bar_button("Home", on_home)
-        self._bar_button("Fit", self.fit)
+        self.lbl_hint = tk.Label(self.bar, text="", bg=T.TITLE_BG, fg=T.MUTED, font=("TkDefaultFont", 9))
+        self._bar_button("home", on_home, "Home - back to the launch screen")
+        self._bar_button("fit", self.toggle_fit, "Fit to the frame / restore")
+        self.lbl_hint.pack(side="right", padx=(0, 8))
         self.body = tk.Frame(self, bg=T.BG, bd=0, highlightthickness=0)
         self.body.pack(fill="both", expand=True, padx=GRIP, pady=(0, GRIP))
         for w in (self.bar, self.lbl_title):
             w.bind("<ButtonPress-1>", lambda e: self._start("move", e))
             w.bind("<B1-Motion>", self._motion)
             w.bind("<ButtonRelease-1>", self._end)
-            w.bind("<Double-Button-1>", lambda e: self.fit())
+            w.bind("<Double-Button-1>", lambda e: self.toggle_fit())
         specs = {
             "n": dict(relx=0, rely=0, x=CORNER, y=0, relwidth=1, width=-2 * CORNER, height=GRIP),
             "s": dict(relx=0, rely=1, x=CORNER, y=-GRIP, relwidth=1, width=-2 * CORNER, height=GRIP),
@@ -66,12 +70,14 @@ class FloatingWindow(tk.Frame):
             g.bind("<B1-Motion>", self._motion)
             g.bind("<ButtonRelease-1>", self._end)
 
-    def _bar_button(self, text, command):
-        b = tk.Label(self.bar, text=text, bg=T.BTN, fg="#ffffff", padx=12, pady=2, cursor="hand2", font=("TkDefaultFont", 10, "bold"))
-        b.pack(side="right", padx=(0, 6), pady=4)
+    def _bar_button(self, kind, command, hint):
+        """An icon button in the title bar (a house for Home, a square for Fit); its hint shows while the mouse is over it."""
+        self._icons[kind] = ImageTk.PhotoImage(L._icon(kind, 18, (255, 255, 255, 255), 9))
+        b = tk.Label(self.bar, image=self._icons[kind], bg=T.BTN, bd=0, highlightthickness=0, padx=8, pady=4, cursor="hand2")
+        b.pack(side="right", padx=(0, 6), pady=3)
         b.bind("<Button-1>", lambda e: command())
-        b.bind("<Enter>", lambda e: b.configure(bg=T.BTN_HOVER))
-        b.bind("<Leave>", lambda e: b.configure(bg=T.BTN))
+        b.bind("<Enter>", lambda e: (b.configure(bg=T.BTN_HOVER), self.lbl_hint.configure(text=hint)))
+        b.bind("<Leave>", lambda e: (b.configure(bg=T.BTN), self.lbl_hint.configure(text="")))
         return b
 
     def set_title(self, text):
@@ -83,15 +89,29 @@ class FloatingWindow(tk.Frame):
         x, y, w, h = self.rect
         self.place(x=x, y=y, width=w, height=h)
 
+    def default_rect(self):
+        b = self._fit_bounds()
+        return W.clamp_rect(W.centered_rect(b, 0.75), self._bounds(), MIN_W, MIN_H)
+
+    def apply_default(self):
+        """Three quarters of the frame, centered (how a window opens)."""
+        self.mode = "default"
+        self.apply(self.default_rect())
+
     def fit(self):
-        """Fill the frame (the Fit button, a double-click on the title bar, and the window's size at first)."""
-        self.fitted = True
-        b = self._bounds()
-        self.apply(W.clamp_rect(W.fit_rect(b), b, MIN_W, MIN_H))
+        """Fill the frame."""
+        self.mode = "fit"
+        self.apply(W.clamp_rect(W.fit_rect(self._fit_bounds()), self._bounds(), MIN_W, MIN_H))
+
+    def toggle_fit(self):
+        """The Fit button and a double-click on the title bar: fill the frame, or go back to the default size."""
+        self.apply_default() if self.mode == "fit" else self.fit()
 
     def refit(self):
-        """The frame changed size: a fitted window follows it, a moved or resized one just stays inside."""
-        if self.fitted:
+        """The frame changed size: a default window stays 3/4 and centered, a fitted one fills it, a moved or resized one stays inside."""
+        if self.mode == "default":
+            self.apply_default()
+        elif self.mode == "fit":
             self.fit()
         else:
             self.apply(W.clamp_rect(self.rect, self._bounds(), MIN_W, MIN_H))
@@ -107,7 +127,7 @@ class FloatingWindow(tk.Frame):
         dx, dy = e.x_root - x0, e.y_root - y0
         b = self._bounds()
         rect = W.move_rect(r0, dx, dy, b, MIN_W, MIN_H) if kind == "move" else W.resize_rect(r0, kind, dx, dy, b, MIN_W, MIN_H)
-        self.fitted = False
+        self.mode = "custom"
         self.apply(rect)
 
     def _end(self, _e=None):
@@ -120,15 +140,20 @@ class LaunchOverlay:
         self.page = "home"
         self.menu_open = True                        # like QGroundControl, the menu is open when the program starts
         self.window_open = False
+        self.help_open = False
+        self.help_window = None                      # the Help window, made the first time Help is opened
+        self.help_frame = None
+        self.help_header = None                      # the banner and E-STOP row at the top of the Help window
         self.hover = None
         self._base = None                            # the last backdrop picture (PIL)
         self._photo = self._menu_photo = self._status_photo = None
         self._menu_pos = self._status_pos = (0, 0)
         self._snap = None
+        self._conn = ("Disconnected", False, "disconnected")       # what the top bar shows: the state and the button (redrawn when it changes)
         self._pending = None
         self.backdrop = tk.Canvas(app, bg=T.BG, highlightthickness=0, bd=0)
         self._image_item = self.backdrop.create_image(0, 0, anchor="nw")
-        self.window = FloatingWindow(app, self._bounds, self.go_home)
+        self.window = FloatingWindow(app, self._bounds, self.go_home, self._fit_bounds)
         self.body = self.window.body                 # the application's widgets are built in here
         self.menu_lbl = tk.Label(app, bd=0, highlightthickness=0, padx=0, pady=0, bg=T.BG)
         self.status_lbl = tk.Label(app, bd=0, highlightthickness=0, padx=0, pady=0, bg=T.BG)
@@ -153,11 +178,14 @@ class LaunchOverlay:
 
     # ---------------------------------------------------------------- pages
     def show_window(self, page):
-        """Configure or Test: the application window opens, fitted to the frame."""
+        """Configure or Test: the application window opens (3/4 of the frame, centered, unless the operator moved it)."""
         self.page = page
         self.window_open = True
+        self.help_open = False
         self.menu_open = False
         self.window.set_title(TITLES.get(page, "AxonDrive"))
+        if page in TITLES:
+            self.app.set_banner_title(TITLES[page])              # the banner inside the window names it: AxonDrive Configure / Test / Analyze
         self.window.refit()
         self._redraw()
         self.window.body.focus_set()
@@ -166,22 +194,64 @@ class LaunchOverlay:
         """Back to the launch screen; the application keeps running behind it."""
         self.page = "home"
         self.window_open = False
+        self.help_open = False
         self.menu_open = True
         self._redraw()
 
+    def show_help(self, topic=None, query=None):
+        """The Help window: three quarters of the frame, centered, like the application window. topic: a topic id to open at;
+        query: words to search for."""
+        if self.help_window is None:
+            from .gui_help import HelpFrame
+            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)
+            win.set_title("Help")
+            try:
+                from .gui_banner import BannerHeader
+                self.help_header = BannerHeader(win.body, self.app, "Help")                  # the same top as the application window:
+                self.help_header.pack(fill="x", side="top")                                   # logo, "AxonDrive Help", running figure, E-STOP
+            except Exception as e:                                                            # the banner is decoration: Help opens without it
+                self.help_header = None
+                self.app.log("the Help banner could not be built (%s: %s); Help opens without it" % (type(e).__name__, e))
+            try:
+                self.help_frame = HelpFrame(win.body, self.app)
+                self.help_frame.pack(fill="both", expand=True)
+            except Exception:
+                win.destroy()                                                                  # no half-built window is left behind to be reused
+                self.help_header = self.help_frame = None
+                raise
+            self.help_window = win
+            self.help_window.apply_default()
+        self.page = "help"
+        self.help_open = True
+        self.window_open = False
+        self.menu_open = False
+        self.help_window.refit()
+        if topic:
+            self.help_frame.show_topic(topic)
+        if query:
+            self.help_frame.var_q.set(query)
+        self._redraw()
+        self.help_frame.focus_search() if not topic else self.help_frame.txt.focus_set()
+
     def mode_changed(self, mode):
         """The Mode button inside the application: the title and the top bar follow it."""
-        if self.window_open:
+        if self.window_open and self.page != "analyze":
             self.page = "configure" if mode == "developer" else "test"
             self.window.set_title(TITLES[self.page])
+            self.app.set_banner_title(TITLES[self.page])
             self._schedule()
 
     def _select(self, key):
         if key in COMING_SOON:
             self.page = key
             self.window_open = False
+            self.help_open = False
             self.menu_open = False
             self._redraw()
+        elif key == "help":
+            self.app.open_help()
+        elif key == "analyze":
+            self.app.open_monitor()
         elif key == "configure":
             self.app.open_app("developer")
         elif key == "test":
@@ -197,20 +267,27 @@ class LaunchOverlay:
         w, h = self._size()
         if w <= 1 or h <= 1:                         # not mapped yet
             w, h = 1400, 1000
-        return (0, L.BAR_H, w, h)
+        return (0, L.BAR_H, w, h)                    # a window can be moved and resized anywhere in the frame (the status panel is drawn over it)
+
+    def _fit_bounds(self):
+        """Where the default size and Fit put a window: above the strip at the bottom, so the status panel is clear of it."""
+        x0, y0, x1, y1 = self._bounds()
+        return (x0, y0, x1, max(y0 + 300, y1 - L.BOTTOM_H))
 
     def _stack(self):
-        """Backdrop under the window while it is shown, over it while it is hidden; the panels above both."""
-        if self.window_open:
-            tk.Misc.lift(self.backdrop)              # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
-            tk.Misc.lift(self.window)
-        else:
-            tk.Misc.lift(self.window)
-            tk.Misc.lift(self.backdrop)
+        """The windows that are shown sit above the backdrop; the ones that are not sit below it (still laid out, so their widgets
+        keep working); the menu and the status panel are above everything, so the E-STOP and the cycle counts stay visible and clickable
+        whichever window is open."""
+        shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else [])
+        for w in (self.window, self.help_window):
+            if w is not None:
+                tk.Misc.lift(w)                      # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
+        tk.Misc.lift(self.backdrop)
+        for w in shown:
+            tk.Misc.lift(w)
         if self.menu_open:
             tk.Misc.lift(self.menu_lbl)
-        if not self.window_open:
-            tk.Misc.lift(self.status_lbl)
+        tk.Misc.lift(self.status_lbl)                # also with a window open: the E-STOP and the cycle counts are always in view
 
     # ---------------------------------------------------------------- drawing
     def _schedule(self):
@@ -227,7 +304,8 @@ class LaunchOverlay:
             self.app.after(50, self._redraw)
             return
         lit = "logo" if (self.menu_open or self.hover == "logo") else None
-        self._base = L.render(w, h, self.page, False, lit, self.app.simulate)
+        self._conn = self._conn_state()
+        self._base = L.render(w, h, self.page, False, "conn" if self.hover == "conn" else lit, self.app.simulate, conn=self._conn)
         self._photo = ImageTk.PhotoImage(self._base)
         self.backdrop.itemconfigure(self._image_item, image=self._photo)
         self._draw_menu()
@@ -247,8 +325,9 @@ class LaunchOverlay:
         tk.Misc.lift(self.menu_lbl)
 
     def _draw_status(self):
-        """The bottom-right panel; shown on the launch pages only (the application window has its own status row)."""
-        if self.window_open or self._base is None:
+        """The bottom-right panel: the bus state, cycle counts, position and the E-STOP. It is always shown, also while the Configure,
+        Test, Analyze or Help window is open (the windows keep clear of its strip)."""
+        if self._base is None:
             self.status_lbl.place_forget()
             return
         w, h = self._size()
@@ -260,9 +339,15 @@ class LaunchOverlay:
         self.status_lbl.place(x=pos[0], y=pos[1])
         tk.Misc.lift(self.status_lbl)
 
+    def _conn_state(self):
+        snap = self.app.status_snapshot()
+        return (snap.get("conn_text", "Disconnected"), bool(snap.get("connected")), snap.get("conn_state") or ("connected" if snap.get("connected") else "disconnected"))
+
     def _poll(self):
         try:
-            if not self.window_open and self.app.status_snapshot() != self._snap:
+            if self._conn_state() != self._conn:                 # Connected / Disconnected changed: the top bar needs redrawing
+                self._schedule()
+            elif self.app.status_snapshot() != self._snap:           # the cycle counts keep moving while a window is open
                 self._draw_status()
         finally:
             self.app.after(POLL_MS, self._poll)
@@ -272,7 +357,7 @@ class LaunchOverlay:
         if name == self.hover:
             return
         old, self.hover = self.hover, name
-        if "logo" in (old, name):
+        if "logo" in (old, name) or "conn" in (old, name):
             self._schedule()
             return
         if (old or "").startswith("tile:") or (name or "").startswith("tile:"):
@@ -280,15 +365,23 @@ class LaunchOverlay:
         if "estop" in (old, name):
             self._draw_status()
 
+    def _bd_hit(self, e):
+        w, h = self._size()
+        return L.hit_test(e.x, e.y, False, w, h)
+
     def _bd_motion(self, e):
-        name = "logo" if L.hit_test(e.x, e.y, False) == "logo" else None
+        hit = self._bd_hit(e)
+        name = hit if hit in ("logo", "conn") else None
         self.backdrop.configure(cursor="hand2" if name else "")
         self._set_hover(name)
 
     def _bd_click(self, e):
-        if L.hit_test(e.x, e.y, False) == "logo":
+        hit = self._bd_hit(e)
+        if hit == "logo":
             self.menu_open = not self.menu_open
             self._redraw()
+        elif hit == "conn":                          # the Connect / Disconnect button next to the connection state
+            self.app.toggle_connection()
         elif self.menu_open:                         # a click outside the panel closes it
             self.menu_open = False
             self._redraw()
@@ -328,7 +421,7 @@ class LaunchOverlay:
             self._schedule()
 
     def _on_escape(self, _e=None):
-        if self.window_open:
+        if self.window_open or self.help_open:
             return
         if self.menu_open:
             self.menu_open = False
@@ -340,4 +433,6 @@ class LaunchOverlay:
         if e.widget is not self.app:
             return
         self.window.refit()
+        if self.help_window is not None:
+            self.help_window.refit()
         self._schedule()
