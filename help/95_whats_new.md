@@ -28,6 +28,7 @@
 | 0.8.19 | after a connect the **Robots page opens by itself** and identifies the robot from the motors found; when exactly one saved configuration fits it is loaded and the motors are selected with no further step; the **motor names and the system configuration controls moved from Connection to Robots**; **Load file ...** and **Browse ...** load any system configuration file; the top bar's state and button are documented with a picture |
 | 0.8.20 | **Configure opens on the Robots page**; the **simulator window draws every simulated motor** (two linear and one rotary for the arm), not just the active one; a test's own **system step** no longer jumps to the Robots page and, with no configuration named, identifies the robot from the motors found |
 | 0.8.21 | **Settings** window (default mode, units, color theme) - they are settings, not parameters, so the Application group is gone from the Parameter Manager; a real **light theme** (palette, launch screen, banner); **changed parameters are visible**: summary line, sidebar badge, Changes window and journal file, and a diff before a configuration is loaded |
+| 0.8.22 | **AxonFleet link** (`fleetlink.py`): AxonDrive announces itself on the LAN, answers the fleet's Scan and Import, receives configurations the fleet pushes (into systems/, nothing loads by itself) and reports live activity every 5 s; switched off with `AXONDRIVE_NO_FLEET=1`; the simulator announces as sim-<hostname> |
 
 ## 2. Testing this version
 
@@ -37,7 +38,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.21 and the menu footer reads v0.8.21.
+- [ ] The window title reads AxonDrive 0.8.22 and the menu footer reads v0.8.22.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.
@@ -68,6 +69,13 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 - [ ] With a motor selected and a window open, the **cycles** number keeps counting up and wkc miss stays at 0. (On the bench the same numbers are also in the window's own banner.)
 - [ ] Click the panel's **E-STOP** with the Configure window open: the drives are disabled and the ESTOP line changes, as it does from the launch page.
 - [ ] Press the window's **Fit** icon: the window fills the frame down to the panel's strip and does not cover the panel. Drag the bottom edge down: the window grows to the bottom of the frame and the panel is drawn over its corner, still in view. Make the main window smaller: the panel is still in view.
+
+### The AxonFleet link
+
+- [ ] Start AxonDrive (`--sim`): the Status Log says "fleet link: announcing as sim-<hostname> on the LAN (UDP 8471), endpoint on port 8472". With AxonFleet's page open on the same network, Robots, **Scan**: the bench is listed as new with its configuration and motor count. **Import new robots**: it appears in the fleet with the configuration as a development version, and AxonDrive's log says "imported into the fleet at ...". A `fleet.json` now sits next to `axondrive_settings.json`.
+- [ ] The fleet's Dashboard shows the bench live: cycles moving, enabled drives, E-STOP state, the last test's verdict after you run one.
+- [ ] In the fleet, deploy a version to the bench: AxonDrive's log says "the fleet sent arm_rcm.json"; the Robots page's status line says so too; the file is in systems/, and nothing was loaded by itself. Load file ... loads it.
+- [ ] `AXONDRIVE_NO_FLEET=1 python run_axondrive.py --sim`: no announcing, nothing else changes.
 
 ### Settings, the light theme and visible changes
 

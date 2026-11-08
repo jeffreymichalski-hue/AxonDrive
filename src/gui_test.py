@@ -1,6 +1,7 @@
 """Test page, saved-move library, move editor, move calculator and test builder for AxonDrive.
 Built as mix-in methods on the AxonGui class so gui.py stays readable."""
 import math
+import os
 import threading
 import time
 import tkinter as tk
@@ -219,6 +220,7 @@ class TestPagesMixin:
         if not t:
             return
         self._hide_result_screen()
+        self._fleet_last_test, self._fleet_last_result = t.test_id, str(eng.outcome or "")        # for the fleet's live activity and alerts
         bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
         w = tk.Toplevel(self, bg=bg); w.title("%s - Result" % t.test_id); w.transient(self)
         w.geometry("1100x640+%d+%d" % (self.winfo_rootx() + 120, self.winfo_rooty() + 160))
@@ -1045,10 +1047,17 @@ class TestPagesMixin:
             try:
                 cfg = params.get("config") or ""
                 if cfg:
-                    import os
                     from .syscfg import SYSCFG_DIR
                     if not self._try_load_syscfg(os.path.join(SYSCFG_DIR, cfg), quiet=True):
                         finish(False, "system configuration %s was not accepted (see the log)" % cfg); return
+                elif not (self.syscfg.path and os.path.exists(self.syscfg.path)):
+                    # no configuration named and none loaded: identify the robot from the motors found, as the Robots page does; exactly one
+                    # saved configuration that fits is loaded (several, or none: the discovery defaults stay, as before)
+                    from . import robots as _R
+                    hits = _R.matching_configs([(m.type, m.part) for m in self.syscfg.motors])
+                    if len(hits) == 1 and self._try_load_syscfg(hits[0].path, quiet=True):
+                        cfg = hits[0].file
+                        self.log("system step: identified the robot, loaded %s" % cfg)
                 for i, r in enumerate(self.select_rows):          # every Axon ticked
                     r["on"] = bool(r["slave"].is_axon)
                     try:
@@ -1076,7 +1085,7 @@ class TestPagesMixin:
                         self.if_vars[n].set(True)
                 if self.motors and all(mo["master"].running for mo in self.motors) and not params.get("reconnect"):
                     stage_select(); return                      # already connected and selected: just (re)load the configuration
-                self._open()
+                self._open(auto=False)                          # this step loads the configuration and selects the motors itself: no jump to the Robots page
                 if not self.buses:
                     finish(False, "no interface is ticked on the Connection page; tick them or give params.interfaces"); return
                 poll_connect(time.monotonic())

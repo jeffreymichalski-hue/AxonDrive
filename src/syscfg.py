@@ -189,6 +189,14 @@ class SystemConfig:
         return None
 
     # ---- file ----
+    def to_dict(self) -> dict:
+        """The configuration as it is written to its file (the form AxonFleet versions and hashes)."""
+        data = {"version": 1}
+        if self.robot:
+            data["robot"] = self.robot
+        data.update({"motors": [asdict(m) for m in self.motors], "couplings": self.couplings})
+        return data
+
     def save(self, path: Optional[str] = None):
         for m in self.motors:
             m.ensure_gains()                                  # the file always carries every motor's mode-5 gains
@@ -200,10 +208,7 @@ class SystemConfig:
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
-        data = {"version": 1}
-        if self.robot:
-            data["robot"] = self.robot
-        data.update({"motors": [asdict(m) for m in self.motors], "couplings": self.couplings})
+        data = self.to_dict()
         tmp = p + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f, indent=2)

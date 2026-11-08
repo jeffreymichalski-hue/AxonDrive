@@ -78,3 +78,8 @@ The photos are in `images/robots/`: `torso_arm.png`, `a2_biped.png`, `a2_5_wheel
 ## 9. Adding or renaming a robot type
 
 Robot types are listed in `src/robots.py` (`ROBOTS`): the id, the name, the category, a one-line summary and the label drawn in the picture. To add one, add a line there and a picture if you have one. To rename one change its name, not its id. Run `python simulation/test_robots.py` afterwards.
+
+
+## The fleet
+
+AxonDrive announces itself on the local network every few seconds (id, type, the configuration loaded, a hash of it), so AxonFleet's **Scan** finds it and **Import new robots** adds it to the fleet without anyone typing an id or copying a key: the fleet hands the key to AxonDrive, which keeps it in `fleet.json` next to its settings. From then on AxonDrive reports what it is doing every 5 s (cycles, enabled drives, E-STOP, link, tests) and the fleet can send it a configuration, which lands in `systems/` and is announced in the Status Log and on this page; load it with **Load file ...**. Nothing is loaded or moved by the fleet itself. `AXONDRIVE_NO_FLEET=1` switches the link off; delete `fleet.json` to re-import.

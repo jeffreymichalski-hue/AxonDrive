@@ -198,6 +198,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.journal = _P.ChangeJournal(os.path.join(os.path.dirname(_settings_path()), "changelog", "param_changes.jsonl"))
         self.journal.load(300)                  # the earlier sessions' changes, for the Changes window
         self._init_test_support()
+        self.fleet = None                       # the AxonFleet link (started after the window is built; off with AXONDRIVE_NO_FLEET=1)
         self.launch = None
         self.host = self                          # where the application's widgets are built
         if launcher:
@@ -3280,6 +3281,49 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self._redraw_chart()
 
     # ---------------------------------------------------------------- launch screen hooks
+    def start_fleet_link(self):
+        """Announce this AxonDrive on the LAN and answer the fleet (fleetlink.py). Never stops the application from starting."""
+        if os.environ.get("AXONDRIVE_NO_FLEET"):
+            return
+        try:
+            from .fleetlink import FleetLink
+            from .motion import settings_path
+            self.fleet = FleetLink(self, settings_path(), simulate=bool(getattr(self, "simulate", False)))
+            self.fleet.start()
+        except Exception as e:
+            self.fleet = None
+            self.log("fleet link not started (%s: %s)" % (type(e).__name__, e))
+
+    def fleet_activity(self):
+        """What this AxonDrive is doing now, for the fleet's live dashboard and alerts (small, plain values only)."""
+        from . import axon_defs as D
+        masters = [mo["master"] for mo in getattr(self, "motors", [])]
+        m = self.master_ if self.master_ is not None else (masters[0] if masters else None)
+        act = {"connected": bool(getattr(self, "motors", [])), "motors": len(masters), "mode": getattr(self, "app_mode", ""), "simulator": bool(getattr(self, "simulate", False)),
+               "config": os.path.basename(getattr(self.syscfg, "path", "") or ""), "unsaved": bool(getattr(self.syscfg, "dirty", False))}
+        if m is not None and getattr(m, "running", False):
+            sw = int(getattr(m, "status_word", 0))
+            t = getattr(m, "telemetry", {}) or {}
+            act.update({"cycles": int(getattr(m, "cycles", 0)), "wkc_miss": int(getattr(m, "wkc_misses", 0)), "enabled": sum(1 for x in masters if x.running and (x.status_word & D.SW_OPERATION_ENABLED)),
+                        "estop": bool(int(t.get("diag__status_0__x", 0)) & D.STATUS0_HARDWARE_STO_BIT), "link_lost": getattr(m, "link_lost_at", None) is not None,
+                        "faults": str(t.get("fault_flags", "") or "")})
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            act["test_running"] = bool(getattr(eng, "running", False))
+        act["last_test"] = str(getattr(self, "_fleet_last_test", "") or "")
+        act["last_result"] = str(getattr(self, "_fleet_last_result", "") or "")
+        return act
+
+    def fleet_config_arrived(self, name, path):
+        """The fleet sent a configuration: tell the operator; nothing is loaded by itself while motors may be running."""
+        self.log("AxonFleet delivered %s - open Robots, Load file ... to use it" % name)
+        rf = getattr(self, "robots_frame", None)
+        if rf is not None:
+            try:
+                rf._status("AxonFleet delivered %s. Load file ... to use it." % name, "warn")
+            except Exception:
+                pass
+
     def open_settings(self):
         """The Settings window (the launch menu's Settings item): default mode, units, color theme. Not parameters: see appsettings.py."""
         try:
@@ -3484,6 +3528,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _on_close(self):
         self.closing = True
+        if getattr(self, "fleet", None) is not None:
+            try:
+                self.fleet.stop()
+            except Exception:
+                pass
         self._close_sim_window()
         self.deenergize("application closing")
         try:
@@ -3557,6 +3606,7 @@ def main(argv=None):
     --direct leaves the launch screen out."""
     argv = sys.argv[1:] if argv is None else argv
     app = AxonGui(simulate="--sim" in argv, launcher="--direct" not in argv)
+    app.after(500, app.start_fleet_link)
     import signal
     signal.signal(signal.SIGINT, lambda *a: app.after(0, app._on_close))      # Ctrl-C in the terminal
     signal.signal(signal.SIGTERM, lambda *a: app.after(0, app._on_close))
