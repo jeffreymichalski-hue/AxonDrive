@@ -65,7 +65,12 @@ class FleetLink:
         self.port = endpoint_port
         self._stop = threading.Event()
         self.last_report = None
-        self.pushed = []                                     # (name, path) of configurations the fleet sent, newest last
+        self.recorder = None
+        self.pushed = []
+        self.session = time.strftime("%Y%m%d_%H%M%S") + "_" + socket.gethostname().split(".")[0]      # the id of this AxonDrive session
+        self._log_lines = []                                 # status log lines not yet sent
+        self._log_lock = threading.Lock()
+        self.results_sent = 0                                     # (name, path) of configurations the fleet sent, newest last
 
     # ---------------------------------------------------------------- what I run
     def system(self):
@@ -135,11 +140,127 @@ class FleetLink:
             act = self.app.fleet_activity()
         except Exception:
             act = {}
-        body = {"robot": self.robot_id, "key": key, "version": self.file.get("assigned_version"), "hash": i["hash"], "drift": [], "status": "ok", "activity": act}
+        body = {"robot": self.robot_id, "key": key, "version": self.file.get("assigned_version"), "hash": i["hash"], "drift": [], "status": "ok", "activity": act,
+                "session": self.session, "log": self._take_log()}
         req = urllib.request.Request(url.rstrip("/") + "/api/robot/report", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=10) as r:
             self.last_report = json.loads(r.read().decode())
         return self.last_report
+
+    def note_log(self, line):
+        """Every Status Log line, queued for the fleet (sent with the next report, in batches)."""
+        with self._log_lock:
+            self._log_lines.append(line)
+            del self._log_lines[:-500]
+
+    def _take_log(self):
+        with self._log_lock:
+            lines, self._log_lines = self._log_lines, []
+        return lines
+
+    def _post(self, path, body, timeout=20):
+        url = self.file.get("fleet_url")
+        req = urllib.request.Request(url.rstrip("/") + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+
+    def start_session_recording(self, eng, masters):
+        """Called when a test starts: record every motor for the whole test."""
+        stem = os.path.splitext(getattr(eng, "csv_path", "") or "")[0]
+        if not stem:
+            return None
+        try:
+            for m in masters:
+                m.label = getattr(m, "label", None) or "node%d" % getattr(m, "node", 0)
+            rec = SessionRecorder(masters, stem)
+            rec.start()
+            self.recorder = rec
+            self._log("fleet link: recording %d motor(s) for the test (%s_monitor_*.csv)" % (len(masters), os.path.basename(stem)))
+            return rec
+        except Exception as e:
+            self._log("fleet link: the session recording could not start (%s)" % e)
+            return None
+
+    def finish_session_recording(self):
+        """Called when the test ends: stop the recording and analyze it. Returns (files, analysis) or (None, None)."""
+        rec = getattr(self, "recorder", None)
+        self.recorder = None
+        if rec is None:
+            return None, None
+        files = rec.stop()
+        analysis = analyze_session(files)
+        try:
+            with open(rec.stem + "_analysis.json", "w", encoding="utf-8") as fh:
+                json.dump({"files": files, "analysis": analysis, "started": rec.started, "recorded_s": time.time() - rec.started}, fh, indent=1)
+            from . import analysis as AN
+            for lab, a in analysis.items():
+                if "signals" in a:
+                    self._log("analysis %s: %s" % (lab, "; ".join(AN.summary_lines(a))))
+        except Exception as e:
+            self._log("fleet link: the analysis was not written (%s)" % e)
+        return files, analysis
+
+    def send_test_result(self, eng, masters):
+        """A finished test: its report (steps, verdict) and the Monitor's recording of every motor over the test, decimated to 50 Hz, to the fleet.
+        Returns what the fleet answered, or None without a key. Never raises."""
+        if not (self.file.get("fleet_url") and self.file.get("key")):
+            return None
+        try:
+            t = eng.test
+            report = None
+            jp = os.path.splitext(eng.csv_path)[0] + ".json" if getattr(eng, "csv_path", "") else ""
+            if jp and os.path.exists(jp):
+                report = json.load(open(jp, encoding="utf-8"))
+            if report is None:
+                report = {"test_id": t.test_id, "name": t.name, "outcome": eng.outcome, "started": eng.started_str,
+                          "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail} for r in eng.results]}
+            files, analysis = self.finish_session_recording()
+            monitor = {}
+            if files:                                            # the whole test, decimated to 50 Hz for the fleet; the full file stays on disk
+                from . import analysis as AN
+                for lab, f in files.items():
+                    try:
+                        t_, cols = AN.read_csv(f["path"], every=8)
+                        keys = sorted(cols)
+                        monitor[lab] = "\n".join(["t_s," + ",".join(keys)] + ["%.4f," % t_[i] + ",".join("%.6g" % cols[k][i] for k in keys) for i in range(len(t_))])
+                    except Exception:
+                        continue
+            else:
+                for m in masters:
+                    try:
+                        monitor[getattr(m, "label", None) or "node%d" % getattr(m, "node", 0)] = self._history_csv(m, every=8)
+                    except Exception:
+                        continue
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            rel = lambda p: os.path.relpath(p, root) if p else ""
+            stem = os.path.splitext(getattr(eng, "csv_path", "") or "")[0]
+            body = {"robot": self.robot_id, "key": self.file.get("key"), "session": self.session, "report": report, "monitor": monitor,
+                    "report_file": os.path.basename(getattr(eng, "csv_path", "") or ""), "analysis": analysis or {},
+                    "files": {"root": root, "report_csv": rel(stem + ".csv") if stem else "", "report_json": rel(stem + ".json") if stem else "",
+                              "report_txt": rel(stem + ".txt") if stem and os.path.exists(stem + ".txt") else "", "analysis": rel(stem + "_analysis.json") if files else "",
+                              "monitor": {lab: rel(f["path"]) for lab, f in (files or {}).items()}}}
+            out = self._post("/api/robot/test_result", body, timeout=60)
+            self.results_sent += 1
+            self._log("fleet link: test result %s %s sent to the fleet (%d recording(s), analysis %s)" % (report.get("test_id"), report.get("outcome"), len(monitor), "included" if analysis else "none"))
+            return out
+        except Exception as e:
+            self._log("fleet link: the test result was not sent (%s)" % e)
+            return None
+
+    @staticmethod
+    def _history_csv(m, every=8):
+        """The master's 400 Hz history as CSV text, one row in `every` (8: 50 Hz), relative time."""
+        with m.lock:
+            ts = list(m.hist_t)
+            keys = sorted(m.hist.keys())
+            cols = {k: list(m.hist[k]) for k in keys}
+        if not ts:
+            return ""
+        t0 = ts[0]
+        lines = ["t_s," + ",".join(keys)]
+        for i in range(0, len(ts), every):
+            lines.append("%.4f," % (ts[i] - t0) + ",".join(("%.6g" % cols[k][i]) if i < len(cols[k]) else "" for k in keys))
+        return "\n".join(lines)
 
     def _report_loop(self):
         while not self._stop.wait(REPORT_S):
@@ -181,6 +302,91 @@ class FleetLink:
         except Exception:
             pass
         return True, {"path": path, "hash": self.file.data["assigned_hash"]}
+
+
+class SessionRecorder:
+    """Records every motor's 400 Hz history to a CSV for the whole of a test, however long: a thread drains each master's ring every second,
+    from the moment the test starts to the moment it ends. Files: reports/<test stem>_monitor_<motor>.csv, next to the test's report."""
+    def __init__(self, masters, stem, drive_of=None):
+        self.masters = list(masters)
+        self.stem = stem
+        self.drive_of = drive_of or (lambda m: getattr(m, "motor_type", "rotary"))
+        self.paths = {}
+        self._stop = threading.Event()
+        self._thread = None
+        self.started = time.time()
+
+    def _label(self, m):
+        return (getattr(m, "label", None) or "node%d" % getattr(m, "node", 0)).replace(" ", "_")
+
+    def start(self):
+        os.makedirs(os.path.dirname(self.stem) or ".", exist_ok=True)
+        self._state = {}
+        for m in self.masters:
+            lab = self._label(m)
+            path = "%s_monitor_%s.csv" % (self.stem, lab)
+            with m.lock:
+                keys = sorted(m.hist.keys())
+                last_t = m.hist_t[-1] if m.hist_t else None
+            fh = open(path, "w", encoding="utf-8")
+            fh.write("t_s," + ",".join(keys) + "\n")
+            self._state[lab] = {"m": m, "keys": keys, "last_t": last_t, "fh": fh, "t0": None, "rows": 0}
+            self.paths[lab] = path
+        self._thread = threading.Thread(target=self._loop, daemon=True); self._thread.start()
+
+    def _drain(self):
+        for lab, st in self._state.items():
+            m = st["m"]
+            with m.lock:
+                ts = list(m.hist_t)
+                cols = {k: list(m.hist[k]) for k in st["keys"] if k in m.hist}
+            start = 0
+            if st["last_t"] is not None:
+                while start < len(ts) and ts[start] <= st["last_t"]:
+                    start += 1
+            if start >= len(ts):
+                continue
+            if st["t0"] is None:
+                st["t0"] = ts[start]
+            n = len(ts)
+            lines = []
+            for i in range(start, n):
+                lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"]))
+            st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
+
+    def _loop(self):
+        while not self._stop.wait(1.0):
+            try:
+                self._drain()
+            except Exception:
+                pass
+
+    def stop(self):
+        """Stop, drain the last second, close the files. Returns {motor label: {"path", "rows"}}."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        try:
+            self._drain()
+        except Exception:
+            pass
+        out = {}
+        for lab, st in self._state.items():
+            st["fh"].close()
+            out[lab] = {"path": self.paths[lab], "rows": st["rows"], "drive": self.drive_of(st["m"])}
+        return out
+
+
+def analyze_session(files):
+    """{motor: analysis dict} for the recorder's files (analysis.py), and the JSON written next to them."""
+    from . import analysis as AN
+    out = {}
+    for lab, f in files.items():
+        try:
+            out[lab] = AN.analyze_file(f["path"], f.get("drive", "rotary"))
+        except Exception as e:
+            out[lab] = {"error": str(e)}
+    return out
 
 
 def _version():

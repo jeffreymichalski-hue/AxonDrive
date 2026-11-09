@@ -67,6 +67,43 @@ def test_beacon_endpoint_key_and_push():
     link.stop()
 
 
+def test_log_lines_and_test_results_go_to_the_fleet():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    got = []
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode()); got.append((self.path, body))
+            d = b'{"ok": true, "sync": "in_sync"}'; self.send_response(200); self.send_header("Content-Length", str(len(d))); self.end_headers(); self.wfile.write(d)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tmp = tempfile.mkdtemp(); a = app(tmp)
+    link = FL.FleetLink(a, os.path.join(tmp, "axondrive_settings.json"), endpoint_port=0, beacon_target="127.0.0.1", beacon_port=1)
+    a.fleet_activity = lambda: {"cycles": 5, "estop": False}
+    assert link.report_once() is None                                                      # no key: nothing sent
+    link.accept_key("k", "http://127.0.0.1:%d" % srv.server_address[1], "ARM-1")
+    link.note_log("10:00:00  something happened"); link.note_log("10:00:01  and again")
+    link.report_once()
+    path, body = got[-1]
+    assert path == "/api/robot/report" and body["activity"]["cycles"] == 5 and body["log"] == ["10:00:00  something happened", "10:00:01  and again"] and body["session"] == link.session
+    link.report_once(); assert got[-1][1]["log"] == []                                       # sent once
+    # a finished test: the report JSON and every motor's recording, decimated
+    from collections import deque
+    import threading as th
+    class M:
+        lock = th.RLock(); label = "ML_001"; node = 1
+        hist_t = deque([i / 400.0 for i in range(800)]); hist = {"pos": deque([float(i) for i in range(800)]), "vel": deque([0.5] * 800)}
+    rp = os.path.join(tmp, "reports", "t_R001_x"); os.makedirs(os.path.dirname(rp))
+    json.dump({"test_id": "t_R001", "name": "n", "outcome": "PASS", "started": "2026-11-09 10:00:00", "duration_s": 3.0, "steps": [{"index": 0, "label": "l", "status": "pass", "detail": "d"}]}, open(rp + ".json", "w"))
+    eng = types.SimpleNamespace(csv_path=rp + ".csv", outcome="PASS", started_str="x", results=[], test=types.SimpleNamespace(test_id="t_R001", name="n"))
+    out = link.send_test_result(eng, [M()])
+    path, body = got[-1]
+    assert path == "/api/robot/test_result" and body["report"]["outcome"] == "PASS" and body["report_file"] == "t_R001_x.csv" and body["session"] == link.session
+    lines = body["monitor"]["ML_001"].split("\n"); assert lines[0] == "t_s,pos,vel" and len(lines) == 101 and lines[1].startswith("0.0000,0,0.5") and lines[2].startswith("0.0200,8,")
+    assert link.results_sent == 1 and any("sent to the fleet" in m for m in a.logs)
+    srv.shutdown()
+
+
 def test_disabled_link_does_nothing_and_app_wiring_is_in_source():
     tmp = tempfile.mkdtemp(); a = app(tmp)
     link = FL.FleetLink(a, os.path.join(tmp, "s.json"), enabled=False); link.start(); assert link.server is None and not a.logs

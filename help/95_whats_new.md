@@ -29,6 +29,8 @@
 | 0.8.20 | **Configure opens on the Robots page**; the **simulator window draws every simulated motor** (two linear and one rotary for the arm), not just the active one; a test's own **system step** no longer jumps to the Robots page and, with no configuration named, identifies the robot from the motors found |
 | 0.8.21 | **Settings** window (default mode, units, color theme) - they are settings, not parameters, so the Application group is gone from the Parameter Manager; a real **light theme** (palette, launch screen, banner); **changed parameters are visible**: summary line, sidebar badge, Changes window and journal file, and a diff before a configuration is loaded |
 | 0.8.22 | **AxonFleet link** (`fleetlink.py`): AxonDrive announces itself on the LAN, answers the fleet's Scan and Import, receives configurations the fleet pushes (into systems/, nothing loads by itself) and reports live activity every 5 s; switched off with `AXONDRIVE_NO_FLEET=1`; the simulator announces as sim-<hostname> |
+| 0.8.23 | the fleet link also sends every **Status Log** line (the fleet keeps a searchable log of every session) and, when a test ends, its **report and the Monitor's recording** of every motor (50 Hz) to the fleet's test repository |
+| 0.8.24 | **Session recording and analysis**: every motor is recorded for the whole of a test (`reports/<test>_monitor_<motor>.csv`, 400 Hz, however long the test) and analyzed when it ends (`<test>_analysis.json`: per-signal statistics and the tracking error); recording, analysis and files go to the fleet. **Monitor's signal picker rebuilt**: plain names with units, grouped Motion / Electrical / Control / Status with subgroups, presets, rotary-only signals hidden for a linear drive and the other way round; hover a name for the raw field |
 
 ## 2. Testing this version
 
@@ -38,7 +40,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.22 and the menu footer reads v0.8.22.
+- [ ] The window title reads AxonDrive 0.8.24 and the menu footer reads v0.8.24.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.
@@ -70,11 +72,19 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 - [ ] Click the panel's **E-STOP** with the Configure window open: the drives are disabled and the ESTOP line changes, as it does from the launch page.
 - [ ] Press the window's **Fit** icon: the window fills the frame down to the panel's strip and does not cover the panel. Drag the bottom edge down: the window grows to the bottom of the frame and the panel is drawn over its corner, still in view. Make the main window smaller: the panel is still in view.
 
+### Session recording, analysis and the signal picker
+
+- [ ] Monitor, **Signals to plot**: four boxes (Motion, Electrical, Control, Status) with subgroups; names read "Output position  [rad]", "Motor current (q)  [A]", "Stiffness Kp  [N m/rad]"; hovering a name shows the raw field. Press **Motion**: position, commanded position and velocity are ticked and plotted. With a linear motor active the units read m, m/s, N and the encoder (A1339) signals are gone; with a rotary one they are back.
+- [ ] Run `t_R001`. The Status Log says "recording 3 motor(s) for the test"; when it ends, "analysis ML_001: ... tracking error: max ... rms ..." for each motor, and `reports/` holds `<test>_monitor_ML_001.csv` (and _002, _003) with the whole test, plus `<test>_analysis.json`.
+- [ ] A test longer than two minutes (run `t_R001` twice back to back, or a longer one): the recording covers all of it, not the last 120 s.
+- [ ] In the fleet, **Tests**, open the result: an Analysis section per motor (tracking error, then statistics by group), "Files on this machine" links that open the report text and the recordings, and the signal plot with plain names.
+
 ### The AxonFleet link
 
 - [ ] Start AxonDrive (`--sim`): the Status Log says "fleet link: announcing as sim-<hostname> on the LAN (UDP 8471), endpoint on port 8472". With AxonFleet's page open on the same network, Robots, **Scan**: the bench is listed as new with its configuration and motor count. **Import new robots**: it appears in the fleet with the configuration as a development version, and AxonDrive's log says "imported into the fleet at ...". A `fleet.json` now sits next to `axondrive_settings.json`.
 - [ ] The fleet's Dashboard shows the bench live: cycles moving, enabled drives, E-STOP state, the last test's verdict after you run one.
 - [ ] In the fleet, deploy a version to the bench: AxonDrive's log says "the fleet sent arm_rcm.json"; the Robots page's status line says so too; the file is in systems/, and nothing was loaded by itself. Load file ... loads it.
+- [ ] Run `t_R001` on the imported bench: the Status Log ends with "fleet link: test result t_R001 PASS sent to the fleet (3 monitor file(s))"; in the fleet, **Tests** lists it newest first, opens to the steps, and plots the recorded signals of each motor. **Logs** shows this session's Status Log lines, searchable.
 - [ ] `AXONDRIVE_NO_FLEET=1 python run_axondrive.py --sim`: no announcing, nothing else changes.
 
 ### Settings, the light theme and visible changes

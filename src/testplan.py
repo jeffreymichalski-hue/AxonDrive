@@ -215,6 +215,11 @@ class TestEngine:
             if s.op == "sync":
                 self._barriers.setdefault(s.params.get("label", ""), {"expected": set(), "arrived": {}})["expected"].add(s.node)
         self.abort.clear()
+        stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), test.test_id, _safe(test.name))
+        if dut_serial:
+            stem += "-SN" + _safe(dut_serial)
+        self.csv_path = os.path.join(results_dir(), stem + ".csv")           # the report's name is fixed when the test starts (the session recording uses it)
+        self.result_path = ""
         self.running = True
         self.outcome = "running"
         self.thread = threading.Thread(target=self._run, name="test-engine", daemon=True)
@@ -544,9 +549,7 @@ class TestEngine:
         return False, "sync '%s': node(s) %s did not arrive within %.1f s" % (label, ", ".join(str(n) for n in missing), timeout)
 
     def _write_result(self, t: Test, t0: float):
-        stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))
-        if self.dut_serial:
-            stem += "-SN" + _safe(self.dut_serial)
+        stem = os.path.splitext(os.path.basename(self.csv_path))[0] if self.csv_path else "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))
         path = os.path.join(results_dir(), stem + ".json")
         # CSV report: header block then one row per step
         self.csv_path = os.path.join(results_dir(), stem + ".csv")

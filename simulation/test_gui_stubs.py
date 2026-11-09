@@ -926,22 +926,37 @@ def test_test_page_and_monitor_search():
         app.tests_before = dict(app.tests)
         app.var_test_q.set("x"); app.var_test_q.set("")
         assert app.tests == app.tests_before                                  # typing does not reload the files
-        # Monitor: the signal panel
-        keys = ["Sensing__Joint__Pos__value_ro", "Sensing__Joint__Vel__value_ro", "Status__Fault"]
+        # Monitor: the signal panel, by category and group with plain names
+        keys = ["actuator__position__fxp_rad", "actuator__velocity__fxp_radps", "diag__faults_0__x", "A1339_angle", "cmd:cmd__actuator__position__rad"]
         app._sync_signal_menu(keys)
-        app.plot_vars["Status__Fault"].set(True)
+        app.plot_vars["diag__faults_0__x"].set(True)
+        def checks():
+            out = []
+            def walk(w):
+                for k in getattr(w, "kids", []):
+                    if "variable" in getattr(k, "opts", {}) and "text" in k.opts:          # the checkbuttons
+                        out.append(k.opts["text"])
+                    walk(k)
+            walk(app.signal_inner); return out
         app._toggle_signal_panel()
-        assert app.signal_panel is not None and len(app.signal_inner.kids) == 3 and app.lbl_signal_count.opts["text"] == "3 signals"
-        app.var_signal_q.set("pos")
-        assert [k.opts["text"] for k in app.signal_inner.kids] == ["Sensing__Joint__Pos__value_ro"] and app.lbl_signal_count.opts["text"] == "1 of 3 signals"
-        app.var_signal_q.set("joint")
-        assert len(app.signal_inner.kids) == 2
+        assert app.signal_panel is not None and app.lbl_signal_count.opts["text"] == "5 signals for this rotary drive"
+        texts = checks()
+        assert "Output position  [rad]" in texts and "Commanded position  [rad]" in texts and "Faults" in texts and "Encoder angle (A1339)  [deg]" in texts and len(texts) == 5
+        app.var_signal_q.set("position")
+        assert sorted(checks()) == ["Commanded position  [rad]", "Output position  [rad]"] and app.lbl_signal_count.opts["text"] == "2 of 5 signals"
         app.var_signal_q.set("zzzz")
-        assert [k.opts["text"] for k in app.signal_inner.kids] == ["No signals match."] and app.lbl_signal_count.opts["text"] == "0 of 3 signals"
-        assert app.plot_vars["Status__Fault"].get() is True                    # the tick of a hidden signal is kept
-        app.var_signal_q.set(""); assert len(app.signal_inner.kids) == 3
-        app._sync_signal_menu(keys + ["Extra__Signal"])                       # a new signal appears while the panel is open
-        assert len(app.signal_inner.kids) == 4
+        assert checks() == [] and app.lbl_signal_count.opts["text"] == "0 of 5 signals"
+        assert app.plot_vars["diag__faults_0__x"].get() is True                 # the tick of a hidden signal is kept
+        app.var_signal_q.set(""); assert len(checks()) == 5
+        app._sync_signal_menu(keys + ["motor__voltage__fxp_v"])                 # a new signal appears while the panel is open
+        assert "Motor voltage  [V]" in checks() and len(checks()) == 6
+        app.units_linear, app.units = "mm", "deg"
+        app._linear = lambda: True                                              # a linear drive: the rotary-only encoder signal is left out, units are linear
+        app._fill_signal_panel()
+        t = checks(); assert "Encoder angle (A1339)  [deg]" not in t and "Output position  [m]" in t and app.lbl_signal_count.opts["text"] == "5 signals for this linear drive"
+        app._linear = lambda: False
+        from src import signals as SIG
+        assert SIG.preset("Motion", app.plot_vars) == ["actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"]
         app._toggle_signal_panel()                                            # the button again closes the panel
     finally:
         M.settings_path = old

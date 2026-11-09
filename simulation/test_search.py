@@ -30,7 +30,7 @@ def test_the_pages_use_it():
         assert need in gt, need
     assert "self.tests = Test.load_all(); self.moves = Move.load_all()\n        self._fill_tests()" in gt        # typing does not re-read the disk
     for need in ("self.var_signal_q = tk.StringVar()", 'self.var_signal_q.trace_add("write", lambda *a: self._fill_signal_panel())',
-                 "names = [k for k in sorted(self.plot_vars) if matches(q, k)]", "No signals match."):
+                 "cat = SIG.catalog(self.plot_vars.keys(), drive, q)", "No signals match."):
         assert need in gui, need
 
 

@@ -462,7 +462,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
             w.refresh()                                   # the motors, values, files and robot may have changed since it was last shown
 
     def log(self, msg):
-        self.logq.put("%s  %s" % (time.strftime("%H:%M:%S"), msg))
+        line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
+        self.logq.put(line)
+        fl = getattr(self, "fleet", None)
+        if fl is not None and not msg.startswith("fleet link:"):
+            try:
+                fl.note_log(line)
+            except Exception:
+                pass
 
     def _set_split(self, body_min, log_min, sash_y):
         """Change the pane minimums first, let Tk apply them, then place the sash. Placing the sash
@@ -1815,7 +1822,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         p.geometry("+%d+%d" % (x, yy))
         outer = ttk.Frame(p, padding=6, relief="solid", borderwidth=1); outer.pack(fill="both", expand=True)
         bar = ttk.Frame(outer); bar.pack(fill="x")
-        ttk.Label(bar, text="tick the signals to plot").pack(side="left")
+        ttk.Label(bar, text="tick the signals to plot (hover a name for the raw field)").pack(side="left")
         ttk.Label(bar, text="   Search").pack(side="left")
         self.var_signal_q = tk.StringVar()                                  # filters the grid below; the ticks of hidden signals are kept
         sent = ttk.Entry(bar, textvariable=self.var_signal_q, width=20); sent.pack(side="left", padx=4)
@@ -1860,41 +1867,66 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._fill_signal_panel()
 
     def _fill_signal_panel(self):
+        """The signals by category (Motion, Electrical, Control, Status) and group, with plain names and the unit of this drive; rotary-only
+        signals are left out for a linear drive and the other way round. Presets tick a sensible set in one click."""
         if self.signal_panel is None or not self.signal_panel.winfo_exists():
             return
         for w in self.signal_inner.winfo_children():
             w.destroy()
-        from .search import matches
+        from . import signals as SIG
         q = self.var_signal_q.get() if getattr(self, "var_signal_q", None) is not None else ""
-        names = [k for k in sorted(self.plot_vars) if matches(q, k)]
+        drive = "linear" if self._linear() else "rotary"
+        cat = SIG.catalog(self.plot_vars.keys(), drive, q)
+        shown = sum(len(v) for g in cat.values() for v in g.values())
         if getattr(self, "lbl_signal_count", None) is not None:
-            self.lbl_signal_count.configure(text=("%d of %d signals" % (len(names), len(self.plot_vars))) if q else "%d signals" % len(self.plot_vars))
+            self.lbl_signal_count.configure(text=("%d of %d signals" % (shown, len(self.plot_vars))) if q else "%d signals for this %s drive" % (shown, drive))
+        pre = ttk.Frame(self.signal_inner); pre.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
+        ttk.Label(pre, text="Presets:", foreground=MUTED).pack(side="left")
+        for name in ("Motion", "Effort", "Electrical", "Faults"):
+            ttk.Button(pre, text=name, width=9, command=lambda n=name: (self._set_plots(SIG.preset(n, self.plot_vars)), self._fill_signal_panel())).pack(side="left", padx=2)
+        col = 0
+        for c, groups in cat.items():
+            box = ttk.LabelFrame(self.signal_inner, text=c, padding=4)
+            box.grid(row=1, column=col, sticky="nw", padx=4, pady=2); col += 1
+            for g, items in groups.items():
+                ttk.Label(box, text=g, foreground=MUTED, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(4, 0))
+                for d in items:
+                    text = d["label"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
+                    cb = ttk.Checkbutton(box, text=text, variable=self.plot_vars[d["name"]], command=self._plots_changed)
+                    cb.pack(anchor="w", padx=(8, 0))
+                    self._tip(cb, d["name"])
+        if not shown:
+            ttk.Label(self.signal_inner, text="No signals match.", foreground=MUTED).grid(row=1, column=0, sticky="w", padx=8, pady=8)
+        self.signal_inner.update_idletasks()
         p = self.signal_panel
-        screen_w = p.winfo_screenwidth()
-        avail = screen_w - 60                                        # room for the panel border and the scrollbar
-        cols = 3
-        while True:
-            for w in self.signal_inner.winfo_children():
-                w.destroy()
-            for i, k in enumerate(names):
-                ttk.Checkbutton(self.signal_inner, text=k, variable=self.plot_vars[k], command=self._plots_changed).grid(row=i // cols, column=i % cols, sticky="w", padx=6, pady=1)
-            if not names:
-                ttk.Label(self.signal_inner, text="No signals match.", foreground=MUTED).grid(row=0, column=0, sticky="w", padx=8, pady=8)
-            self.signal_inner.update_idletasks()
-            need_w = self.signal_inner.winfo_reqwidth()
-            if need_w <= avail or cols == 1:
-                break
-            cols -= 1                                                # too wide for the screen: fewer, wider columns
+        screen_w = p.winfo_screenwidth(); avail = screen_w - 60
+        need_w, need_h = self.signal_inner.winfo_reqwidth(), self.signal_inner.winfo_reqheight()
         c = getattr(self, "signal_canvas", None)
         if c is not None and c.winfo_exists():
-            need_h = self.signal_inner.winfo_reqheight()
-            c.configure(width=min(need_w, avail), height=min(need_h, 420))
+            c.configure(width=min(need_w, avail), height=min(need_h, 520))
             c.configure(scrollregion=(0, 0, need_w, need_h))
-            # keep the panel on screen: slide it left if the grid would run past the right edge
             x = min(getattr(self, "signal_panel_x", p.winfo_rootx()), max(0, screen_w - min(need_w, avail) - 40))
             yy = self.mb_signals.winfo_rooty() + self.mb_signals.winfo_height()
             p.geometry("+%d+%d" % (x, yy))
         self._signal_panel_dirty = False
+
+    def _tip(self, widget, text):
+        """The raw field name as a tooltip, for the developer who needs it."""
+        def show(e):
+            try:
+                t = tk.Toplevel(widget); t.overrideredirect(True); t.geometry("+%d+%d" % (e.x_root + 12, e.y_root + 12))
+                ttk.Label(t, text=text, relief="solid", borderwidth=1, padding=3).pack(); widget._tip = t
+            except Exception:
+                pass
+        def hide(e):
+            t = getattr(widget, "_tip", None)
+            if t is not None:
+                try:
+                    t.destroy()
+                except Exception:
+                    pass
+                widget._tip = None
+        widget.bind("<Enter>", show); widget.bind("<Leave>", hide)
 
     def _plots_changed(self):
         self.plot_selected = [k for k in sorted(self.plot_vars) if self.plot_vars[k].get()]

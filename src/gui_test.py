@@ -26,6 +26,7 @@ class TestPagesMixin:
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
+        self._rec_for = None
 
     def _make_master_for_runner(self):
         """connect primitive: build a master with the backend chosen on the Connection page."""
@@ -200,6 +201,14 @@ class TestPagesMixin:
     def _refresh_test_progress(self):
         if hasattr(self, "btn_test_stop"):
             self.btn_test_stop.state(["!disabled"] if self.engine.running else ["disabled"])
+        fl = getattr(self, "fleet", None)
+        if fl is not None and self.engine.running and getattr(fl, "recorder", None) is None and getattr(self.engine, "csv_path", "") and self._rec_for != self.engine.csv_path:
+            self._rec_for = self.engine.csv_path                                   # a test has started: record every motor until it ends
+            masters = []
+            for mo in self.motors:
+                if mo["master"] not in masters:
+                    mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]; masters.append(mo["master"])
+            fl.start_session_recording(self.engine, masters)
         if not self.engine.test:
             return
         for r in self.engine.results:
@@ -210,6 +219,18 @@ class TestPagesMixin:
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
                 self._results_shown_for = self.engine.result_path
                 self._show_result_screen()
+                fl = getattr(self, "fleet", None)
+                if fl is not None:                                               # the result and the Monitor's recording go to the fleet, off the Tk thread
+                    masters = []
+                    for mo in self.motors:
+                        if mo["master"] not in masters:
+                            masters.append(mo["master"])
+                    for mo in self.motors:
+                        try:
+                            mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                        except Exception:
+                            pass
+                    threading.Thread(target=fl.send_test_result, args=(self.engine, masters), daemon=True).start()
 
     RESULT_COLORS = {"PASS": "#6FC58B", "FAIL": "#E85555", "ABORTED": "#F2A03D"}
 
