@@ -26,3 +26,6 @@ axondrive_od_dump.txt
 # Bench output
 test_results/
 catch_up.sha256
+fleet.json
+axondrive_settings.json
+changelog/
