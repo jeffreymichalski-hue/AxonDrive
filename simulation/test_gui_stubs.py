@@ -819,7 +819,7 @@ def test_sidebar_search_selection_and_clicks():
     assert sb._active == "motors" and sb._rows["motors"][0].opts["bg"] == GC.T.ROW_ACTIVE
     sb.select_page(0)
     assert sb._active == "connect" and sb._rows["motors"][0].opts["bg"] == GC.T.BG                # and the old one is released
-    sb.select_page(1); assert sb._active == "select"
+    sb.select_page(1); assert sb._active == "robots"                                              # the old Select page belongs to Robots now
     sb.select_page(2); assert sb._active == "failsafes"                                           # the Limits page is the Failsafes item
     row, kids = sb._rows["failsafes"]
     row.binds["<Button-1>"](None)
@@ -837,12 +837,10 @@ def test_page_header_subtitle_and_motor_tabs():
     h.show(CP.PAGE["battery"]); assert h.lbl.opts["text"] == CP.BY_ID["battery"].subtitle and h.tabs.calls[-1][0] == "pack_forget"
     h.show(CP.PAGE["limits"])                                          # the Failsafes (Limits) page has no tabs
     assert h.lbl.opts["text"] == CP.BY_ID["failsafes"].subtitle and h.tabs.calls[-1][0] == "pack_forget"
-    h.show(CP.PAGE["select"]); assert h.tabs.calls[-1][0] == "pack_forget" and h.lbl.opts["text"] == CP.BY_ID["select"].subtitle
-    h.show(CP.PAGE["enable"])
-    assert h.lbl.opts["text"] == CP.BY_ID["motors"].subtitle and h.tabs.calls[-1][0] == "pack"
-    assert h._tab[CP.PAGE["enable"]].opts["bg"] == GC.T.ROW_ACTIVE and h._tab[CP.PAGE["move"]].opts["bg"] == GC.T.BG
-    h._tab[CP.PAGE["move"]].binds["<Button-1>"](None); assert app.gotos == [CP.PAGE["move"]]
-    assert list(h._tab) == [CP.PAGE["enable"], CP.PAGE["move"]]
+    h.show(CP.PAGE["enable"]); assert h.lbl.opts["text"] == CP.BY_ID["motors"].subtitle and h.tabs.calls[-1][0] == "pack_forget"     # Motors and Moves are separate items: no tab strip
+    h.show(CP.PAGE["move"]); assert h.lbl.opts["text"] == CP.BY_ID["moves"].subtitle
+    h.show(CP.PAGE["joint"]); assert h.lbl.opts["text"] == CP.BY_ID["joint"].subtitle
+    assert CP.MOTOR_TABS == [] and "select" not in CP.BY_ID
 
 
 def test_sections_edit_parameters_and_say_coming_soon():
@@ -934,7 +932,7 @@ def test_test_page_and_monitor_search():
             out = []
             def walk(w):
                 for k in getattr(w, "kids", []):
-                    if "variable" in getattr(k, "opts", {}) and "text" in k.opts:          # the checkbuttons
+                    if "variable" in getattr(k, "opts", {}) and "text" in k.opts and k.opts["text"] != "raw field names":      # the signal checkbuttons
                         out.append(k.opts["text"])
                     walk(k)
             walk(app.signal_inner); return out
@@ -956,7 +954,10 @@ def test_test_page_and_monitor_search():
         t = checks(); assert "Encoder angle (A1339)  [deg]" not in t and "Output position  [m]" in t and app.lbl_signal_count.opts["text"] == "5 signals for this linear drive"
         app._linear = lambda: False
         from src import signals as SIG
-        assert SIG.preset("Motion", app.plot_vars) == ["actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"]
+        assert SIG.preset("Physical", app.plot_vars) == ["actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"]
+        app.var_raw_names.set(True); app._fill_signal_panel()
+        assert "actuator__position__fxp_rad" in checks() and "Output position  [rad]" not in checks()           # the raw names, on request
+        app.var_raw_names.set(False)
         app._toggle_signal_panel()                                            # the button again closes the panel
     finally:
         M.settings_path = old
@@ -1107,6 +1108,33 @@ def test_apply_lists_the_values_a_load_would_change():
         assert GR.RobotsFrame._confirm_load(me, c, "") is True and not asked and "No parameter value differs" in boxed[0] and "Nothing is written to the drives" in boxed[0]
     finally:
         GR._ask_diff, GR.messagebox.askyesno = real_diff, real_box
+
+
+# ------------------------------------------------------------------ engine threads must not touch Tk
+def test_engine_paths_read_no_tk_variables():
+    """The test engine's threads call coupling_on and _group_of_node; a Tk variable read from another thread deadlocks the application
+    (0.8.30). Make every Tk variable's get() raise and run those paths."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        cfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("linear", "PB320"), ("rotary", "RB430")])
+        cfg.motors[0].group = cfg.motors[1].group = "A"
+        app.syscfg = cfg
+        app.motors = [{"master": types.SimpleNamespace(motor_type=m.type, running=True), "cfg": m, "node": i + 1, "bus": {"ifname": "x"}} for i, m in enumerate(cfg.motors)]
+        tkmod = sys.modules["tkinter"]
+        real_get = tkmod.BooleanVar.get
+        tkmod.BooleanVar.get = lambda self: (_ for _ in ()).throw(RuntimeError("Tk touched from an engine path"))
+        try:
+            assert app.coupling_on() is True
+            members, skew, deltas = app._group_of_node(1); assert members == [1, 2]
+            app._coupling_on = False; assert app._group_of_node(1)[0] == []
+            app._coupling_on = True
+        finally:
+            tkmod.BooleanVar.get = real_get
+    finally:
+        M.settings_path = old
 
 
 # ------------------------------------------------------------------ the test's own system step, and the simulator window
@@ -1401,7 +1429,7 @@ def test_whole_application_builds_and_navigates():
     M.settings_path = lambda: os.path.join(tmp, "s.json")
     try:
         app = G.AxonGui(simulate=True, launcher=True)
-        assert len(app.frames) == CP.PAGE_COUNT == 19 and app.launch is not None and app.host is app.launch.body
+        assert len(app.frames) == CP.PAGE_COUNT == 20 and app.launch is not None and app.host is app.launch.body
         sim = [n for n, _ in G.AxonGui.SIM_BUSES]                      # the simulator's buses come in the order the arm configurations expect
         assert sim == ["sim-linear", "sim-linear17", "sim-rotary"]
         types = ["rotary" if n == "sim-rotary" else "linear" for n in sim]
@@ -1446,7 +1474,7 @@ def test_whole_application_builds_and_navigates():
         app._auto_after_connect = False; app._poll_connect(th, {"slaves": []}, 0.0); assert done == [1]           # ... a Rescan does not
         ok, msg = app.auto_select_motors()                              # the Robots page's auto-select with no bus connected says so
         assert ok is False and "No interface is connected" in msg
-        assert sorted(app.page_widgets) == [7, 8] + list(range(9, 19))      # Parameters, Robots and the new pages redraw when shown
+        assert sorted(app.page_widgets) == [7, 8] + list(range(9, 20))      # Parameters, Robots and the new pages redraw when shown
         for i in range(CP.PAGE_COUNT):                                # every page in developer mode
             app.goto(i)
             assert app.step == i
@@ -1458,9 +1486,9 @@ def test_whole_application_builds_and_navigates():
         app.goto(9)
         assert "Robot is not set" in GC_text(app.page_widgets[9].body)       # the Overview was redrawn
         app.goto(99); assert app.step == CP.PAGE_COUNT - 1               # past the end stays on the last page
-        for p in (3, 4):                                               # the two Motors pages keep the Motors item and show the tabs
-            app.goto(p); assert app.sidebar._active == "motors" and app.header.tabs.calls[-1][0] == "pack"
-        for p, iid in ((0, "connect"), (1, "select"), (2, "failsafes")):
+        app.goto(3); assert app.sidebar._active == "motors" and app.header.tabs.calls[-1][0] == "pack_forget"
+        app.goto(4); assert app.sidebar._active == "moves"
+        for p, iid in ((0, "connect"), (1, "robots"), (2, "failsafes")):
             app.goto(p); assert app.sidebar._active == iid and app.header.tabs.calls[-1][0] == "pack_forget"
         lim = GC_text(app.frames[CP.PAGE["limits"]])                    # the Limits page is the Failsafes page: new title and the failsafe timing
         assert "Failsafes - the software limits" in lim and "Failsafe timing" in lim and "0.5 s" in lim and "40 bad cycles" in lim and "100 ms" in lim

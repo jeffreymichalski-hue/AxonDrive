@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.24.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.32.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -533,3 +533,8 @@ the next free id, and any referenced move file found beside the imported file is
 ## Session Recording and Analysis
 
 From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `reports/<test stem>_monitor_<motor>.csv` beside the report (one column per telemetry and command field, relative time), and analyzed when the test ends into `<test stem>_analysis.json`: per signal min, max, mean, RMS, standard deviation and peak to peak, and the tracking error (max, RMS, mean) of position, velocity and effort against their commands. The Status Log prints one line per motor. The same files, the analysis and a 50 Hz copy of the recordings are sent to AxonFleet with the result. `src/analysis.py` recomputes the analysis from a recording: `python -c "from src.analysis import analyze_file; print(analyze_file('reports/x_monitor_ML_001.csv', 'linear'))"`.
+
+
+## Test Version
+
+A test file may carry `"version": "1.2"` (any short string). It is written into the report (`.json` and AxonFleet) so a result is tied to the version of the test that produced it; bump it when the steps or the limits change. A test without one shows the AxonDrive version in AxonFleet instead.

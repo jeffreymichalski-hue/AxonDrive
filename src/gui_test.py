@@ -753,6 +753,11 @@ class TestPagesMixin:
         def save():
             t.name, t.type, t.description, t.steps = v_name.get(), v_type.get(), txt_desc.get("1.0", "end").strip(), steps
             t.dut = Dut(name=v_dut.get().strip(), part_number=v_pn.get().strip(), require_serial=bool(v_sn.get()))
+            if not t.description:                                               # a default description, editable later: what the test does in one line
+                kinds = [st.op for st in steps]
+                t.description = "%s: %d step%s (%s)%s." % (t.name or t.test_id, len(steps), "" if len(steps) == 1 else "s", ", ".join(dict.fromkeys(kinds)),
+                                                           (" on %s" % t.dut.name) if t.dut.name else "")
+                txt_desc.insert("1.0", t.description)
             errs = t.validate(self.moves)
             if errs:
                 self._error("Test", "\n".join(errs)); return

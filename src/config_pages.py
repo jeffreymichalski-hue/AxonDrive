@@ -16,10 +16,10 @@ from . import params as P
 # page numbers: the first nine are the pages AxonDrive always had, the rest are the new sections
 PAGE: Dict[str, int] = {"connect": 0, "select": 1, "limits": 2, "enable": 3, "move": 4, "test": 5, "monitor": 6, "parameters": 7, "robots": 8,
                         "overview": 9, "battery": 10, "collision": 11, "failure_injection": 12, "drive_modes": 13,
-                        "joystick": 14, "radio": 15, "return_dock": 16, "sensors": 17, "firmware": 18}
+                        "joystick": 14, "radio": 15, "return_dock": 16, "sensors": 17, "firmware": 18, "joint": 19}
 PAGE_COUNT = len(PAGE)
 USER_PAGES = (PAGE["test"], PAGE["monitor"])                       # what user mode shows
-MOTOR_TABS: List[Tuple[str, int]] = [("Enable", PAGE["enable"]), ("Move", PAGE["move"])]          # the Motors item: two tabs
+MOTOR_TABS: List[Tuple[str, int]] = []          # Motors and Moves are separate sidebar items now (0.8.30); no tab strip
 
 
 @dataclass(frozen=True)
@@ -42,10 +42,12 @@ ITEMS: List[Item] = [
          "connect ports ethernet interface nic adapter bus ethercat simulator scan system configuration load save", help="Connection"),
     Item("robots", "Robots", "robots", PAGE["robots"], "Choose the robot type and the system configuration that goes with it.",
          "airframe robot type torso arm biped wheelbase a2 a3 configuration"),
-    Item("select", "Select", "select", PAGE["select"], "Choose the motors by hand, name them and group the coupled ones. The Robots page does this for you.",
-         "motors tick name coupled group node information read", help="Select"),
-    Item("motors", "Motors", "motors", PAGE["enable"], "Enable the drives and move the motors by hand.",
-         "enable disable fault reset move jog find home go home motor actuator", help="Motors"),
+    Item("motors", "Motors", "motors", PAGE["enable"], "Enable and disable the drives, reset faults, set the gains the drives hold with.",
+         "enable disable fault reset motor actuator node select tick coupled", help="Motors"),
+    Item("moves", "Moves", "move", PAGE["move"], "Define moves (ramp, hold, sine), run them by hand, find and go home.",
+         "move jog find home go home ramp sine hold speed limits define", help="Moves"),
+    Item("joint", "Joint", "joint", PAGE["joint"], "The joints: which motors act together, their coupling and travel.",
+         "joint coupled group skew kinematics travel", help="Joint"),
     Item("sensors", "Sensors", "sensors", PAGE["sensors"], "The encoders and IMUs on each actuator.", "encoder imu a1333 admt4000 bmi270 position sensor",
          help="Sensors"),
     Item("battery", "Battery", "battery", PAGE["battery"], "The supply the actuators run from, and the voltage below which a move stops.",
@@ -73,9 +75,11 @@ BY_ID: Dict[str, Item] = {i.id: i for i in ITEMS}
 
 
 def item_for_page(page: int) -> Optional[Item]:
-    """The sidebar item a page belongs to (the Motors item owns its two tabs, Enable and Move)."""
+    """The sidebar item a page belongs to. The old Select page (its content is at the foot of the Robots page) belongs to Robots."""
     if page in [p for _, p in MOTOR_TABS]:
         return BY_ID["motors"]
+    if page == PAGE["select"]:
+        return BY_ID["robots"]
     return next((i for i in ITEMS if i.page == page), None)
 
 
@@ -107,6 +111,11 @@ class Section:
 
 
 SECTIONS: Dict[str, Section] = {
+    "joint": Section(
+        "A joint is the thing that moves: one motor, or several that act together. Coupled motors (the same letter in the node table's COUPLED column) move as "
+        "one joint and protect each other; the allowed skew between them and the joint's travel are set here.",
+        planned=("a name for each joint", "joint travel limits in joint units (the motors' travel, through the mechanism)", "kinematic sign and ratio per motor",
+                 "an order of joints for a robot: the arm from shoulder to wrist")),
     "battery": Section(
         "The bus voltage each actuator reports is checked while it moves. Set the lowest voltage a move may run at: a move fails when the bus sags "
         "below it, which catches supply droop and a bench supply that has gone into current limit. 0 turns the check off.",

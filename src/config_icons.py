@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 from . import launcher as L
 
 _REUSE = {"robots": "work", "home": "home", "test": "test", "monitor": "analyze", "parameters": "configure"}
-KINDS = ("overview", "robots", "ports", "select", "battery", "collision", "failsafes", "failure", "drive_modes", "joystick", "motors", "radio",
+KINDS = ("overview", "robots", "ports", "select", "battery", "collision", "failsafes", "failure", "drive_modes", "joystick", "motors", "move", "joint", "radio",
          "home", "sensors", "parameters", "firmware", "test", "monitor")
 _cache = {}
 
@@ -59,6 +59,19 @@ def icon(kind: str, size: int = 22, color=(236, 238, 240, 255), weight: int = 7)
         line(50, 29, 92, 29)
         rr(8, 56, 38, 86, 5)
         line(50, 71, 92, 71)
+    elif kind == "move":                                     # a double-headed arrow with a ring above: a motor moving both ways
+        line(14, 62, 86, 62)
+        line(28, 48, 14, 62, 28, 76)
+        line(72, 48, 86, 62, 72, 76)
+        ring(50, 30, 12)
+    elif kind == "joint":                                    # two links around a pivot
+        ring(50, 50, 11)
+        line(42, 58, 16, 84); line(58, 42, 84, 16)
+        ring(14, 86, 7, fill=True); ring(86, 14, 7, fill=True)
+    elif kind == "joint":                                    # two links around a pivot
+        d.ellipse([40, 40, 60, 60], outline=color, width=w)
+        d.line([(50, 50), (18, 82)], fill=color, width=w); d.line([(50, 50), (82, 20)], fill=color, width=w)
+        d.ellipse([10, 74, 26, 90], fill=color); d.ellipse([74, 12, 90, 28], fill=color)
     elif kind == "battery":
         rr(10, 30, 78, 70, 7)
         d.rectangle([78 * k, 42 * k, 90 * k, 58 * k], fill=color)

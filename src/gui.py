@@ -868,9 +868,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.robots_frame.pack(fill="both", expand=True)
             self.page_widgets[CP.PAGE["robots"]] = self.robots_frame
             self._build_names_box(self.robots_frame.names_host)
+            self._build_select_content(self.robots_frame.select_host)
         except ImportError:
             ttk.Label(f, text="The Robots page needs Pillow: pip install pillow", foreground=WARN).pack(anchor="w", pady=10)
             self._build_names_box(f)                                      # the profile controls are still needed without the pictures
+            self._build_select_content(f)
         return outer
 
     # the sidebar's new pages, in page-number order (config_pages.PAGE)
@@ -882,7 +884,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         f = self._panel(item.label)
         try:
             from .gui_config import OverviewFrame, SectionFrame, SensorsFrame
-            w = OverviewFrame(f, self) if name == "overview" else SensorsFrame(f, self) if name == "sensors" else SectionFrame(f, self, name)
+            from .gui_config import JointFrame
+            w = OverviewFrame(f, self) if name == "overview" else SensorsFrame(f, self) if name == "sensors" else JointFrame(f, self) if name == "joint" else SectionFrame(f, self, name)
             w.pack(fill="both", expand=True)
             self.page_widgets[CP.PAGE[name]] = w
         except ImportError as e:
@@ -975,9 +978,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.ifname = next((n for n, v in self.if_vars.items() if v.get()), None)   # first ticked: the single-bus paths still use it
 
     def _p_select(self):
+        """2  Select: the node table and the motor tabs now live at the foot of the Robots page; this page just points there."""
         f = self._panel("2  Select the EtherCAT Device Nodes")
-        ttk.Label(f, text="Tick the motors to use (click the SELECT column; double-click MOTOR NAME to rename; click the COUPLED cell to cycle it through - A B C ... and put mechanically coupled motors of one type in the same group - they then move together and protect each other; the group is kept by Save System Config), then press the button: each ticked motor is read (object dictionary, PDO layout, fixed-point scales), its cyclic exchange started, and it gets a tab below. "
-                          "Motors are numbered node 1, 2, 3 ... in list order across the buses; the tab that is showing is the one the Limits, Move and Monitor pages act on.", wraplength=1000).pack(anchor="w")
+        ttk.Label(f, text="The EtherCAT node table (tick, name and couple the motors; Select and Read Node Information; the motor tabs) is at the foot of the Robots page.",
+                  wraplength=700, justify="left").pack(anchor="w", pady=6)
+        ttk.Button(f, text="Open the Robots page", command=lambda: self.goto(CP.PAGE["robots"])).pack(anchor="w")
+        return f
+
+    def _build_select_content(self, f):
+        """The node table, Select and Read, Save System Config and the per-motor PDO tabs, built into the Robots page's foot."""
+        ttk.Label(f, text="Select the EtherCAT Device Nodes", style="Big.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(f, text="Tick the motors to use, double-click a name to rename, click COUPLED to group mechanically coupled motors (A, B, ...), then press Select and Read Node Information.",
+                  foreground=MUTED).pack(anchor="w")
         cols = (("on", "SELECT", 70), ("mid", "MOTOR #", 80), ("motor", "MOTOR NAME", 150), ("grp", "COUPLED (click)", 110), ("bus", "BUS (NIC)", 120), ("node", "ECAT NODE #", 100), ("dev", "ETHERCAT DEVICE", 440))
         self.tree_nodes = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=5, selectmode="browse")
         for key, head, w in cols:
@@ -999,7 +1011,6 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.node_tabs = ttk.Notebook(f); self.node_tabs.pack(fill="both", expand=True, pady=4)
         self.node_tabs.bind("<<NotebookTabChanged>>", self._on_node_tab)
         self.tree_layout = None            # the active tab's layout table (kept for the single-motor code paths)
-        return f
 
     # ---------------- system configuration: names, file, motor tab strips ----------------
     def _build_names_box(self, parent):
@@ -1009,16 +1020,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.names_box.pack(anchor="w", fill="x", pady=(4, 0))
         self.name_rows = ttk.Frame(self.names_box); self.name_rows.pack(anchor="w")
         self.name_vars = {}
-        crow = ttk.Frame(self.names_box); crow.pack(anchor="w", pady=(6, 0))
+        crow = ttk.Frame(self.names_box); crow.pack(anchor="w", fill="x", pady=(6, 0))                 # two short rows: the box sits in the Robots page's right column
         ttk.Button(crow, text="Apply names", command=self._apply_motor_names).pack(side="left")
-        ttk.Label(crow, text="System config:").pack(side="left", padx=(16, 4))
+        ttk.Label(crow, text="Config:").pack(side="left", padx=(10, 4))
         self.v_syscfg_file = tk.StringVar()
-        self.cmb_syscfg = ttk.Combobox(crow, textvariable=self.v_syscfg_file, state="readonly", width=28, postcommand=self._refresh_syscfg_files); self.cmb_syscfg.pack(side="left")
-        ttk.Button(crow, text="Load", command=self._load_syscfg_selected).pack(side="left", padx=4)
-        ttk.Button(crow, text="Browse ...", command=self._load_syscfg_dialog).pack(side="left")
-        self.btn_save_cfg_connect = ttk.Button(crow, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=6)
-        ttk.Button(crow, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
-        self.row_cfg_connect = crow
+        self.cmb_syscfg = ttk.Combobox(crow, textvariable=self.v_syscfg_file, state="readonly", width=18, postcommand=self._refresh_syscfg_files); self.cmb_syscfg.pack(side="left")
+        crow2 = ttk.Frame(self.names_box); crow2.pack(anchor="w", fill="x", pady=(4, 0))
+        ttk.Button(crow2, text="Load", command=self._load_syscfg_selected).pack(side="left")
+        ttk.Button(crow2, text="Browse ...", command=self._load_syscfg_dialog).pack(side="left", padx=4)
+        self.btn_save_cfg_connect = ttk.Button(crow2, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=(6, 4))
+        ttk.Button(crow2, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
+        self.row_cfg_connect = crow2
         self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground=MUTED); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
         self._refresh_syscfg_files()
         self._rebuild_name_rows()
@@ -1670,6 +1682,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         # the coupling control: one filled checkbox under the page heading - grey = no coupled motors,
         # green = coupled groups active, yellow = decoupled (caution)
         self.var_coupled = tk.BooleanVar(value=True)
+        self._coupling_on = True                                 # the plain copy the engine threads read (see coupling_on)
         # drawn as a filled toggle (no Tk indicator box: on Linux that box does not show a tick) with the
         # state in the text: checked = coupled (green), unchecked = decoupled (yellow)
         self.chk_coupled = tk.Label(f, text="\u2610  No coupled motors in this system", anchor="w", padx=8, pady=5, bd=0, highlightthickness=0,
@@ -1882,19 +1895,23 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.lbl_signal_count.configure(text=("%d of %d signals" % (shown, len(self.plot_vars))) if q else "%d signals for this %s drive" % (shown, drive))
         pre = ttk.Frame(self.signal_inner); pre.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
         ttk.Label(pre, text="Presets:", foreground=MUTED).pack(side="left")
-        for name in ("Motion", "Effort", "Electrical", "Faults"):
-            ttk.Button(pre, text=name, width=9, command=lambda n=name: (self._set_plots(SIG.preset(n, self.plot_vars)), self._fill_signal_panel())).pack(side="left", padx=2)
+        for name in ("Physical", "Mechanical", "Electrical", "Temperature", "Faults"):
+            ttk.Button(pre, text=name, width=11, command=lambda n=name: (self._set_plots(SIG.preset(n, self.plot_vars)), self._fill_signal_panel())).pack(side="left", padx=2)
+        if getattr(self, "var_raw_names", None) is None:
+            self.var_raw_names = tk.BooleanVar(value=False)
+        ttk.Checkbutton(pre, text="raw field names", variable=self.var_raw_names, command=self._fill_signal_panel).pack(side="left", padx=(12, 0))
         col = 0
         for c, groups in cat.items():
             box = ttk.LabelFrame(self.signal_inner, text=c, padding=4)
-            box.grid(row=1, column=col, sticky="nw", padx=4, pady=2); col += 1
+            box.grid(row=1 + col // 4, column=col % 4, sticky="nw", padx=4, pady=2); col += 1
             for g, items in groups.items():
                 ttk.Label(box, text=g, foreground=MUTED, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(4, 0))
+                raw = bool(getattr(self, "var_raw_names", None) is not None and self.var_raw_names.get())
                 for d in items:
-                    text = d["label"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
+                    text = d["name"] if raw else d["label"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
                     cb = ttk.Checkbutton(box, text=text, variable=self.plot_vars[d["name"]], command=self._plots_changed)
                     cb.pack(anchor="w", padx=(8, 0))
-                    self._tip(cb, d["name"])
+                    self._tip(cb, d["label"] if raw else d["name"])
         if not shown:
             ttk.Label(self.signal_inner, text="No signals match.", foreground=MUTED).grid(row=1, column=0, sticky="w", padx=8, pady=8)
         self.signal_inner.update_idletasks()
@@ -2789,9 +2806,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return float(value) * (1.0 if self.units == "rad" else math.pi / 180.0)
 
     def coupling_on(self) -> bool:
-        """The Move page's switch: when off, coupled groups are treated as independent motors everywhere."""
-        v = getattr(self, "var_coupled", None)
-        return bool(v.get()) if v is not None else True
+        """The Move page's switch: when off, coupled groups are treated as independent motors everywhere.
+        Read from a plain attribute, never from the Tk variable: the test engine's threads call this, and a Tk call from another thread
+        deadlocks the application (seen in 0.8.30 at the enable step of a test run from cold)."""
+        return bool(getattr(self, "_coupling_on", True))
 
     def _has_groups(self) -> bool:
         return any(mo.get("cfg") and mo["cfg"].group for mo in self.motors) and any(
@@ -2801,6 +2819,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if not self._has_groups():
             return
         self.var_coupled.set(not self.var_coupled.get())
+        self._coupling_on = bool(self.var_coupled.get())
         self._coupling_toggled()
 
     def _coupling_toggled(self):
@@ -2817,7 +2836,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if not hasattr(self, "chk_coupled"):
             return
         if not self._has_groups():
-            self.var_coupled.set(True)
+            self.var_coupled.set(True); self._coupling_on = True
             self.chk_coupled.configure(text="\u2610  No coupled motors in this system", bg=T.CHIP_OFF_BG, fg=T.CHIP_OFF_FG, cursor="arrow")
             return
         groups = {}

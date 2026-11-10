@@ -10,17 +10,20 @@ def test_catalog_groups_and_drive_kinds():
              "motor__voltage__fxp_v", "driver_fet_temp_A_c", "cmd:cmd__actuator__position__rad", "cmd:gain__actuator_impedance_kp__fxp_nmprad", "cmd:control_mode",
              "status_word", "diag__faults_0__x", "A1339_angle", "A1339_field_strength_mT", "ecat_miss_count", "slow:bus_voltage__fxp_v", "something_new"]
     c = SIG.catalog(names, "rotary")
-    assert list(c) == ["Motion", "Electrical", "Control", "Status"]
-    assert [d["label"] for d in c["Motion"]["Position"]] == ["Output position"] and c["Motion"]["Position"][0]["unit"] == "rad"
-    assert [d["label"] for d in c["Electrical"]["Currents"]] == ["Bus current", "Motor current (q)"]
-    assert [d["label"] for d in c["Electrical"]["Voltages"]] == ["Bus voltage (slow)", "Motor voltage"]
-    assert [d["label"] for d in c["Control"]["Commands"]] == ["Commanded position"] and c["Control"]["Gains"][0]["label"] == "Stiffness Kp" and c["Control"]["Gains"][0]["unit"] == "N m/rad"
-    assert "Encoder angle (A1339)" in [d["label"] for d in c["Status"]["Sensors"]] and "Something new" in [d["label"] for d in c["Status"]["Other"]]
+    assert list(c) == ["Physical", "Mechanical", "Electrical", "Temperature", "Command", "Encoders / Feedback", "Status"]
+    assert [d["label"] for d in c["Physical"]["Position"]] == ["Output position"] and c["Physical"]["Position"][0]["unit"] == "rad"
+    assert [d["label"] for d in c["Mechanical"]["Effort"]] == ["Output effort"]
+    assert [d["label"] for d in c["Electrical"]["Currents"]] == ["Bus current", "Motor current (q)"] and [d["label"] for d in c["Electrical"]["Voltages"]] == ["Bus voltage (slow)", "Motor voltage"]
+    assert [d["label"] for d in c["Temperature"]["Drive"]] == ["FET A temperature"]
+    assert [d["label"] for d in c["Command"]["Position"]] == ["Commanded position"] and c["Command"]["Gains"][0]["label"] == "Stiffness Kp" and c["Command"]["Mode"][0]["label"] == "Control mode"
+    assert [d["label"] for d in c["Encoders / Feedback"]["Absolute encoder"]] == ["Encoder angle (A1339)", "Encoder field strength"]
+    assert "Something new" in [d["label"] for d in c["Status"]["Other"]] and "Status word" in [d["label"] for d in c["Status"]["Status words"]]
     lin = SIG.catalog(names, "linear")
-    assert "Sensors" not in lin["Status"] or all("A1339" not in d["label"] for d in lin["Status"]["Sensors"])      # rotary-only signals are left out
-    assert lin["Motion"]["Position"][0]["unit"] == "m" and lin["Motion"]["Effort"][0]["unit"] == "N" and lin["Control"]["Gains"][0]["unit"] == "N/m"
+    assert "Encoders / Feedback" not in lin                                                                      # rotary-only signals are left out
+    assert lin["Physical"]["Position"][0]["unit"] == "m" and lin["Mechanical"]["Effort"][0]["unit"] == "N" and lin["Command"]["Gains"][0]["unit"] == "N/m"
     assert [d["label"] for g in SIG.catalog(names, "rotary", "current").values() for v in g.values() for d in v] == ["Bus current", "Motor current (q)"]
-    assert SIG.preset("Faults", names) == ["diag__faults_0__x", "ecat_miss_count"]
+    assert SIG.preset("Faults", names) == ["diag__faults_0__x", "status_word", "ecat_miss_count"]
+    ex = SIG.export_rules(); assert ex["categories"][0] == "Physical" and len(ex["rules"]) == len(SIG._RULES) and ex["rules"][0]["pattern"].startswith("^cmd__actuator__position")
 
 
 class M:
@@ -53,6 +56,24 @@ def test_recorder_captures_the_whole_test_and_analysis_finds_the_tracking_error(
     t2, c2 = AN.read_csv(f["path"], every=8); assert len(t2) == 150
     ana = FL.analyze_session(files); assert ana["ML_001"]["samples"] == 1200
     a2 = AN.analyze([], {}, "rotary"); assert a2["samples"] == 0 and a2["signals"] == {}
+
+
+def test_recorder_drain_is_cheap_with_a_full_history():
+    import time
+    from collections import deque
+    N = 400 * 120
+    m = M("ML_001", n=0)
+    m.hist_t = deque((i * 0.0025 for i in range(N)), maxlen=N)
+    m.hist = {"s%d" % k: deque((float(i) for i in range(N)), maxlen=N) for k in range(40)}
+    rec = FL.SessionRecorder([m], os.path.join(tempfile.mkdtemp(), "x")); rec.start()
+    with m.lock:
+        for i in range(400):
+            m.hist_t.append(120 + i * 0.0025)
+            for k in m.hist:
+                m.hist[k].append(1.0)
+    t = time.time(); rec._drain(); dt = time.time() - t
+    files = rec.stop()
+    assert files["ML_001"]["rows"] == 400 and dt < 0.2, dt                 # one second of new samples, not the whole 120 s ring (that froze the application)
 
 
 if __name__ == "__main__":

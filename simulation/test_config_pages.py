@@ -5,33 +5,33 @@ from PIL import ImageChops
 from src import config_icons as CI, config_pages as CP, helpsys, params as P
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORDER = ["Overview", "Connection", "Robots", "Select", "Motors", "Sensors", "Battery", "Collision", "Failsafes", "Failure Injection", "Drive Modes",
+ORDER = ["Overview", "Connection", "Robots", "Motors", "Moves", "Joint", "Sensors", "Battery", "Collision", "Failsafes", "Failure Injection", "Drive Modes",
          "Joystick", "Radio", "Return & Dock", "Parameters", "Firmware", "Test", "Monitor"]
 
 
 def test_the_sidebar_is_the_requested_list_in_order():
     assert [i.label for i in CP.ITEMS] == ORDER
-    assert [i.label for i in CP.ITEMS if not i.below] == ORDER[:14]                    # QGroundControl's list, with Connect and Select under Robots ...
+    assert [i.label for i in CP.ITEMS if not i.below] == ORDER[:15]                    # QGroundControl's list, with Connect and Select under Robots ...
     assert [i.label for i in CP.ITEMS if i.below] == ["Parameters", "Firmware", "Test", "Monitor"]    # ... a divider, then these
     assert ORDER.index("Connection") == ORDER.index("Robots") - 1                      # Connection is directly above Robots
-    assert ORDER.index("Motors") > ORDER.index("Robots") and ORDER.index("Sensors") == ORDER.index("Motors") + 1      # Motors below Robots, Sensors below Motors
+    assert ORDER.index("Motors") > ORDER.index("Robots") and ORDER.index("Moves") == ORDER.index("Motors") + 1 and ORDER.index("Joint") == ORDER.index("Moves") + 1      # Motors, Moves, Joint below Robots
     labels = {i.label for i in CP.ITEMS}
     assert not labels & {"Flight Modes", "ESC", "Airframe", "Ports", "Connect"}        # Drive Modes and Robots replace two; Connection replaces Ports; ESC is not used
-    assert [i.label for i in CP.visible(False)] == ["Test", "Monitor"] and len(CP.visible(True)) == 18      # user mode
+    assert [i.label for i in CP.visible(False)] == ["Test", "Monitor"] and len(CP.visible(True)) == 19      # user mode
 
 
 def test_pages_are_numbered_and_every_item_opens_one():
-    assert sorted(CP.PAGE.values()) == list(range(CP.PAGE_COUNT)) == list(range(19))
+    assert sorted(CP.PAGE.values()) == list(range(CP.PAGE_COUNT)) == list(range(20))
     assert [CP.PAGE[k] for k in ("connect", "select", "limits", "enable", "move", "test", "monitor", "parameters", "robots")] == list(range(9))   # the old pages keep their numbers
     ids = [i.id for i in CP.ITEMS]
     assert len(set(ids)) == len(ids) and all(i.page in CP.PAGE.values() for i in CP.ITEMS) and all(i.subtitle for i in CP.ITEMS)
     for page in range(CP.PAGE_COUNT):
         assert CP.item_for_page(page) is not None, page                                  # every page belongs to an item
-    assert all(CP.item_for_page(p).id == "motors" for _, p in CP.MOTOR_TABS) and [n for n, _ in CP.MOTOR_TABS] == ["Enable", "Move"]
-    assert [CP.item_for_page(p).id for p in range(9)] == ["connect", "select", "failsafes", "motors", "motors", "test", "monitor", "parameters", "robots"]
+    assert CP.MOTOR_TABS == []                                                                       # Motors and Moves are separate items
+    assert [CP.item_for_page(p).id for p in range(9)] == ["connect", "robots", "failsafes", "motors", "moves", "test", "monitor", "parameters", "robots"]
     assert CP.BY_ID["failsafes"].page == CP.PAGE["limits"] and CP.BY_ID["motors"].page == CP.PAGE["enable"]      # Failsafes IS the Limits page
     assert CP.subtitle(2) == CP.BY_ID["failsafes"].subtitle and CP.subtitle(3) == CP.BY_ID["motors"].subtitle and CP.subtitle(99) == ""
-    assert CP.allowed(5, False) and CP.allowed(6, False) and not CP.allowed(2, False) and CP.allowed(2, True) and not CP.allowed(19, True)
+    assert CP.allowed(5, False) and CP.allowed(6, False) and not CP.allowed(2, False) and CP.allowed(2, True) and not CP.allowed(20, True)
     assert not [i for i in CP.ITEMS if not i.dev_only and i.page not in CP.USER_PAGES]
 
 
@@ -69,7 +69,7 @@ def test_search():
     assert ids("DEADMAN") == ["failsafes"]                                                     # case does not matter
     assert ids("deadman link") == ["failsafes"] and ids("deadman ethernet") == []              # every word must match
     assert ids("plot", False) == ["monitor"] and ids("battery", False) == []                    # user mode searches only what it shows
-    assert "failsafes" in ids("limits") and "failsafes" in ids("ceiling") and "select" in ids("coupled")
+    assert "failsafes" in ids("limits") and "failsafes" in ids("ceiling") and "motors" in ids("coupled")
     assert [i for i in ids("mode")][:1] == ["drive_modes"] or "drive_modes" in ids("mode")
 
 

@@ -100,7 +100,7 @@ class RobotsFrame(ttk.Frame):
         body = tk.Frame(self, bg=T.BG)
         body.pack(fill="both", expand=True)
         body.grid_columnconfigure(0, weight=1)
-        body.grid_columnconfigure(1, minsize=400)
+        body.grid_columnconfigure(1, minsize=440)
         body.grid_rowconfigure(0, weight=1)
         self.cards_panel = self._panel(body)
         self.cards_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
@@ -125,6 +125,8 @@ class RobotsFrame(ttk.Frame):
         self.chk_auto.pack(fill="x", padx=12, pady=(2, 2))                                                                              # shows no tick on Linux
         self.chk_auto.bind("<Button-1>", lambda e: self._toggle_auto())
         self._draw_auto()
+        self.names_host = tk.Frame(self.detail, bg=T.FIELD)              # the application puts the motor names and system configuration controls here
+        self.names_host.pack(fill="x", padx=12, pady=(6, 0))
         tk.Label(self.detail, text="3   APPLY", bg=T.FIELD, fg=T.MUTED, font=("TkDefaultFont", 9, "bold"), anchor="w").pack(fill="x", padx=12, pady=(4, 0))
         row = tk.Frame(self.detail, bg=T.FIELD)
         row.pack(fill="x", padx=12, pady=(0, 4))
@@ -144,8 +146,8 @@ class RobotsFrame(ttk.Frame):
         self.btn_unassign.pack(side="left")
         self.lbl_status = ttk.Label(self, text="", foreground=T.MUTED)
         self.lbl_status.pack(anchor="w", pady=(4, 0))
-        self.names_host = ttk.Frame(self)                              # the application puts the motor names and system configuration controls here
-        self.names_host.pack(fill="x", pady=(8, 0))
+        self.select_host = ttk.Frame(self)                             # the application builds "Select the EtherCAT Device Nodes" here (the node table and the motor tabs)
+        self.select_host.pack(fill="both", expand=True, pady=(8, 0))
 
     # ---------------------------------------------------------------- state
     def _current_robot(self):

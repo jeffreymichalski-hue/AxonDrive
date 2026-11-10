@@ -55,8 +55,19 @@ class ConfigSidebar(tk.Frame):
         self.ent = tk.Entry(self, textvariable=self.var, bg=T.FIELD, fg=T.MUTED, insertbackground=T.TEXT, bd=0, highlightthickness=1,
                             highlightbackground=T.EDGE, highlightcolor=T.ACCENT, font=("TkDefaultFont", 11))
         self.ent.pack(fill="x", padx=6, pady=(4, 8), ipady=5)
-        self.list = tk.Frame(self, bg=T.BG)
-        self.list.pack(fill="both", expand=True, padx=6)
+        # the item list scrolls when the window is too short for every item
+        holder = tk.Frame(self, bg=T.BG); holder.pack(fill="both", expand=True, padx=(6, 0))
+        self.list_canvas = tk.Canvas(holder, bg=T.BG, highlightthickness=0, bd=0)
+        self.list_scroll = ttk.Scrollbar(holder, orient="vertical", command=self.list_canvas.yview)
+        self.list_canvas.configure(yscrollcommand=self._on_list_scroll)
+        self.list_canvas.pack(side="left", fill="both", expand=True)
+        self.list = tk.Frame(self.list_canvas, bg=T.BG)
+        self._list_win = self.list_canvas.create_window((0, 0), window=self.list, anchor="nw")
+        self.list.bind("<Configure>", lambda e: self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all")))
+        self.list_canvas.bind("<Configure>", lambda e: self.list_canvas.itemconfigure(self._list_win, width=e.width))
+        for w in (self.list_canvas, self.list):
+            w.bind("<MouseWheel>", lambda e: self.list_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+            w.bind("<Button-4>", lambda e: self.list_canvas.yview_scroll(-1, "units")); w.bind("<Button-5>", lambda e: self.list_canvas.yview_scroll(1, "units"))
         self._show_placeholder()
         self.var.trace_add("write", lambda *a: self.apply_filter())
         self.ent.bind("<FocusIn>", lambda e: self._hide_placeholder())
@@ -64,6 +75,14 @@ class ConfigSidebar(tk.Frame):
         self.ent.bind("<Escape>", lambda e: self.clear_search())
         self._build_rows()
         self.apply_filter()
+
+    def _on_list_scroll(self, lo, hi):
+        """Show the scrollbar only when the list is taller than the window."""
+        self.list_scroll.set(lo, hi)
+        if float(lo) <= 0.0 and float(hi) >= 1.0:
+            self.list_scroll.pack_forget()
+        elif not self.list_scroll.winfo_ismapped():
+            self.list_scroll.pack(side="right", fill="y")
 
     # ---- search box
     def _show_placeholder(self):
@@ -384,6 +403,54 @@ class OverviewFrame(ttk.Frame):
 
 
 # ---------------------------------------------------------------------------------------------- the sensors page
+class JointFrame(ttk.Frame):
+    """Joint: the coupled motor groups of the loaded configuration (members, allowed skew) and what is planned (config_pages.SECTIONS["joint"])."""
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.sec = CP.SECTIONS["joint"]
+        ttk.Label(self, text=self.sec.intro, wraplength=900, justify="left").pack(anchor="w", pady=(0, 8))
+        self.table = tk.Frame(self, bg=T.BG)
+        self.table.pack(anchor="w", fill="x")
+        if self.sec.planned:
+            ttk.Label(self, text="Planned: " + "; ".join(self.sec.planned) + ".", foreground=T.MUTED, wraplength=900, justify="left").pack(anchor="w", pady=(12, 0))
+        self.refresh()
+
+    def refresh(self):
+        for w in self.table.winfo_children():
+            w.destroy()
+        cfg = self.app.syscfg
+        groups = {}
+        for m in cfg.motors:
+            if getattr(m, "group", ""):
+                groups.setdefault(m.group, []).append(m)
+        single = [m for m in cfg.motors if not getattr(m, "group", "")]
+        heads = ("JOINT", "MOTORS", "TYPE", "ALLOWED SKEW", "TRAVEL")
+        for c, h in enumerate(heads):
+            tk.Label(self.table, text=h, bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 9, "bold"), padx=10, pady=4, anchor="w").grid(row=0, column=c, sticky="ew")
+        rows = []
+        for g in sorted(groups):
+            ms = groups[g]; cpl = (cfg.couplings or {}).get(g, {})
+            unit = "mm" if ms[0].type == "linear" else "deg"
+            rows.append(("coupled group %s" % g, ", ".join(m.label() for m in ms), ms[0].type, "%s %s" % (cpl.get("skew", "-"), unit if cpl.get("skew") is not None else ""), self._travel(ms[0])))
+        for m in single:
+            rows.append((m.label(), m.label(), m.type, "-", self._travel(m)))
+        if not rows:
+            tk.Label(self.table, text="No configuration loaded: connect, or load one on the Robots page.", bg=T.BG, fg=T.MUTED, padx=10, pady=6).grid(row=1, column=0, columnspan=5, sticky="w")
+        for r, vals in enumerate(rows, start=1):
+            for c, v in enumerate(vals):
+                tk.Label(self.table, text=v, bg=T.FIELD, fg=T.TEXT, padx=10, pady=4, anchor="w").grid(row=r, column=c, sticky="ew", pady=1)
+        for c in range(5):
+            self.table.grid_columnconfigure(c, weight=1 if c == 1 else 0)
+
+    @staticmethod
+    def _travel(m):
+        t = getattr(m, "travel", None) or {}
+        if isinstance(t, dict) and t:
+            return ", ".join("%s %s" % (k, v) for k, v in t.items())
+        return "-"
+
+
 class SensorsFrame(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)

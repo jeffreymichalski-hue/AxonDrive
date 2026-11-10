@@ -98,6 +98,7 @@ class Test:
     description: str = ""         # detailed
     dut: Dut = field(default_factory=Dut)
     notes: str = ""               # kept for files written by 0.2.0
+    version: str = ""             # the test's own version, set by its author ("1.2"); shown by AxonFleet beside the result
 
     def __post_init__(self):
         if self.notes and not self.description:
@@ -108,7 +109,7 @@ class Test:
 
     def save(self):
         with open(self.path(), "w") as fh:
-            json.dump({"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type,
+            json.dump({"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type, "version": self.version,
                        "dut": asdict(self.dut), "steps": [asdict(s) for s in self.steps]}, fh, indent=2)
 
     @classmethod
@@ -117,7 +118,7 @@ class Test:
             d = json.load(fh)
         dd = d.get("dut", {}) or {}
         return cls(test_id=d["test_id"], name=d.get("name", d["test_id"]), type=d.get("type", "sequential"),
-                   description=d.get("description", d.get("notes", "")), steps=[Step(**s) for s in d.get("steps", [])],
+                   description=d.get("description", d.get("notes", "")), version=str(d.get("version", "")), steps=[Step(**s) for s in d.get("steps", [])],
                    dut=Dut(name=dd.get("name", ""), part_number=dd.get("part_number", ""), require_serial=bool(dd.get("require_serial", False))))
 
     @classmethod
@@ -567,7 +568,7 @@ class TestEngine:
         except Exception as e:
             self.log("CSV report not written: %s" % e)
         with open(path, "w") as fh:
-            json.dump({"test_id": t.test_id, "name": t.name, "description": t.description, "type": t.type, "outcome": self.outcome,
+            json.dump({"test_id": t.test_id, "name": t.name, "description": t.description, "type": t.type, "outcome": self.outcome, "version": t.version,
                        "dut": {"name": t.dut.name, "part_number": t.dut.part_number, "serial": self.dut_serial},
                        "started": self.started_str, "duration_s": round(time.monotonic() - t0, 2),
                        "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail,

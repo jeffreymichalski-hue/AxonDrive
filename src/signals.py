@@ -5,37 +5,46 @@ the keys of the history and the CSV columns; this module gives each one a label 
 under, its unit for a rotary or a linear drive, and whether it matters for that kind of drive. Standard library only (no Tk)."""
 import re
 
-CATEGORIES = ("Motion", "Electrical", "Control", "Status")
-GROUP_ORDER = {"Motion": ("Position", "Velocity", "Effort"), "Electrical": ("Currents", "Voltages", "Temperatures"),
-               "Control": ("Commands", "Gains", "Mode"), "Status": ("Faults and status", "Sensors", "Link and timing")}
-PRESETS = {"Motion": ("actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"),
-           "Effort": ("actuator__effort__fxp_nm", "actuator__effortDes__fxp", "motor__effort__a__fxp"),
-           "Electrical": ("motor__effort__a__fxp", "vbus_current__a__fxp", "motor__voltage__fxp_v", "driver_fet_temp_A_c"),
-           "Faults": ("diag__faults_0__x", "diag__status_0__x", "ecat_miss_count")}
+CATEGORIES = ("Physical", "Mechanical", "Electrical", "Temperature", "Command", "Encoders / Feedback", "Status")
+GROUP_ORDER = {"Physical": ("Position", "Velocity", "Acceleration"), "Mechanical": ("Effort", "Spring", "Load"), "Electrical": ("Currents", "Voltages", "Power"),
+               "Temperature": ("Drive", "Motor", "Encoder"), "Command": ("Position", "Velocity", "Effort", "Gains", "Mode"),
+               "Encoders / Feedback": ("Absolute encoder", "Quadrature", "Stepper", "Position sensor"), "Status": ("Faults", "Status words", "Link and timing", "Other")}
+PRESETS = {"Physical": ("actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"),
+           "Mechanical": ("actuator__effort__fxp_nm", "actuator__effortDes__fxp", "cmd:cmd__actuator__effort__nm"),
+           "Electrical": ("motor__effort__a__fxp", "vbus_current__a__fxp", "motor__voltage__fxp_v", "slow:bus_voltage__fxp_v"),
+           "Temperature": ("driver_fet_temp_A_c", "driver_fet_temp_B_c", "driver_fet_temp_C_c", "motor__core_2_temp_c"),
+           "Faults": ("diag__faults_0__x", "diag__status_0__x", "status_word", "ecat_miss_count")}
 
 _RULES = [
     # (pattern on the bare name, category, group, label, rotary unit, linear unit, kinds)
-    (r"^cmd__actuator__position", "Control", "Commands", "Commanded position", "rad", "m", "both"),
-    (r"^cmd__actuator__velocity", "Control", "Commands", "Commanded velocity", "rad/s", "m/s", "both"),
-    (r"^cmd__actuator__effort", "Control", "Commands", "Commanded effort", "N m", "N", "both"),
-    (r"^cmd__motor__position", "Control", "Commands", "Commanded motor angle", "rad", "rad", "both"),
-    (r"^cmd__motor__velocity", "Control", "Commands", "Commanded motor speed", "rad/s", "rad/s", "both"),
-    (r"^cmd__motor__effort", "Control", "Commands", "Commanded motor current", "A", "A", "both"),
-    (r"^gain__actuator_impedance_kp", "Control", "Gains", "Stiffness Kp", "N m/rad", "N/m", "both"),
-    (r"^gain__actuator_impedance_kd", "Control", "Gains", "Damping Kd", "N m s/rad", "N s/m", "both"),
-    (r"^control_mode$", "Control", "Mode", "Control mode", "", "", "both"),
-    (r"^control_word$", "Control", "Mode", "Control word", "", "", "both"),
-    (r"^status_word$", "Status", "Faults and status", "Status word", "", "", "both"),
-    (r"^actuator__position", "Motion", "Position", "Output position", "rad", "m", "both"),
-    (r"^aps__position", "Motion", "Position", "Absolute sensor position", "rad", "m", "both"),
-    (r"^motor__position", "Motion", "Position", "Motor angle", "rad", "rad", "both"),
-    (r"^A1339_angle", "Status", "Sensors", "Encoder angle (A1339)", "deg", "deg", "rotary"),
-    (r"^quad_", "Status", "Sensors", None, "", "", "both"),
-    (r"^stepper_position", "Status", "Sensors", "Stepper position", "", "", "linear"),
-    (r"^actuator__velocity", "Motion", "Velocity", "Output velocity", "rad/s", "m/s", "both"),
-    (r"^motor__velocity", "Motion", "Velocity", "Motor speed", "rad/s", "rad/s", "both"),
-    (r"^actuator__effortDes", "Motion", "Effort", "Desired effort", "N m", "N", "both"),
-    (r"^actuator__effort", "Motion", "Effort", "Output effort", "N m", "N", "both"),
+    (r"^cmd__actuator__position", "Command", "Position", "Commanded position", "rad", "m", "both"),
+    (r"^cmd__actuator__velocity", "Command", "Velocity", "Commanded velocity", "rad/s", "m/s", "both"),
+    (r"^cmd__actuator__effort", "Command", "Effort", "Commanded effort", "N m", "N", "both"),
+    (r"^cmd__motor__position", "Command", "Position", "Commanded motor angle", "rad", "rad", "both"),
+    (r"^cmd__motor__velocity", "Command", "Velocity", "Commanded motor speed", "rad/s", "rad/s", "both"),
+    (r"^cmd__motor__effort", "Command", "Effort", "Commanded motor current", "A", "A", "both"),
+    (r"^cmd__joint__position", "Command", "Position", "Commanded joint position", "rad", "m", "both"),
+    (r"^cmd__joint__velocity", "Command", "Velocity", "Commanded joint velocity", "rad/s", "m/s", "both"),
+    (r"^cmd__joint__effort", "Command", "Effort", "Commanded joint effort", "N m", "N", "both"),
+    (r"^gain__actuator_impedance_kp", "Command", "Gains", "Stiffness Kp", "N m/rad", "N/m", "both"),
+    (r"^gain__actuator_impedance_kd", "Command", "Gains", "Damping Kd", "N m s/rad", "N s/m", "both"),
+    (r"^gain__", "Command", "Gains", None, "", "", "both"),
+    (r"^control_mode$", "Command", "Mode", "Control mode", "", "", "both"),
+    (r"^control_word$", "Command", "Mode", "Control word", "", "", "both"),
+    (r"^status_word$", "Status", "Status words", "Status word", "", "", "both"),
+    (r"^actuator__position", "Physical", "Position", "Output position", "rad", "m", "both"),
+    (r"^joint__position", "Physical", "Position", "Joint position", "rad", "m", "both"),
+    (r"^motor__position", "Physical", "Position", "Motor angle", "rad", "rad", "both"),
+    (r"^aps__position", "Encoders / Feedback", "Position sensor", "Absolute position sensor", "rad", "m", "both"),
+    (r"^actuator__velocity", "Physical", "Velocity", "Output velocity", "rad/s", "m/s", "both"),
+    (r"^joint__velocity", "Physical", "Velocity", "Joint velocity", "rad/s", "m/s", "both"),
+    (r"^motor__velocity", "Physical", "Velocity", "Motor speed", "rad/s", "rad/s", "both"),
+    (r"^actuator__accel|^motor__accel|^joint__accel", "Physical", "Acceleration", None, "rad/s\u00b2", "m/s\u00b2", "both"),
+    (r"^actuator__effortDes", "Mechanical", "Effort", "Desired effort", "N m", "N", "both"),
+    (r"^actuator__effort", "Mechanical", "Effort", "Output effort", "N m", "N", "both"),
+    (r"^joint__effort", "Mechanical", "Effort", "Joint effort", "N m", "N", "both"),
+    (r"^spring|^actuator__spring", "Mechanical", "Spring", None, "N m", "N", "both"),
+    (r"^load|^force_sensor", "Mechanical", "Load", None, "N", "N", "both"),
     (r"^motor__effortDes", "Electrical", "Currents", "Desired motor current", "A", "A", "both"),
     (r"^motor__effort", "Electrical", "Currents", "Motor current (q)", "A", "A", "both"),
     (r"^motor__phase_current_([ABC])_a", "Electrical", "Currents", "Phase \\1 current", "A", "A", "both"),
@@ -43,13 +52,20 @@ _RULES = [
     (r"^motor__voltage", "Electrical", "Voltages", "Motor voltage", "V", "V", "both"),
     (r"^bus_voltage", "Electrical", "Voltages", "Bus voltage", "V", "V", "both"),
     (r"^diag__ref1p5", "Electrical", "Voltages", "1.5 V reference", "V", "V", "both"),
-    (r"^driver_fet_temp_([ABC])_c", "Electrical", "Temperatures", "FET \\1 temperature", "C", "C", "both"),
-    (r"^motor__core_2_temp", "Electrical", "Temperatures", "Motor core temperature", "C", "C", "both"),
-    (r"^A1339_temp", "Electrical", "Temperatures", "Encoder temperature", "C", "C", "rotary"),
-    (r"^diag__faults", "Status", "Faults and status", "Faults", "", "", "both"),
-    (r"^diag__status", "Status", "Faults and status", "Status flags", "", "", "both"),
-    (r"^A1339_(error|status|warning)$", "Status", "Sensors", "Encoder \\1 (A1339)", "", "", "rotary"),
-    (r"^A1339_field_strength", "Status", "Sensors", "Encoder field strength", "mT", "mT", "rotary"),
+    (r"^power|^vbus_power", "Electrical", "Power", None, "W", "W", "both"),
+    (r"^driver_fet_temp_([ABC])_c", "Temperature", "Drive", "FET \\1 temperature", "C", "C", "both"),
+    (r"^driver_temp|^board_temp", "Temperature", "Drive", None, "C", "C", "both"),
+    (r"^motor__core_2_temp", "Temperature", "Motor", "Motor core temperature", "C", "C", "both"),
+    (r"^motor__.*temp", "Temperature", "Motor", None, "C", "C", "both"),
+    (r"^A1339_temp", "Temperature", "Encoder", "Encoder temperature", "C", "C", "rotary"),
+    (r"^A1339_angle", "Encoders / Feedback", "Absolute encoder", "Encoder angle (A1339)", "deg", "deg", "rotary"),
+    (r"^A1339_(error|status|warning)$", "Encoders / Feedback", "Absolute encoder", "Encoder \\1 (A1339)", "", "", "rotary"),
+    (r"^A1339_field_strength", "Encoders / Feedback", "Absolute encoder", "Encoder field strength", "mT", "mT", "rotary"),
+    (r"^A1339", "Encoders / Feedback", "Absolute encoder", None, "", "", "rotary"),
+    (r"^quad_", "Encoders / Feedback", "Quadrature", None, "", "", "both"),
+    (r"^stepper", "Encoders / Feedback", "Stepper", None, "", "", "linear"),
+    (r"^diag__faults", "Status", "Faults", "Faults", "", "", "both"),
+    (r"^diag__status", "Status", "Status words", "Status flags", "", "", "both"),
     (r"^ecat_miss_count", "Status", "Link and timing", "EtherCAT misses", "", "", "both"),
     (r"^loop_dt_ns", "Status", "Link and timing", "Loop period", "ns", "ns", "both"),
     (r"^packet_counter", "Status", "Link and timing", "Packet counter", "", "", "both"),
@@ -71,14 +87,20 @@ def describe(name, drive="rotary"):
         m = rx.match(bare)
         if m:
             lab = (rx.sub(label, bare) if label and "\\" in label else label) or _plain(bare)
-            if source == "command" and cat != "Control":
+            if source == "command" and cat != "Command":
                 lab = "Commanded " + lab[0].lower() + lab[1:]
-                cat, grp = "Control", "Commands"
+                cat, grp = "Command", grp if grp in GROUP_ORDER["Command"] else "Mode"
             if source == "slow":
                 lab += " (slow)"
             unit = ul if drive == "linear" else ur
             return {"name": name, "label": lab, "category": cat, "group": grp, "unit": unit, "applies": kinds in ("both", drive), "source": source}
     return {"name": name, "label": _plain(bare) + (" (slow)" if source == "slow" else ""), "category": "Status", "group": "Other", "unit": "", "applies": True, "source": source}
+
+
+def export_rules():
+    """The catalog as plain data, for AxonFleet's page (web/signal_rules.json): the same rules, so both programs group and name alike."""
+    return {"categories": list(CATEGORIES), "group_order": {k: list(v) for k, v in GROUP_ORDER.items()}, "presets": {k: list(v) for k, v in PRESETS.items()},
+            "rules": [{"pattern": p, "category": c, "group": g, "label": l, "unit_rotary": ur, "unit_linear": ul, "kinds": k} for p, c, g, l, ur, ul, k in _RULES]}
 
 
 def _plain(bare):

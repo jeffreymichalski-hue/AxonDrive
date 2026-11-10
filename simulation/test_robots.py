@@ -191,11 +191,11 @@ def test_the_robots_page_is_wired_in_source():
     assert '"9  Robots"' in gui and "self._p_robots()]" in gui and "def _p_robots(self):" in gui
     assert 'self.page_widgets[CP.PAGE["robots"]] = self.robots_frame' in gui and "robot: %s" in gui
     assert 'outer, f = self._scroll_panel("9  Robots")' in gui and "def auto_select_motors(self):" in gui                 # the page scrolls; the app can select the motors
-    for need in ("def _build_names_box(self, parent):", "self._build_names_box(self.robots_frame.names_host)", "def _after_connect(self):", "lambda: self._open(auto=False)",
+    for need in ("def _build_names_box(self, parent):", "self._build_names_box(self.robots_frame.names_host)", "self._build_select_content(self.robots_frame.select_host)", "def _after_connect(self):", "lambda: self._open(auto=False)",
                  "self._auto_after_connect = auto", "rf.auto_setup()", 'text="Browse ..."'):
         assert need in gui, need
     assert gui.index("def _build_names_box") > gui.index("def _p_interface") and "self.names_box = ttk.LabelFrame(f," not in gui         # no longer built on the Connection page
-    for need in ("def auto_setup(self):", "def _load_file(self):", "def _apply_config(self, c, r, confirm=True):", "R.matching_configs(found)", "self.names_host = ttk.Frame(self)",
+    for need in ("def auto_setup(self):", "def _load_file(self):", "def _apply_config(self, c, r, confirm=True):", "R.matching_configs(found)", "self.names_host = tk.Frame(self.detail, bg=T.FIELD)", "self.select_host = ttk.Frame(self)",
                  "Load file ...", "self.app.auto_select_motors()", "def _select_now(self):", "def _toggle_auto(self):", "3   APPLY", "1   CHOOSE THE ROBOT",
                  "self.app._try_load_syscfg(c.path)", "self.app._save_syscfg_as()", "R.tag_file(c.path, r.id)", "R.list_configs()"):
         assert need in gp, need

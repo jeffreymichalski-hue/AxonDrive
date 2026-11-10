@@ -31,6 +31,14 @@
 | 0.8.22 | **AxonFleet link** (`fleetlink.py`): AxonDrive announces itself on the LAN, answers the fleet's Scan and Import, receives configurations the fleet pushes (into systems/, nothing loads by itself) and reports live activity every 5 s; switched off with `AXONDRIVE_NO_FLEET=1`; the simulator announces as sim-<hostname> |
 | 0.8.23 | the fleet link also sends every **Status Log** line (the fleet keeps a searchable log of every session) and, when a test ends, its **report and the Monitor's recording** of every motor (50 Hz) to the fleet's test repository |
 | 0.8.24 | **Session recording and analysis**: every motor is recorded for the whole of a test (`reports/<test>_monitor_<motor>.csv`, 400 Hz, however long the test) and analyzed when it ends (`<test>_analysis.json`: per-signal statistics and the tracking error); recording, analysis and files go to the fleet. **Monitor's signal picker rebuilt**: plain names with units, grouped Motion / Electrical / Control / Status with subgroups, presets, rotary-only signals hidden for a linear drive and the other way round; hover a name for the raw field |
+| 0.8.25 | the fleet link logs a failed report once ("cannot report to ...; check fleet_url in fleet.json") |
+| 0.8.26 | tests carry a **version** field (`"version": "1.2"` in the test file, written to the report; AxonFleet shows it beside each result, or the AxonDrive version when a test has none) |
+| 0.8.27 | Monitor's signal picker regrouped: **Physical, Mechanical, Electrical, Temperature, Command, Encoders / Feedback, Status** with subgroups; a **raw field names** switch; presets per category. `tools/export_signal_rules.py` hands the same catalog to AxonFleet |
+| 0.8.28 | a test saved without a description gets a one-line default (name, step count, step kinds, DUT), editable in the test editor; the shipped tests' descriptions shortened to one line |
+| 0.8.29 | Robots page rearranged: the motor names and system configuration box sits in the right column above Apply; the **EtherCAT node table** (tick, name, couple, Select and Read Node Information, the motor PDO tabs) is at the foot of the Robots page; the Select sidebar item just points there |
+| 0.8.30 | sidebar: **Select removed** (its table is on the Robots page), **Motors** (enable, faults, gains) and **Moves** (define and run moves, home) are separate items, a new **Joint** page lists the coupled groups and single motors of the configuration; the sidebar list **scrolls** when the window is too short |
+| 0.8.31 | **fix: a test run from a cold window froze the application** at its first enable step: the engine's thread read the Move page's coupling switch through Tk, which deadlocks; it reads a plain copy now, and a stand-in test guards the engine's paths against Tk reads |
+| 0.8.32 | **fix: the application stalled during a test once the Monitor history was full**: the session recorder copied the whole 120 s history every second under the master's lock; it now takes only the new samples (a few ms) |
 
 ## 2. Testing this version
 
@@ -40,7 +48,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.24 and the menu footer reads v0.8.24.
+- [ ] The window title reads AxonDrive 0.8.32 and the menu footer reads v0.8.32.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.
@@ -74,7 +82,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Session recording, analysis and the signal picker
 
-- [ ] Monitor, **Signals to plot**: four boxes (Motion, Electrical, Control, Status) with subgroups; names read "Output position  [rad]", "Motor current (q)  [A]", "Stiffness Kp  [N m/rad]"; hovering a name shows the raw field. Press **Motion**: position, commanded position and velocity are ticked and plotted. With a linear motor active the units read m, m/s, N and the encoder (A1339) signals are gone; with a rotary one they are back.
+- [ ] Monitor, **Signals to plot**: seven boxes (Physical, Mechanical, Electrical, Temperature, Command, Encoders / Feedback, Status) with subgroups; names read "Output position  [rad]", "Motor current (q)  [A]", "Stiffness Kp  [N m/rad]"; hovering a name shows the raw field, and **raw field names** switches the whole panel to them. Press **Physical**: position, commanded position and velocity are ticked and plotted. With a linear motor active the units read m, m/s, N and the encoder (A1339) signals are gone; with a rotary one they are back.
 - [ ] Run `t_R001`. The Status Log says "recording 3 motor(s) for the test"; when it ends, "analysis ML_001: ... tracking error: max ... rms ..." for each motor, and `reports/` holds `<test>_monitor_ML_001.csv` (and _002, _003) with the whole test, plus `<test>_analysis.json`.
 - [ ] A test longer than two minutes (run `t_R001` twice back to back, or a longer one): the recording covers all of it, not the last 120 s.
 - [ ] In the fleet, **Tests**, open the result: an Analysis section per motor (tracking error, then statistics by group), "Files on this machine" links that open the report text and the recordings, and the signal plot with plain names.

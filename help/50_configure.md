@@ -6,7 +6,7 @@
 
 Choose **Configure** on the launch screen and the application opens **on the Robots page** - the robot comes first - with a list down the left, like QGroundControl's Vehicle Configuration view. Click an item to open its page. The line under the banner says what the page is for; on the Motors pages it also carries the tabs **Enable** and **Move**.
 
-The items are: **Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**; under the divider **Parameters, Firmware, Test** and **Monitor**. User mode shows only Test and Monitor.
+The items are: **Overview, Connection, Robots, Motors, Moves, Joint, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**; under the divider **Parameters, Firmware, Test** and **Monitor**. User mode shows only Test and Monitor.
 
 The box at the top, **Search configuration...**, filters the list as you type. It matches an item's name and keywords, the explanation of its page, and the name and explanation of every parameter that page holds: type `deadman` and Failsafes is left; type `kp` and Drive Modes. **Esc** clears the box.
 
@@ -22,16 +22,19 @@ The EtherCAT interfaces. Tick the Ethernet interfaces that have motors on them (
 
 ## Select
 
-Choose the motors to use by hand. (The **Robots** page does this for you: right after a connect, or when it applies a robot's system configuration, it ticks every Axon found and presses the button below.) Tick the motors, rename them (double-click), put mechanically coupled motors of one type in a group, then press **Select and Read Node Information**: each motor's object dictionary, PDO layout and scales are read, its cyclic exchange starts, and the top bar changes to **Connected - N motor(s)**. Every motor receives its limits here, from the configuration or the defaults for its type.
+The node table moved to the foot of the Robots page in 0.8.29 (see the Robots guide): tick the motors, name them, group the coupled ones, and press Select and Read Node Information there. The Robots page's Apply does the same selection by itself.
 
 ## Motors
 
-Two pages for driving the motors, as tabs under the banner line:
+Enable and disable the drives, reset faults, and set the gains a drive holds with. One tab per selected motor; the tab that is showing is the motor the Moves and Monitor pages act on.
 
-- **Enable** - the drive state of every motor, with Enable, Disable and Fault reset (and the all buttons).
-- **Move** - move definitions, manual controls, Find Home and Go Home.
+## Moves
 
-Select and the limits have their own sidebar items (Select, and Failsafes). Each page is described in [Training, Part 2](Training_2_Developer_Mode.md).
+Define a move (ramp, hold, sine: limits, speed, amplitude, period, gains), run it by hand with Go and Stop, Find Home and Go Home, and **Save as move** to add it under a name to the motor's moves in the system configuration, which tests then reference. Moves was a tab of Motors until 0.8.29; it is its own page now.
+
+## Joint
+
+A joint is what moves: one motor, or coupled motors that act as one. The page lists the joints of the loaded configuration (coupled groups with their members and allowed skew, and the single motors) with their travel. Planned: a name per joint, joint travel limits in joint units, kinematic sign and ratio per motor, and the order of joints along a robot.
 
 ## Sensors
 

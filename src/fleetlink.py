@@ -211,6 +211,8 @@ class FleetLink:
             jp = os.path.splitext(eng.csv_path)[0] + ".json" if getattr(eng, "csv_path", "") else ""
             if jp and os.path.exists(jp):
                 report = json.load(open(jp, encoding="utf-8"))
+            if report is not None:
+                report.setdefault("axondrive", _version())
             if report is None:
                 report = {"test_id": t.test_id, "name": t.name, "outcome": eng.outcome, "started": eng.started_str,
                           "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail} for r in eng.results]}
@@ -263,11 +265,15 @@ class FleetLink:
         return "\n".join(lines)
 
     def _report_loop(self):
+        failing = False
         while not self._stop.wait(REPORT_S):
             try:
                 self.report_once()
-            except Exception:
-                pass
+                if failing:
+                    self._log("fleet link: reporting to %s again" % self.file.get("fleet_url")); failing = False
+            except Exception as e:
+                if not failing and self.file.get("key"):
+                    self._log("fleet link: cannot report to %s (%s); check fleet_url in fleet.json" % (self.file.get("fleet_url"), e)); failing = True
 
     # ---------------------------------------------------------------- what the fleet may do to me
     def accept_key(self, key, fleet_url, robot_id=None):
@@ -335,23 +341,27 @@ class SessionRecorder:
         self._thread = threading.Thread(target=self._loop, daemon=True); self._thread.start()
 
     def _drain(self):
+        """Append the samples that arrived since the last pass. Only the new tail is copied under the master's lock (a few hundred samples),
+        never the whole 120 s history: copying that once a second starved the cycle thread and froze the application (0.8.31)."""
+        from itertools import islice
         for lab, st in self._state.items():
             m = st["m"]
             with m.lock:
-                ts = list(m.hist_t)
-                cols = {k: list(m.hist[k]) for k in st["keys"] if k in m.hist}
-            start = 0
-            if st["last_t"] is not None:
-                while start < len(ts) and ts[start] <= st["last_t"]:
-                    start += 1
-            if start >= len(ts):
-                continue
+                n_new = 0
+                last = st["last_t"]
+                for t in reversed(m.hist_t):                           # count the samples newer than the last one taken
+                    if last is not None and t <= last:
+                        break
+                    n_new += 1
+                if not n_new:
+                    continue
+                ts = list(islice(reversed(m.hist_t), n_new))[::-1]
+                cols = {k: list(islice(reversed(m.hist[k]), n_new))[::-1] for k in st["keys"] if k in m.hist}
             if st["t0"] is None:
-                st["t0"] = ts[start]
-            n = len(ts)
+                st["t0"] = ts[0]
             lines = []
-            for i in range(start, n):
-                lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"]))
+            for i, t in enumerate(ts):
+                lines.append("%.4f," % (t - st["t0"]) + ",".join(("%.6g" % cols[k][i]) if (k in cols and i < len(cols[k])) else "" for k in st["keys"]))
             st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
 
     def _loop(self):
