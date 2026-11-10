@@ -46,6 +46,11 @@
 | 0.8.37 | **fix: a test run from a cold window froze the display.** The engine's system step called Tk from its own thread (`after`), which wedged Tcl's event loop; worker threads now hand work to the Tk thread through `ui_call`, and a test forbids any direct Tk call from a worker (the Move page workers, the Monitor save and the fleet push used the same pattern and are moved too) |
 | 0.8.38 | every connect (Connect button, Rescan, a test's system step) writes "connect: opening the buses" to the Status Log, and the trace names the caller, to find a connect loop |
 | 0.8.39 | **fix: the display froze during a test run from a cold window** (bisected to 0.8.32): the session recorder read the motors' history ring while the cycle thread wrote it; the master now hands each sample to the recorder through its own queue (a tap), with no lock and no shared iteration |
+| 0.8.40 | the recorder's tap carries the same row as the history (the `cmd:` columns too; 0.8.39 raised KeyError every pass); the fleet link's HTTP server no longer does a reverse DNS lookup on start (it blocked the window for seconds); `tools/stack.sh` prints the display thread's native backtrace with gdb |
+| 0.8.41 | the session recorder is 0.8.31's again (copy the ring under the lock, write the new tail): the two cheaper drains of 0.8.32 and 0.8.39 both froze the window on a test run from cold, 0.8.31's never did; a test pins it |
+| 0.8.42 | **fix: the window froze when a test was run from cold with the simulator**: the connect destroyed and recreated the simulator window, and mapping that new window with the engine's threads busy hung Tk (seen with gdb, inside MapFrame of the Tk build in /usr/local). The simulator window is now created once and kept; a connect only redraws it, and nothing on a test's path opens a window. Open it from the Simulator button, before or after a test |
+| 0.8.43 | the Progress table redraws a row only when its status or detail changes (it was rewritten every 50 ms for the whole test, keeping Tk and X busy); `run_axondrive.py` calls `XInitThreads()` before Tk opens the display |
+| 0.8.44 | the **result screen is drawn inside the application window** (it was a new toplevel; opening one as the test's threads wound down froze the window on the Tk build in /usr/local, as the simulator window did on connect). Same colored PASS/FAIL panel, same buttons |
 
 ## 2. Testing this version
 
@@ -55,7 +60,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.39 and the menu footer reads v0.8.39.
+- [ ] The window title reads AxonDrive 0.8.44 and the menu footer reads v0.8.44.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.

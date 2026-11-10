@@ -91,7 +91,7 @@ class FleetLink:
         if not self.enabled:
             return
         try:
-            self.server = ThreadingHTTPServer(("0.0.0.0", self.port), _handler(self))
+            self.server = _QuietServer(("0.0.0.0", self.port), _handler(self))      # no getfqdn: a DNS lookup blocked the window for seconds
             self.port = self.server.server_address[1]
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
         except OSError as e:
@@ -310,6 +310,17 @@ class FleetLink:
         return True, {"path": path, "hash": self.file.data["assigned_hash"]}
 
 
+class _QuietServer(ThreadingHTTPServer):
+    """HTTPServer.server_bind calls socket.getfqdn(), a reverse DNS lookup that can block for seconds on a laptop with several
+    interfaces and no resolver; the window starts the server on the Tk thread, so the lookup is skipped."""
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 class SessionRecorder:
     """Records every motor's 400 Hz history to a CSV for the whole of a test, however long: a thread drains each master's ring every second,
     from the moment the test starts to the moment it ends. Files: reports/<test stem>_monitor_<motor>.csv, next to the test's report."""
@@ -328,37 +339,39 @@ class SessionRecorder:
     def start(self):
         os.makedirs(os.path.dirname(self.stem) or ".", exist_ok=True)
         self._state = {}
-        from collections import deque
         for m in self.masters:
             lab = self._label(m)
             path = "%s_monitor_%s.csv" % (self.stem, lab)
             with m.lock:
                 keys = sorted(m.hist.keys())
+                last_t = m.hist_t[-1] if m.hist_t else None
             fh = open(path, "w", encoding="utf-8")
             fh.write("t_s," + ",".join(keys) + "\n")
-            tap = deque()
-            self._state[lab] = {"m": m, "keys": keys, "fh": fh, "t0": None, "rows": 0, "tap": tap}
+            self._state[lab] = {"m": m, "keys": keys, "last_t": last_t, "fh": fh, "t0": None, "rows": 0}
             self.paths[lab] = path
-            m.add_tap(tap)                                             # the cycle thread appends every sample from now on
         self._thread = threading.Thread(target=self._loop, daemon=True); self._thread.start()
 
     def _drain(self):
-        """Write the samples the cycle thread has queued since the last pass. Only this thread pops the queue and only the cycle thread
-        appends to it, so there is no lock and no shared iteration (0.8.32 read the ring while the cycle thread wrote it; the window froze)."""
-        nan = float("nan")
+        """0.8.31's drain, kept on purpose: the whole ring is copied under the master's lock and the new tail written. Two cheaper
+        drains (0.8.32: read the new tail in place; 0.8.39: a per-sample tap) both froze the window on the cold-start test; this one never has."""
         for lab, st in self._state.items():
-            tap, keys = st["tap"], st["keys"]
+            m = st["m"]
+            with m.lock:
+                ts = list(m.hist_t)
+                cols = {k: list(m.hist[k]) for k in st["keys"] if k in m.hist}
+            start = 0
+            if st["last_t"] is not None:
+                while start < len(ts) and ts[start] <= st["last_t"]:
+                    start += 1
+            if start >= len(ts):
+                continue
+            if st["t0"] is None:
+                st["t0"] = ts[start]
+            n = len(ts)
             lines = []
-            while tap:
-                try:
-                    t, tele = tap.popleft()
-                except IndexError:
-                    break
-                if st["t0"] is None:
-                    st["t0"] = t
-                lines.append("%.4f," % (t - st["t0"]) + ",".join(("%.6g" % tele[k]) if isinstance(tele.get(k, nan), (int, float)) else "" for k in keys))
-            if lines:
-                st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines)
+            for i in range(start, n):
+                lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"]))
+            st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
 
     def _loop(self):
         from .trace import trace
@@ -372,11 +385,6 @@ class SessionRecorder:
     def stop(self):
         """Stop, drain the last second, close the files. Returns {motor label: {"path", "rows"}}."""
         self._stop.set()
-        for st in getattr(self, "_state", {}).values():
-            try:
-                st["m"].remove_tap(st["tap"])
-            except Exception:
-                pass
         if self._thread is not None:
             self._thread.join(timeout=5)
         try:

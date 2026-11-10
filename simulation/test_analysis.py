@@ -32,19 +32,11 @@ class M:
         self.hist_t = deque(maxlen=400 * 120); self.hist = {"actuator__position__fxp_rad": deque(maxlen=400 * 120), "cmd:cmd__actuator__position__rad": deque(maxlen=400 * 120)}
         self.t = 0.0
         self.feed(n)
-    def add_tap(self, d):
-        self._taps = getattr(self, "_taps", []) + [d]
-    def remove_tap(self, d):
-        self._taps = [x for x in getattr(self, "_taps", []) if x is not d]
     def feed(self, n):
-        for _ in range(n):                                                        # like the master: appends outside the lock, taps first
-            self.t += 0.0025
-            tele = {"cmd:cmd__actuator__position__rad": math.sin(self.t), "actuator__position__fxp_rad": math.sin(self.t) + 0.01}
-            for tp in getattr(self, "_taps", []):
-                tp.append((self.t, tele))
-            self.hist_t.append(self.t)
-            for k, v in tele.items():
-                self.hist[k].append(v)
+        with self.lock:
+            for _ in range(n):
+                self.t += 0.0025; self.hist_t.append(self.t)
+                self.hist["cmd:cmd__actuator__position__rad"].append(math.sin(self.t)); self.hist["actuator__position__fxp_rad"].append(math.sin(self.t) + 0.01)
 
 
 def test_recorder_captures_the_whole_test_and_analysis_finds_the_tracking_error():
@@ -66,17 +58,15 @@ def test_recorder_captures_the_whole_test_and_analysis_finds_the_tracking_error(
     a2 = AN.analyze([], {}, "rotary"); assert a2["samples"] == 0 and a2["signals"] == {}
 
 
-def test_recorder_takes_samples_from_a_tap_not_the_ring():
-    """The cycle thread appends to the ring without the lock; the recorder must never iterate it. It gets its own queue (a tap) instead."""
-    import time
+def test_recorder_is_the_0_8_31_one():
+    """The recorder copies the ring under the lock and writes the new tail (0.8.31). Other drains froze the window; this one must stay."""
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "fleetlink.py")).read()
+    assert "ts = list(m.hist_t)" in src and "add_tap" not in src and "islice" not in src
     m = M("ML_001", n=400 * 120)                                                  # a full ring
     rec = FL.SessionRecorder([m], os.path.join(tempfile.mkdtemp(), "x")); rec.start()
-    assert len(getattr(m, "_taps", [])) == 1 and rec._state["ML_001"]["tap"] is m._taps[0]
-    m.feed(400)                                                                   # one second of new samples
-    t = time.time(); rec._drain(); dt = time.time() - t
-    assert rec._state["ML_001"]["rows"] == 400 and dt < 0.2 and len(m._taps[0]) == 0   # all taken, queue empty, cheap
-    files = rec.stop()
-    assert files["ML_001"]["rows"] == 400 and m._taps == []                      # the tap is removed when the recording stops
+    m.feed(400); rec._drain()
+    assert rec._state["ML_001"]["rows"] == 400                                    # one second of new samples, nothing older
+    assert rec.stop()["ML_001"]["rows"] == 400
 
 
 if __name__ == "__main__":

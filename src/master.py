@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.39"
+__version__ = "0.8.44"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -636,7 +636,6 @@ class AxonMaster:
         self.dup_frame_rate = 0.0                              # fraction of repeated frames, last 10 s window
         self._dup_warned_t = 0.0
         self.hist: Dict[str, deque] = {}                      # field -> values, same length as hist_t
-        self._taps = []                                       # recorders: each gets (t, tele) per cycle (see add_tap)
         self.gear_ratio = 80.0          # rotary: motor rad per output rad; linear: motor rad per output metre
         self.motor_type = "rotary"      # "rotary" | "linear" - set at select from the field names
         self.multi_bus = False          # set by the GUI when this master is one of several (one per NIC)
@@ -1585,24 +1584,11 @@ class AxonMaster:
                          "typical of a USB adapter; the slave counts them in ecat_miss_count) - readings and forces are right, "
                          "tracking-error figures carry the extra jitter" % (getattr(self, "bus_name", "") or "bus", 100.0 * self.dup_frame_rate))
 
-    def add_tap(self, d):
-        """A recorder's queue: from now on every cycle appends (monotonic time, telemetry dict) to it. The cycle thread only appends and
-        the recorder only pops, so no lock and no shared iteration (the 0.8.32 recorder read the ring while this thread wrote it)."""
-        self._taps.append(d)
-
-    def remove_tap(self, d):
-        try:
-            self._taps.remove(d)
-        except ValueError:
-            pass
-
     def _record(self, tele: Dict[str, float]):
         """Append every numeric field to the 400 Hz history (the Monitor page plots from here).
         Every column gets exactly one value per cycle (NaN for a field that did not arrive), so
         the columns stay aligned with hist_t however long the ring has been full."""
         now = time.monotonic()
-        for tp in self._taps:
-            tp.append((now, tele))
         self.hist_t.append(now)
         n = len(self.hist_t)
         seen = set()

@@ -215,9 +215,16 @@ class TestPagesMixin:
             fl.start_session_recording(self.engine, masters)
         if not self.engine.test:
             return
+        shown = getattr(self, "_prog_shown", None)
+        if shown is None or getattr(self, "_prog_shown_for", None) is not self.engine.results:
+            shown = {}; self._prog_shown = shown; self._prog_shown_for = self.engine.results
         for r in self.engine.results:
+            key = (r.status, r.detail[:120])
+            if shown.get(r.index) == key:
+                continue                                                        # unchanged: no redraw (every 50 ms it kept Tk and X busy for the whole test)
             if self.tree_prog.exists(str(r.index)):
                 self.tree_prog.item(str(r.index), values=(r.index + 1, r.label, r.status, r.detail[:120]), tags=(r.status,))
+                shown[r.index] = key
         if not self.engine.running and self.engine.outcome and self.engine.outcome != "running":
             self.lbl_test_outcome.configure(text=self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
@@ -247,9 +254,11 @@ class TestPagesMixin:
         self._hide_result_screen()
         self._fleet_last_test, self._fleet_last_result = t.test_id, str(eng.outcome or "")        # for the fleet's live activity and alerts
         bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
-        w = tk.Toplevel(self, bg=bg); w.title("%s - Result" % t.test_id); w.transient(self)
-        w.geometry("1100x640+%d+%d" % (self.winfo_rootx() + 120, self.winfo_rooty() + 160))
-        w.protocol("WM_DELETE_WINDOW", self._hide_result_screen)
+        # drawn INSIDE the application window, not as a new toplevel: mapping a toplevel while the engine's threads wind down hung Tk
+        # on the /usr/local build (gdb: MapFrame), exactly as the simulator window did on the connect (0.8.44)
+        w = tk.Frame(self, bg=bg, bd=2, relief="ridge")
+        w.place(relx=0.5, rely=0.5, anchor="center", width=1100, height=640)
+        w.lift()
         self.result_screen = w
         f = tk.Frame(w, bg=bg); f.pack(fill="both", expand=True)
         logo = self._load_logo(128)
@@ -299,7 +308,7 @@ class TestPagesMixin:
         from . import __version__
         tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
         f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
-        w.grab_set(); w.focus_set()
+        w.focus_set()
 
     def _next_dut(self):
         """Close the result and return to the Test page ready to Run. The motors stay exactly as the test

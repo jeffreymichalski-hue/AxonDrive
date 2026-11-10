@@ -124,9 +124,16 @@ def test_status_panel_renders_and_follows_the_snapshot():
 
 
 def test_status_colours_suit_the_dark_panel():
-    assert L._rgb("black") == L.TEXT and L._rgb("") == L.TEXT and L._rgb("#666") == L.TEXT
-    r, g, b, a = L._rgb("#c92a2a")
-    assert r > 201 and a == 255                                                      # lightened, still red
+    was_light = L._light
+    L.use_palette("dark")                                                            # the machine's Settings may have chosen the light theme
+    try:
+        assert L._rgb("black") == L.TEXT and L._rgb("") == L.TEXT and L._rgb("#666") == L.TEXT
+        r, g, b, a = L._rgb("#c92a2a")
+        assert r > 201 and a == 255                                                  # lightened, still red
+        L.use_palette("light")
+        assert L._rgb("#c92a2a")[:3] == (0xc9, 0x2a, 0x2a)                           # on the light panel the colour is used as it is
+    finally:
+        L.use_palette("light" if was_light else "dark")
 
 
 def test_version_is_0_8_x_and_the_same_everywhere():

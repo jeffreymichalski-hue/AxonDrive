@@ -762,10 +762,22 @@ class AxonGui(TestPagesMixin, tk.Tk):
                            unit, self.UNIT_K[unit], enabled, float(t.get("motor__effort__a__fxp", 0.0)), ln, lp,
                            title=(mc.label() if mc else "node %d" % n) if len(self.sim_views) > 1 else None)
 
-    def _close_sim_window(self):
+    def _close_sim_window(self, destroy=False):
+        """Hide the simulator window and drop its drawings; the window itself is kept (destroy=True only when the application closes),
+        so a later connect never has to map a new toplevel."""
         if self.sim_win is not None and self.sim_win.winfo_exists():
-            self.sim_win.destroy()
-        self.sim_win = None
+            for v in getattr(self, "sim_views", []):
+                try:
+                    v["frame"].destroy()
+                except Exception:
+                    pass
+            self.sim_views = []
+            if destroy:
+                self.sim_win.destroy(); self.sim_win = None
+            else:
+                self.sim_win.withdraw()
+        else:
+            self.sim_win = None
         self.sim_views = []
 
     def _collapse_log_at_start(self):
@@ -1539,7 +1551,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if isinstance(m.b, SimBackend):
             if not self.btn_simwin.winfo_ismapped():
                 self.btn_simwin.pack(side="left", padx=2, after=self.btn_units)
-            self._open_sim_window()
+            # the simulator window is NOT created here. A select can run from a test's system step with the engine's threads busy, and
+            # mapping a new toplevel then hung Tk for good (MapFrame's idle loop, seen with gdb). If the window is already open its drawings
+            # are rebuilt; otherwise the header's Simulator button opens it, before or after a test.
+            if self.sim_win is not None and self.sim_win.winfo_exists():
+                self._sim_sync_views()
         else:
             self.btn_simwin.pack_forget(); self._close_sim_window()
         self._apply_units()
@@ -3644,7 +3660,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 self.fleet.stop()
             except Exception:
                 pass
-        self._close_sim_window()
+        self._close_sim_window(destroy=True)
         self.deenergize("application closing")
         try:
             self.destroy()

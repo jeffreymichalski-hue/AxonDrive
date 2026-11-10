@@ -1261,7 +1261,13 @@ def test_the_simulator_window_draws_every_simulated_motor():
         app.motors = masters_to_motors = [{"master": FakeSim("linear"), "cfg": None, "node": 1}]
         app._sim_sync_views(); assert len(app.sim_views) == 1
         app._close_sim_window()
-        assert app.sim_win is None and app.sim_views == []
+        assert app.sim_win is not None and app.sim_views == []                                   # hidden, not destroyed: no new toplevel on the next connect
+        assert app.sim_win.calls[-1][0] == "withdraw"
+        app._close_sim_window(destroy=True); assert app.sim_win is None
+        # the select path never creates the window (a test's system step runs it with the engine busy; mapping a toplevel then hung Tk)
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui.py")).read()
+        i = src.index("        if isinstance(m.b, SimBackend):"); sel = src[i:src.index("        self._apply_units()", i)]
+        assert "self._open_sim_window()" not in sel and "self._sim_sync_views()" in sel
         # motors that are not simulated get no drawing
         real = types.SimpleNamespace(b=object(), motor_type="rotary")
         app.motors = [{"master": real, "cfg": None, "node": 1}]

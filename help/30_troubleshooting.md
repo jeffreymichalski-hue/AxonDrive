@@ -43,3 +43,8 @@ AxonDrive still works without the launch screen: it opens straight into the appl
 ## The application stops updating during a test
 
 Start it with tracing and watch the terminal: `AXONDRIVE_TRACE=1 python run_axondrive.py --sim`. Every test step prints a start and an end line, the GUI prints a heartbeat (`tick N: ...`) every two seconds, and the recorder prints a line per pass. When it stalls, the last lines say which thread stopped: a step with a start and no end is waiting on the drives (read its DETAIL once it ends); a heartbeat that stops means the window's own refresh stopped (send the lines to the developer). `python -X faulthandler run_axondrive.py --sim &` then `kill -ABRT %1` from the same terminal prints every thread's stack.
+
+
+## Two Tcl/Tk installations on the laptop
+
+AL-0427 carries a Tcl/Tk 8.6.9 built from source in /usr/local for the Sifos tools, and Python's tkinter loads it in preference to Ubuntu's 8.6.14 (`python -c "import tkinter; print(tkinter.Tcl().eval('info patchlevel'))"` says which). The interpreter carries file capabilities for EtherCAT raw sockets, which makes the loader ignore `LD_LIBRARY_PATH`, so the choice cannot be overridden from the environment. AxonDrive is written to work with either; if a Tk-level hang appears (the window stops, the engine keeps running, `bash tools/stack.sh` shows the display thread inside libtk), note which Tk is loaded and what window was being opened at that moment.
