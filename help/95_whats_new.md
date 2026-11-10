@@ -44,6 +44,8 @@
 | 0.8.35 | a **watchdog** restarts the window's refresh when it stops (seen after a test's system step on a cold start) and logs it; the trace says when |
 | 0.8.36 | with `AXONDRIVE_TRACE=1` a plain watcher thread prints the display thread's own stack to the terminal when its heartbeat stops for 5 s ("MAIN THREAD STALLED"), so a stuck window says where it is stuck |
 | 0.8.37 | **fix: a test run from a cold window froze the display.** The engine's system step called Tk from its own thread (`after`), which wedged Tcl's event loop; worker threads now hand work to the Tk thread through `ui_call`, and a test forbids any direct Tk call from a worker (the Move page workers, the Monitor save and the fleet push used the same pattern and are moved too) |
+| 0.8.38 | every connect (Connect button, Rescan, a test's system step) writes "connect: opening the buses" to the Status Log, and the trace names the caller, to find a connect loop |
+| 0.8.39 | **fix: the display froze during a test run from a cold window** (bisected to 0.8.32): the session recorder read the motors' history ring while the cycle thread wrote it; the master now hands each sample to the recorder through its own queue (a tap), with no lock and no shared iteration |
 
 ## 2. Testing this version
 
@@ -53,7 +55,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.37 and the menu footer reads v0.8.37.
+- [ ] The window title reads AxonDrive 0.8.39 and the menu footer reads v0.8.39.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.

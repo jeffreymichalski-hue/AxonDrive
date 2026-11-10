@@ -62,23 +62,27 @@ def _safe(s: str) -> str:
 class Step:
     op: str
     node: int = 1
+    motor: str = ""               # the motor's id in the system configuration ("ML_001"); when set, node is resolved from it at run time
     move_id: str = ""
     duration_s: float = 0.0
     start_s: float = 0.0          # timed tests
     params: Dict = field(default_factory=dict)
 
+    def who(self) -> str:
+        return ("%s, node %d" % (self.motor, self.node)) if self.motor else ("node %d" % self.node)
+
     def label(self) -> str:
         if self.op == "system":
             return "system (%s)" % (self.params.get("config") or "current configuration")
         if self.op == "move":
-            return "move %s (node %d)" % (self.move_id, self.node)
+            return "move %s (%s)" % (self.move_id, self.who())
         if self.op == "coupled_move":
-            return "coupled move %s (group of node %d)" % (self.move_id, self.node)
+            return "coupled move %s (group of %s)" % (self.move_id, self.who())
         if self.op == "sync":
-            return "sync '%s' (node %d)" % (self.params.get("label", ""), self.node)
+            return "sync '%s' (%s)" % (self.params.get("label", ""), self.who())
         if self.op == "dwell":
             return "dwell %.1f s" % self.duration_s
-        return "%s (node %d)" % (self.op, self.node)
+        return "%s (%s)" % (self.op, self.who())
 
 
 @dataclass
@@ -106,6 +110,18 @@ class Test:
 
     def path(self) -> str:
         return os.path.join(tests_dir(), "%s.json" % self.test_id)
+
+    def resolve_nodes(self, motor_ids: List[str]):
+        """Set each step's node from its motor id, given the motor ids in the order of the system configuration the test runs with
+        (node 1 is the first). A test that names its motors runs the same on any NIC order. Returns the motor ids it could not find."""
+        missing = []
+        for s in self.steps:
+            if s.motor:
+                if s.motor in motor_ids:
+                    s.node = motor_ids.index(s.motor) + 1
+                else:
+                    missing.append(s.motor)
+        return sorted(set(missing))
 
     def save(self):
         with open(self.path(), "w") as fh:

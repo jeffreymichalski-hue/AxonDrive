@@ -2094,6 +2094,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _open(self, auto=True):
         """Open one master per ticked interface and scan each bus. auto: when the scan ends go on to the Robots page (Rescan does not)."""
+        from .trace import trace, ON as _tr
+        if _tr:
+            import traceback
+            trace("_open(auto=%s) called from: %s" % (auto, " <- ".join("%s:%d %s" % (f.filename.split("/")[-1], f.lineno, f.name) for f in traceback.extract_stack()[-4:-1])))
+        self.log("connect: opening the buses%s" % ("" if not self.buses else " again (the open ones are closed first)"))
         self._auto_after_connect = auto
         self.deenergize("reconnect") if self.master_ else None
         for b in self.buses:

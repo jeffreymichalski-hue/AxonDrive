@@ -192,6 +192,9 @@ class TestPagesMixin:
         self.lbl_test_outcome.configure(text="running", foreground=ACCENT)
         if serial:
             self.log("DUT %s  part %s  serial %s" % (t.dut.name, t.dut.part_number, serial))
+        missing = self._resolve_test_nodes(t)
+        if missing:
+            messagebox.showerror("Run", "This test names motors that are not in the system configuration it runs with: %s" % ", ".join(missing), parent=self); return
         if not self.engine.start(t, self.moves, serial):
             self.lbl_test_outcome.configure(text="not started", foreground=BAD)
 
@@ -652,7 +655,11 @@ class TestPagesMixin:
             s = steps[i]
             try:
                 if v_type.get() != "parallel":
-                    s.node = int(v_node.get() or s.node)
+                    txt = (v_node.get() or "").strip()
+                    if txt and not txt.lstrip("-").isdigit():
+                        s.motor = txt                              # a motor id: the node is resolved when the test runs
+                    else:
+                        s.motor = ""; s.node = int(txt or s.node)
                 if s.op == "dwell":
                     s.duration_s = float(v_dur.get() or s.duration_s)
                 if s.op in ("move", "coupled_move"):
@@ -672,7 +679,7 @@ class TestPagesMixin:
             if i is None:
                 return
             s = steps[i]
-            v_node.set(str(s.node)); v_start.set("%.1f" % s.start_s); v_dur.set("%.1f" % s.duration_s if s.op == "dwell" else dur_of(s))
+            v_node.set(s.motor or str(s.node)); v_start.set("%.1f" % s.start_s); v_dur.set("%.1f" % s.duration_s if s.op == "dwell" else dur_of(s))
             is_action = s.op in self.ACTIONS
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
             e_dur.state(["!disabled"] if s.op in ("dwell", "move", "coupled_move") else ["disabled"])
@@ -1062,6 +1069,28 @@ class TestPagesMixin:
         if g:
             mv.kp, mv.kd = g["kp"], g["kd"]
         return mv
+
+    def _resolve_test_nodes(self, t):
+        """Steps that name a motor get their node number from the configuration the test runs with: the file its system step names,
+        else the configuration loaded now. Returns the motor ids that could not be found ([] when all resolved or none named)."""
+        if not any(s.motor for s in t.steps):
+            return []
+        from .syscfg import SYSCFG_DIR, SystemConfig
+        cfg = None
+        for s in t.steps:
+            if s.op == "system" and (s.params or {}).get("config"):
+                try:
+                    cfg = SystemConfig.load(os.path.join(SYSCFG_DIR, s.params["config"]))
+                except Exception as e:
+                    self.log("cannot read %s to resolve motor names: %s" % (s.params["config"], e))
+                break
+        if cfg is None:
+            cfg = self.syscfg
+        ids = [m.id for m in cfg.motors]
+        missing = t.resolve_nodes(ids)
+        self.log("test %s: motors resolved against %s: %s" % (t.test_id, os.path.basename(getattr(cfg, "path", "") or "the loaded configuration") or "the loaded configuration",
+                                                              ", ".join("%s=node %d" % (s.motor, s.node) for s in t.steps if s.motor)))
+        return missing
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked

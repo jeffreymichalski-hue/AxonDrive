@@ -328,41 +328,37 @@ class SessionRecorder:
     def start(self):
         os.makedirs(os.path.dirname(self.stem) or ".", exist_ok=True)
         self._state = {}
+        from collections import deque
         for m in self.masters:
             lab = self._label(m)
             path = "%s_monitor_%s.csv" % (self.stem, lab)
             with m.lock:
                 keys = sorted(m.hist.keys())
-                last_t = m.hist_t[-1] if m.hist_t else None
             fh = open(path, "w", encoding="utf-8")
             fh.write("t_s," + ",".join(keys) + "\n")
-            self._state[lab] = {"m": m, "keys": keys, "last_t": last_t, "fh": fh, "t0": None, "rows": 0}
+            tap = deque()
+            self._state[lab] = {"m": m, "keys": keys, "fh": fh, "t0": None, "rows": 0, "tap": tap}
             self.paths[lab] = path
+            m.add_tap(tap)                                             # the cycle thread appends every sample from now on
         self._thread = threading.Thread(target=self._loop, daemon=True); self._thread.start()
 
     def _drain(self):
-        """Append the samples that arrived since the last pass. Only the new tail is copied under the master's lock (a few hundred samples),
-        never the whole 120 s history: copying that once a second starved the cycle thread and froze the application (0.8.31)."""
-        from itertools import islice
+        """Write the samples the cycle thread has queued since the last pass. Only this thread pops the queue and only the cycle thread
+        appends to it, so there is no lock and no shared iteration (0.8.32 read the ring while the cycle thread wrote it; the window froze)."""
+        nan = float("nan")
         for lab, st in self._state.items():
-            m = st["m"]
-            with m.lock:
-                n_new = 0
-                last = st["last_t"]
-                for t in reversed(m.hist_t):                           # count the samples newer than the last one taken
-                    if last is not None and t <= last:
-                        break
-                    n_new += 1
-                if not n_new:
-                    continue
-                ts = list(islice(reversed(m.hist_t), n_new))[::-1]
-                cols = {k: list(islice(reversed(m.hist[k]), n_new))[::-1] for k in st["keys"] if k in m.hist}
-            if st["t0"] is None:
-                st["t0"] = ts[0]
+            tap, keys = st["tap"], st["keys"]
             lines = []
-            for i, t in enumerate(ts):
-                lines.append("%.4f," % (t - st["t0"]) + ",".join(("%.6g" % cols[k][i]) if (k in cols and i < len(cols[k])) else "" for k in st["keys"]))
-            st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
+            while tap:
+                try:
+                    t, tele = tap.popleft()
+                except IndexError:
+                    break
+                if st["t0"] is None:
+                    st["t0"] = t
+                lines.append("%.4f," % (t - st["t0"]) + ",".join(("%.6g" % tele[k]) if isinstance(tele.get(k, nan), (int, float)) else "" for k in keys))
+            if lines:
+                st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines)
 
     def _loop(self):
         from .trace import trace
@@ -376,6 +372,11 @@ class SessionRecorder:
     def stop(self):
         """Stop, drain the last second, close the files. Returns {motor label: {"path", "rows"}}."""
         self._stop.set()
+        for st in getattr(self, "_state", {}).values():
+            try:
+                st["m"].remove_tap(st["tap"])
+            except Exception:
+                pass
         if self._thread is not None:
             self._thread.join(timeout=5)
         try:
