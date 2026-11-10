@@ -763,8 +763,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
                            title=(mc.label() if mc else "node %d" % n) if len(self.sim_views) > 1 else None)
 
     def _close_sim_window(self, destroy=False):
-        """Hide the simulator window and drop its drawings; the window itself is kept (destroy=True only when the application closes),
-        so a later connect never has to map a new toplevel."""
+        """Drop the simulator window's drawings (a disconnect): the window stays open with its hint, so the next connect only fills it
+        and never has to map a new toplevel (mapping one while a test ran froze Tk). destroy=True only when the application closes."""
         if self.sim_win is not None and self.sim_win.winfo_exists():
             for v in getattr(self, "sim_views", []):
                 try:
@@ -775,10 +775,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if destroy:
                 self.sim_win.destroy(); self.sim_win = None
             else:
-                self.sim_win.withdraw()
+                self._sim_sync_views()                          # no motors: the hint
         else:
             self.sim_win = None
-        self.sim_views = []
+        self.sim_views = [] if self.sim_win is None else self.sim_views
 
     def _collapse_log_at_start(self):
         if not self.log_collapsed:
@@ -2144,7 +2144,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._connecting = True
         self.btn_connect.state(["disabled"]); self.btn_rescan.state(["disabled"])
         self.lbl_connect.configure(text="connecting ...", foreground=WARN)
-        self.configure(cursor="watch"); self.update_idletasks()
+        self.configure(cursor="watch")                        # no update_idletasks here: draining Tk's idle queue mid-connect spun forever (0.8.45)
         result = {}
 
         def work():
@@ -2286,10 +2286,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         """Progress line under the Select button, drawn immediately (the reads run in the GUI thread)."""
         if hasattr(self, "lbl_select_status"):
             self.lbl_select_status.configure(text=text, foreground=BAD if text.startswith("stopped") else OK)
-            try:
-                self.update_idletasks()
-            except Exception:
-                pass
+            # no update_idletasks: it only repainted this line early, and on the rig it never returned (Tk's idle queue kept refilling)
 
     def _select_inner(self):
         """Read and start every ticked motor; one tab per motor, numbered across the buses."""
@@ -3734,6 +3731,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     app = AxonGui(simulate="--sim" in argv, launcher="--direct" not in argv)
     app.after(500, app.start_fleet_link)
+    if app.simulate:
+        app.after(900, app._open_sim_window)        # with --sim the simulator window opens once, now, while nothing else runs; a connect only fills it
     import signal
     signal.signal(signal.SIGINT, lambda *a: app.after(0, app._on_close))      # Ctrl-C in the terminal
     signal.signal(signal.SIGTERM, lambda *a: app.after(0, app._on_close))

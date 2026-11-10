@@ -1260,9 +1260,9 @@ def test_the_simulator_window_draws_every_simulated_motor():
         assert any("simulated linear actuator   red: hard stops" in c[2].get("text", "") for c in app.sim_views[0]["view"].calls if c[0] == "create_text")
         app.motors = masters_to_motors = [{"master": FakeSim("linear"), "cfg": None, "node": 1}]
         app._sim_sync_views(); assert len(app.sim_views) == 1
-        app._close_sim_window()
-        assert app.sim_win is not None and app.sim_views == []                                   # hidden, not destroyed: no new toplevel on the next connect
-        assert app.sim_win.calls[-1][0] == "withdraw"
+        app.motors = []; app._close_sim_window()                                                 # a disconnect: no motors left
+        assert app.sim_win is not None and app.sim_views == []                                   # kept open with the hint: no new toplevel on the next connect
+        assert app.sim_empty is not None
         app._close_sim_window(destroy=True); assert app.sim_win is None
         # the select path never creates the window (a test's system step runs it with the engine busy; mapping a toplevel then hung Tk)
         src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui.py")).read()
