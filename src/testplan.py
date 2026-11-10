@@ -396,12 +396,16 @@ class TestEngine:
         r = self.results[i]
         r.status, r.t_start = "running", time.monotonic()
         self.log("  step %d: %s" % (i + 1, r.label))
+        from .trace import trace
+        trace("step %d start: %s" % (i + 1, s.label()))
         try:
             ok, detail = self._do(s)
             r.status, r.detail = ("pass" if ok else "fail"), detail
         except Exception as e:
             r.status, r.detail = "fail", str(e)
+            trace("step %d raised: %r" % (i + 1, e))
         r.t_end = time.monotonic()
+        trace("step %d end: %s %s" % (i + 1, r.status, (r.detail or "")[:80]))
         self.log("  step %d: %s %s" % (i + 1, r.status.upper(), r.detail))
 
     def _wait(self, cond: Callable[[], bool], timeout_s: float, what: str):

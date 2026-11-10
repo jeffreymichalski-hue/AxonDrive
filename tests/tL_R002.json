@@ -1,7 +1,7 @@
 {
   "test_id": "tL_R002",
   "name": "RCM fixture: coupled linear Find Home only (12 kg fixture)",
-  "description": "The arm WITH the 12 kg RCM fixture (arm_rcm.json): system, enable (hold), coupled find_center at the fixture ff and search force, then hold energized. The linear home test for the fixture; the dwell offsets in the find_center detail say how far the gravity ff is off (55 N per mm).",
+  "description": "Arm with the 12 kg RCM fixture: coupled Find Home only, then hold energized.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

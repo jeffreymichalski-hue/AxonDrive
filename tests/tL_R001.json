@@ -1,7 +1,7 @@
 {
   "test_id": "tL_R001",
   "name": "RCM fixture: coupled linear sine, 30 s (12 kg fixture)",
-  "description": "The arm WITH the 12 kg RCM fixture (arm_rcm.json): system, enable (hold), coupled find_center at the fixture ff and search force, coupled mL_A001 sine for 30 s, then hold energized.",
+  "description": "Arm with the 12 kg RCM fixture: coupled Find Home at the fixture force, 30 s coupled sine, hold.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

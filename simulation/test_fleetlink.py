@@ -12,6 +12,7 @@ def app(tmp):
     a = types.SimpleNamespace(syscfg=cfg, logs=[], calls=[])
     a.log = lambda m: a.logs.append(m)
     a.after = lambda ms, fn: a.calls.append(fn())
+    a.ui_call = lambda fn, *args: a.calls.append(fn(*args))              # the Tk thread's queue, run at once here
     a.fleet_config_arrived = lambda n, p: ("arrived", n, p)
     return a
 

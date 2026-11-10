@@ -304,7 +304,7 @@ class FleetLink:
         self.pushed.append((name, path))
         self._log("fleet link: the fleet sent %s (%s); load it from the Robots page (Load file ...) or restart to use it" % (name, version or "no version id"))
         try:
-            self.app.after(0, lambda: self.app.fleet_config_arrived(name, path))
+            self.app.ui_call(lambda: self.app.fleet_config_arrived(name, path))        # from the HTTP thread: never touch Tk directly
         except Exception:
             pass
         return True, {"path": path, "hash": self.file.data["assigned_hash"]}
@@ -365,11 +365,13 @@ class SessionRecorder:
             st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
 
     def _loop(self):
+        from .trace import trace
         while not self._stop.wait(1.0):
             try:
                 self._drain()
-            except Exception:
-                pass
+                trace("recorder: pass done, rows %s" % {k: v["rows"] for k, v in self._state.items()})
+            except Exception as e:
+                trace("recorder: pass raised %r" % e)
 
     def stop(self):
         """Stop, drain the last second, close the files. Returns {motor label: {"path", "rows"}}."""

@@ -38,3 +38,8 @@ AxonDrive still works without the launch screen: it opens straight into the appl
 - Keep the E-stop wired and released before you enable a drive.
 - Do not pull EtherCAT cables while a drive is enabled; use Stop or E-STOP first.
 - Close AxonDrive from the menu's **Close** (or the window's X) so the motors are brought to a stop and de-energized in order.
+
+
+## The application stops updating during a test
+
+Start it with tracing and watch the terminal: `AXONDRIVE_TRACE=1 python run_axondrive.py --sim`. Every test step prints a start and an end line, the GUI prints a heartbeat (`tick N: ...`) every two seconds, and the recorder prints a line per pass. When it stalls, the last lines say which thread stopped: a step with a start and no end is waiting on the drives (read its DETAIL once it ends); a heartbeat that stops means the window's own refresh stopped (send the lines to the developer). `python -X faulthandler run_axondrive.py --sim &` then `kill -ABRT %1` from the same terminal prints every thread's stack.

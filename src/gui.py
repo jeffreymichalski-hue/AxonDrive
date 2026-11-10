@@ -184,6 +184,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.simulate = simulate
         self.master_: AxonMaster = None
         self.logq = queue.Queue()
+        self.uiq = queue.Queue()                 # work for the Tk thread from other threads (ui_call)
         self.step = 0
         self.closing = False
         self._connecting = False                  # True from the moment a connect starts until it ends (the top bar shows "Connecting ...")
@@ -236,6 +237,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if getattr(_m, "__version__", None) != __version__:
             self.log("warning: gui %s and master %s are different versions; copy both files" % (__version__, getattr(_m, "__version__", "<0.1.8")))
         self.after(50, self._tick)
+        self._tick_seen = 0
+        self.after(1000, self._watchdog)
+        from .trace import watch_main_thread
+        watch_main_thread(lambda: getattr(self, "_tick_n", 0))         # AXONDRIVE_TRACE=1: a plain thread that prints where the Tk thread is stuck
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<F1>", self._on_f1)             # help at the page being worked on
 
@@ -460,6 +465,23 @@ class AxonGui(TestPagesMixin, tk.Tk):
         w = self.page_widgets.get(i)
         if w is not None:
             w.refresh()                                   # the motors, values, files and robot may have changed since it was last shown
+
+    def ui_call(self, fn, *args):
+        """Run fn(*args) on the Tk thread, from any thread. Tkinter must only ever be touched by the thread that runs mainloop: a call
+        from another thread (even after()) sometimes works and sometimes wedges Tcl's event loop for good (seen in 0.8.36: a test run
+        from a cold window froze the display after its system step). The Tk thread's tick drains this queue every 50 ms."""
+        self.uiq.put((fn, args))
+
+    def _drain_ui_calls(self):
+        for _ in range(100):
+            try:
+                fn, args = self.uiq.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fn(*args)
+            except Exception as e:
+                self.log("ui call failed: %s: %s" % (type(e).__name__, e))
 
     def log(self, msg):
         line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
@@ -2060,8 +2082,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
             m = self.master_
             def work():
                 n = m.save_history_csv(path)
-                self.after(0, lambda: self.log("saved %d samples (%.1f s at 400 Hz) to %s (angles in radians, absolute; the display conversion is not applied to the CSV)" % (n, n * D.CYCLE_PERIOD_S, path)))
-                self.after(0, lambda: self._saved_note(getattr(self, "row_monitor_save", None), path))
+                self.ui_call(lambda: self.log("saved %d samples (%.1f s at 400 Hz) to %s (angles in radians, absolute; the display conversion is not applied to the CSV)" % (n, n * D.CYCLE_PERIOD_S, path)))
+                self.ui_call(lambda: self._saved_note(getattr(self, "row_monitor_save", None), path))
             threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------- actions
@@ -2526,7 +2548,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         def run():
             notes = self.runner.soft_release_many([(m, self._release_params(m)) for m in live])
             for n in notes:
-                self.after(0, self.log, n)
+                self.ui_call(self.log, n)
         threading.Thread(target=run, daemon=True).start()
 
     def _disable(self):
@@ -3192,9 +3214,34 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except tk.TclError:
             pass
 
+    def _watchdog(self):
+        """A second, independent timer: when the _tick chain stops (seen in 0.8.34 after a test's system step ran on the Tk thread) it is
+        restarted, the deadman is fed, and the trace says so. Never blocks."""
+        if self.closing:
+            return
+        try:
+            n = getattr(self, "_tick_n", 0)
+            if n == self._tick_seen:
+                from .trace import trace
+                trace("watchdog: the tick chain stopped at tick %d - restarting it" % n)
+                self.log("display refresh had stopped; restarted")
+                self.after(50, self._tick)
+            self._tick_seen = n
+        except Exception:
+            pass
+        finally:
+            if not self.closing:
+                self.after(1000, self._watchdog)
+
     def _tick(self):
         if self.closing:
             return
+        self._tick_n = getattr(self, "_tick_n", 0) + 1
+        if self._tick_n % 40 == 0:
+            from .trace import trace
+            mm = self.master_
+            trace("tick %d: %d motor(s), master %s, cycles %s, test %s" % (self._tick_n, len(self.motors), "-" if mm is None else getattr(mm, "label", "?"),
+                                                                            getattr(mm, "cycles", "-"), "running" if getattr(getattr(self, "engine", None), "running", False) else "-"))
         try:
             self._sync_banner_info()
         except Exception:
@@ -3211,16 +3258,24 @@ class AxonGui(TestPagesMixin, tk.Tk):
             if m and m.running and not self.buses:
                 m.kick()
             self._drain_log()
+            self._drain_ui_calls()
             self._refresh_test_progress()
             if m and m.running:
                 self._refresh(m)
-            self._tick_n = getattr(self, "_tick_n", 0) + 1
             if self.motors:
                 self._guard_groups()
             if self.motors and self._tick_n % 5 == 0:
                 self._refresh_enable_table()
         except Exception as e:
             self.log("display error: %s" % e)
+            from .trace import ON as _trace_on, trace
+            if _trace_on:
+                import traceback
+                key = "%s: %s" % (type(e).__name__, e)
+                seen = getattr(self, "_tick_errors_seen", set())
+                if key not in seen:
+                    seen.add(key); self._tick_errors_seen = seen
+                    trace("tick raised (first time): " + traceback.format_exc().replace("\n", "\n    "))
         finally:
             if not self.closing:
                 self.after(50, self._tick)

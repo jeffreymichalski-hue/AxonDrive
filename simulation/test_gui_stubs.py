@@ -1111,6 +1111,25 @@ def test_apply_lists_the_values_a_load_would_change():
 
 
 # ------------------------------------------------------------------ engine threads must not touch Tk
+def test_no_worker_thread_calls_tk_directly():
+    """Only the Tk thread may touch tkinter. Worker threads hand work to ui_call; after(0, ...) from a thread wedged Tcl's event loop (0.8.36)."""
+    for f in ("gui.py", "gui_test.py", "fleetlink.py", "testplan.py", "runner.py"):
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", f)).read()
+        assert "self.after(0," not in src and "self.app.after(" not in src, f
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        done = []
+        app.ui_call(done.append, 1); app.ui_call(lambda: done.append(2))
+        assert done == []                                                      # nothing runs on the calling thread
+        app._drain_ui_calls(); assert done == [1, 2]                           # the Tk thread's tick runs them
+        app.ui_call(lambda: 1 / 0); app._drain_ui_calls()                      # a failing call is logged, never fatal
+    finally:
+        M.settings_path = old
+
+
 def test_engine_paths_read_no_tk_variables():
     """The test engine's threads call coupling_on and _group_of_node; a Tk variable read from another thread deadlocks the application
     (0.8.30). Make every Tk variable's get() raise and run those paths."""
@@ -1156,7 +1175,8 @@ def test_the_test_system_step_does_its_own_setup():
     try:
         app = G.AxonGui(simulate=True, launcher=True)
         app.app_mode = "user"
-        app.after = lambda ms, fn=None, *a: fn(*a) if fn else None            # the Tk thread's after(0, start) runs at once here
+        app.ui_call = lambda fn, *a: fn(*a)                                    # the Tk thread's queued start runs at once here
+        app.after = lambda ms, fn=None, *a: fn(*a) if fn else None
         opened = []
         def fake_open(auto=True):
             opened.append(auto)

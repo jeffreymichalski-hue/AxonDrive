@@ -210,9 +210,10 @@ def test_every_picture_in_the_guides_exists():
     import re
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     seen = []
+    OURS = ("Training_1_User_Mode.md", "Training_2_Developer_Mode.md", "TEST_WRITERS_MANUAL.md", "AxonDrive_Parameter_Manager.md")
     for folder in ("help", "documentation"):
         for f in sorted(os.listdir(os.path.join(here, folder))):
-            if not f.endswith(".md"):
+            if not f.endswith(".md") or (folder == "documentation" and f not in OURS):              # other documents may sit in documentation/
                 continue
             text = open(os.path.join(here, folder, f), encoding="utf-8").read()
             for alt, src in re.findall(r"^!\[([^\]]*)\]\(([^)]+)\)\s*$", text, re.M):          # a picture on a line of its own, as the help shows them

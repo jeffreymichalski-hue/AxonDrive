@@ -202,8 +202,9 @@ class TestPagesMixin:
         if hasattr(self, "btn_test_stop"):
             self.btn_test_stop.state(["!disabled"] if self.engine.running else ["disabled"])
         fl = getattr(self, "fleet", None)
-        if fl is not None and self.engine.running and getattr(fl, "recorder", None) is None and getattr(self.engine, "csv_path", "") and self._rec_for != self.engine.csv_path:
-            self._rec_for = self.engine.csv_path                                   # a test has started: record every motor until it ends
+        if fl is not None and self.engine.running and getattr(fl, "recorder", None) is None and getattr(self.engine, "csv_path", "") and self._rec_for != self.engine.csv_path \
+                and self.motors and all(mo["master"].running for mo in self.motors):
+            self._rec_for = self.engine.csv_path                                   # a test has started and its motors are running: record them until it ends
             masters = []
             for mo in self.motors:
                 if mo["master"] not in masters:
@@ -1066,10 +1067,12 @@ class TestPagesMixin:
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked
         interface (params["interfaces"] ticks those first), load params["config"] from systems/,
         and select every motor. Returns (ok, detail) once the motors are running, or on failure."""
+        from .trace import trace
         done = threading.Event(); out = {"ok": False, "detail": ""}
         def finish(ok, detail):
-            out["ok"], out["detail"] = ok, detail; done.set()
+            trace("system step finish: %s %s" % (ok, detail[:80])); out["ok"], out["detail"] = ok, detail; done.set()
         def stage_select():
+            trace("system step: stage_select")
             try:
                 cfg = params.get("config") or ""
                 if cfg:
@@ -1105,6 +1108,7 @@ class TestPagesMixin:
                 finish(False, "connect %s" % txt); return
             self.after(100, poll_connect, t0)
         def start():
+            trace("system step: start on the Tk thread")
             try:
                 for n in params.get("interfaces") or []:
                     if n in self.if_vars:
@@ -1117,8 +1121,10 @@ class TestPagesMixin:
                 poll_connect(time.monotonic())
             except Exception as e:
                 finish(False, "system step failed: %s" % e)
-        self.after(0, start)
+        trace("system step: scheduling start")
+        self.ui_call(start)                                      # never after() from this thread: the Tk thread runs start from its tick
         done.wait(120.0)
+        trace("system step: returned %s" % out["ok"])
         return out["ok"], out["detail"] or "system step timed out"
 
     def _context(self) -> str:
@@ -1492,7 +1498,7 @@ class TestPagesMixin:
                     ok, detail = self.runner.run_move(mv, ab)
             except Exception as e:                     # a runner fault is a failed move, never a dead thread
                 ok, detail = False, "move raised %s: %s" % (type(e).__name__, e)
-            self.after(0, lambda: self.log("move %s %s: %s" % (mv.move_id, "PASS" if ok else "FAIL", detail)))
+            self.ui_call(lambda: self.log("move %s %s: %s" % (mv.move_id, "PASS" if ok else "FAIL", detail)))
         threading.Thread(target=work, daemon=True).start()
 
     def _stop_move_fields(self):
@@ -1542,7 +1548,7 @@ class TestPagesMixin:
                     self.log("Find Home failed: the drive has been disabled; enable it again before the next move")
                     self._error("Find Home", detail + "\n\nThe drive has been disabled.")
                 self._refresh_moves(); self._update_home_buttons()
-            self.after(0, done)
+            self.ui_call(done)
         threading.Thread(target=work, daemon=True).start()
 
     def _build_move_params(self, parent):
@@ -1824,7 +1830,7 @@ class TestPagesMixin:
                     self._error(name + " All", "At least one motor failed; its drive has been disabled:\n\n" + "\n".join(
                         "%s: %s" % (mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], results.get(mo["node"], (False, "no result"))[1]) for mo in ready if not results.get(mo["node"], (False, ""))[0]))
                 self._refresh_moves(); self._update_home_buttons()
-            self.after(0, done)
+            self.ui_call(done)
         threading.Thread(target=wait, daemon=True).start()
 
     def _go_home_now(self):
@@ -1853,7 +1859,7 @@ class TestPagesMixin:
                 self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled"))
                 self._set_check_text([("Go Home (%s): %s - %s" % (self._active_label(), "PASS" if ok else "FAIL", detail), "pass" if ok else "fail")])
                 self._update_home_buttons()
-            self.after(0, done)
+            self.ui_call(done)
         threading.Thread(target=work, daemon=True).start()
 
     def _update_home_buttons(self):

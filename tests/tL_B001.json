@@ -1,7 +1,7 @@
 {
   "test_id": "tL_B001",
   "name": "Linear step check (no center needed)",
-  "description": "Steps from wherever the stage sits: connect, enable, hold, +5 mm, -5 mm, sine 3 mm, de-energize. About 25 s.",
+  "description": "Linear steps from the current position: +5 mm, -5 mm, 3 mm sine, de-energize. About 25 s.",
   "type": "sequential",
   "dut": {
     "name": "Axon linear actuator",

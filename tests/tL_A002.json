@@ -1,7 +1,7 @@
 {
   "test_id": "tL_A002",
   "name": "RCM tester: coupled linear sine, 30 s (3-motor bench)",
-  "description": "RCM movement test fixture, the coupled linear pair only (ML_001 + ML_002 as group A), on the three-motor bench (arm.json): the system step connects, loads the bench configuration and selects every motor; the group enables holding position (hold: true, so a gravity-loaded arm never free-falls), finds its stops together, runs the +/-10 mm 4 s sine for 30 s as a coupled move under the skew guard, and ends holding position with the drives energized (a gravity-loaded arm must not be released). The rotary stays selected but never enabled. Find Home speeds, gravity ff and the mode-5 gains come from each motor's entry in the system configuration; a step param would override them. PASS = every step passed; the sine step reports its worst tracking error.",
+  "description": "RCM tester, coupled linears on the three-motor bench (arm.json): hold, find center, 30 s sine, hold.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

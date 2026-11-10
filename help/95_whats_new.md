@@ -39,6 +39,11 @@
 | 0.8.30 | sidebar: **Select removed** (its table is on the Robots page), **Motors** (enable, faults, gains) and **Moves** (define and run moves, home) are separate items, a new **Joint** page lists the coupled groups and single motors of the configuration; the sidebar list **scrolls** when the window is too short |
 | 0.8.31 | **fix: a test run from a cold window froze the application** at its first enable step: the engine's thread read the Move page's coupling switch through Tk, which deadlocks; it reads a plain copy now, and a stand-in test guards the engine's paths against Tk reads |
 | 0.8.32 | **fix: the application stalled during a test once the Monitor history was full**: the session recorder copied the whole 120 s history every second under the master's lock; it now takes only the new samples (a few ms) |
+| 0.8.33 | `AXONDRIVE_TRACE=1 python run_axondrive.py --sim` prints every test step's start and end, the system step's stages, the runner's enable, the recorder's passes and a GUI heartbeat to the terminal, to find a stall without a debugger |
+| 0.8.34 | the trace prints the GUI heartbeat before the drawing calls and the traceback of a display error once; the session recorder waits for the test's motors to be running before it starts (a test run from cold started it with none) |
+| 0.8.35 | a **watchdog** restarts the window's refresh when it stops (seen after a test's system step on a cold start) and logs it; the trace says when |
+| 0.8.36 | with `AXONDRIVE_TRACE=1` a plain watcher thread prints the display thread's own stack to the terminal when its heartbeat stops for 5 s ("MAIN THREAD STALLED"), so a stuck window says where it is stuck |
+| 0.8.37 | **fix: a test run from a cold window froze the display.** The engine's system step called Tk from its own thread (`after`), which wedged Tcl's event loop; worker threads now hand work to the Tk thread through `ui_call`, and a test forbids any direct Tk call from a worker (the Move page workers, the Monitor save and the fleet push used the same pattern and are moved too) |
 
 ## 2. Testing this version
 
@@ -48,7 +53,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.32 and the menu footer reads v0.8.32.
+- [ ] The window title reads AxonDrive 0.8.37 and the menu footer reads v0.8.37.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.

@@ -1,7 +1,7 @@
 {
   "test_id": "tR_B001",
   "name": "Bench smoke: connect, enable, find center, ramps, sweep",
-  "description": "first run on a fresh mounting",
+  "description": "Bench smoke test on a fresh mounting: connect, enable, find center, ramps, de-energize.",
   "type": "sequential",
   "steps": [
     {

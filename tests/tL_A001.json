@@ -1,7 +1,7 @@
 {
   "test_id": "tL_A001",
   "name": "RCM tester: coupled linear sine, 30 s",
-  "description": "RCM movement test fixture, linears only (ML_001 + ML_002 as coupled group A): the system step connects, loads bench_linear.json and selects both; the group enables, finds its stops, runs the +/-10 mm 4 s sine for 30 s as a coupled move under the skew guard, and de-energizes. PASS = every step passed; the sine step reports its worst tracking error.",
+  "description": "RCM tester, coupled linears only (bench_linear.json): hold, find center, 30 s sine, hold.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

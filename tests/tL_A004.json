@@ -1,7 +1,7 @@
 {
   "test_id": "tL_A004",
   "name": "Debug: coupled linear sine only (after a Find Home from the button)",
-  "description": "Debug half of tL_A002: enable (hold) and a 10 s coupled sine, then holds position with the drives energized. Run after a Find Home from the Move page so the centers are known; compare with the Test button on the Move page.",
+  "description": "Debug half of tL_A002: 10 s coupled sine only, holds energized; run after a Find Home.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

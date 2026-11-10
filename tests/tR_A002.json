@@ -1,7 +1,7 @@
 {
   "test_id": "tR_A002",
   "name": "RCM tester: rotary sine, 30 s (3-motor bench)",
-  "description": "RCM movement test fixture, rotary axis only, on the three-motor bench (arm.json: ML_001, ML_002, MR_003): the system step connects, loads the bench configuration and selects every motor; MR_003 (node 3) enables, finds its stops, runs the +/-10 deg 4 s sine for 30 s and de-energizes. The linears stay selected but never enabled. PASS = every step passed; the sine step reports its worst tracking error.",
+  "description": "RCM tester, rotary on the three-motor bench (arm.json): find center, 30 s sine, hold.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

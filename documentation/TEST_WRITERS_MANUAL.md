@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.32.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.37.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -538,3 +538,8 @@ From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `rep
 ## Test Version
 
 A test file may carry `"version": "1.2"` (any short string). It is written into the report (`.json` and AxonFleet) so a result is tied to the version of the test that produced it; bump it when the steps or the limits change. A test without one shows the AxonDrive version in AxonFleet instead.
+
+
+## Threads and the Window
+
+The test engine runs each step on its own thread; only the Tk thread (the one that runs the window) may touch tkinter. Code that runs on a worker thread and needs the window - to log a line, to connect, to show a result - hands the work to `app.ui_call(fn, *args)`, which the window runs within 50 ms; `app.log()` is already safe. Calling `after()` or any widget from a worker thread wedges the window (0.8.36), and `simulation/test_gui_stubs.py` fails the build if such a call is added.

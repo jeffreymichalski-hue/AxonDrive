@@ -1,7 +1,7 @@
 {
   "test_id": "tR_B002",
   "name": "Step response: 5 deg steps with dwell",
-  "description": "",
+  "description": "Rotary step response: 5 deg steps with dwells.",
   "type": "sequential",
   "steps": [
     {

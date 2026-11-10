@@ -1,7 +1,7 @@
 {
   "test_id": "tR_A001",
   "name": "RCM tester: rotary sine, 30 s",
-  "description": "RCM movement test fixture, rotary only (one RB430 on the bench, so it is node 1): the system step connects, loads bench_rotary.json and selects the motor; it enables, finds its stops, runs the +/-10 deg 4 s sine for 30 s and de-energizes. PASS = every step passed; the sine step reports its worst tracking error.",
+  "description": "RCM tester, rotary only (bench_rotary.json): find center, 30 s sine, hold.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",
