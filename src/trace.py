@@ -15,6 +15,9 @@ def trace(msg):
         sys.stderr.flush()
 
 
+QUIET = False      # set by the application when it is closing on purpose: the orderly motor release is not a stall
+
+
 def watch_main_thread(get_counter, stall_s=5.0, log=None):
     """A plain thread (not Tk): when the main thread's counter has not moved for stall_s, print the main thread's stack, so a blocked
     GUI thread tells where it is blocked. Runs with AXONDRIVE_TRACE=1 only; prints at most once per stall."""
@@ -37,6 +40,8 @@ def watch_main_thread(get_counter, stall_s=5.0, log=None):
                 last, since, reported = n, time.monotonic(), False
                 continue
             if not reported and time.monotonic() - since > stall_s:
+                if QUIET:                                  # a normal close: the window waits for the soft release by design
+                    since = time.monotonic(); continue
                 reported = True
                 frame = sys._current_frames().get(main_ident)
                 stack = "".join(traceback.format_stack(frame)) if frame is not None else "(no frame)"

@@ -1131,11 +1131,12 @@ class TestPagesMixin:
                         vals = list(self.tree_nodes.item(str(i), "values")); vals[0] = "\u2611" if r["on"] else "\u2610"; self.tree_nodes.item(str(i), values=vals)
                     except Exception:
                         pass
-                self._select()
-                if not self.motors or any(not mo["master"].running for mo in self.motors):
-                    finish(False, "select did not start every motor (see the log)"); return
-                finish(True, "%d bus(es), %d motor(s) running%s: %s" % (len(self.buses), len(self.motors), (" with " + cfg) if cfg else "",
-                       ", ".join(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"] for mo in self.motors)))
+                def selected(ok):                           # the reads ran on a worker thread; the window kept painting meanwhile
+                    if not ok or not self.motors or any(not mo["master"].running for mo in self.motors):
+                        finish(False, "select did not start every motor (see the log)"); return
+                    finish(True, "%d bus(es), %d motor(s) running%s: %s" % (len(self.buses), len(self.motors), (" with " + cfg) if cfg else "",
+                           ", ".join(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"] for mo in self.motors)))
+                self._select_async(selected)
             except Exception as e:
                 finish(False, "system step failed: %s" % e)
         def poll_connect(t0):

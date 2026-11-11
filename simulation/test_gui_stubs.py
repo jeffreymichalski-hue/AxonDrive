@@ -1110,6 +1110,43 @@ def test_apply_lists_the_values_a_load_would_change():
         GR._ask_diff, GR.messagebox.askyesno = real_diff, real_box
 
 
+# ------------------------------------------------------------------ the select's slow part runs off the Tk thread
+def test_select_reads_on_a_worker_and_finishes_on_tk():
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        class FM(FakeSim):
+            def __init__(self):
+                super().__init__("linear", running=False); self.selected = []; self.layout_in = types.SimpleNamespace(fields=[]); self.layout_out = self.layout_in
+                self.spec = types.SimpleNamespace(part="PB320"); self.limits = None; self.last_error = ""
+            def select(self, pos): self.selected.append(pos)
+            def start(self): self.running = True; return True
+        fm = FM()
+        app.buses = [{"ifname": "sim-linear", "master": fm, "slaves": []}]
+        app.select_rows = [{"on": True, "bus": app.buses[0], "slave": types.SimpleNamespace(is_axon=True, pos=0), "cfg": None}]
+        app._apply_travel_override = lambda mo: None; app._fill_motor_strips = lambda: None; app._activate_motor = lambda mo: None
+        app._apply_limits = lambda: None; app._refresh_enable_table = lambda force=False: None
+        rows = app._select_prepare(); assert rows and app.motors == []
+        res = app._select_read(rows); assert res[0] == "ok" and fm.selected == [0] and fm.running, res
+        app._select_finish(rows, res); assert len(app.motors) == 1 and app.motors[0]["master"] is fm
+        # the async form: the read happens on another thread, the finish on the "Tk" thread through after()
+        fm2 = FM(); app.buses[0]["master"] = fm2; app.motors = []
+        done = []; polls = []
+        def fake_after(ms, fn=None, *a):
+            polls.append(ms)
+            if fn and len(polls) < 50:
+                fn(*a)
+        app.after = fake_after
+        app._select_async(lambda ok: done.append(ok))
+        assert done == [True] and fm2.selected == [0] and len(app.motors) == 1 and app.motors[0]["master"] is fm2
+        res2 = app._select_read([{"on": True, "bus": {"ifname": "x", "master": types.SimpleNamespace(running=False, select=lambda p: (_ for _ in ()).throw(RuntimeError("no OD")), multi_bus=False)}, "slave": types.SimpleNamespace(is_axon=True, pos=0), "cfg": None}])
+        assert res2[0] == "error" and "no OD" in res2[1]                                       # a failure is returned, never raised, from the worker
+    finally:
+        M.settings_path = old
+
+
 # ------------------------------------------------------------------ engine threads must not touch Tk
 def test_no_worker_thread_calls_tk_directly():
     """Only the Tk thread may touch tkinter. Worker threads hand work to ui_call; after(0, ...) from a thread wedged Tcl's event loop (0.8.36)."""
@@ -1184,9 +1221,10 @@ def test_the_test_system_step_does_its_own_setup():
             app.buses = [{"ifname": "sim-linear", "master": fm, "slaves": []}]
             app.lbl_connect.configure(text="connected: 1 Axon on 1 bus")
         app._open = fake_open
-        def fake_select():
+        def fake_select_async(on_done):                                     # the system step selects on a worker thread and is told when done
             app.motors = [{"master": FakeSim("linear"), "cfg": None, "node": 1}]
-        app._select = fake_select
+            on_done(True)
+        app._select_async = fake_select_async
         app.select_rows = []
         ok, detail = app._system_setup_from_test({})
         assert ok is True and opened == [False] and "1 motor(s) running" in detail          # it connects without the jump to the Robots page, and selects

@@ -2289,44 +2289,93 @@ class AxonGui(TestPagesMixin, tk.Tk):
             # no update_idletasks: it only repainted this line early, and on the rig it never returned (Tk's idle queue kept refilling)
 
     def _select_inner(self):
-        """Read and start every ticked motor; one tab per motor, numbered across the buses."""
-        if not self.buses:
+        """Read and start every ticked motor; one tab per motor, numbered across the buses. Synchronous (the Select button and the
+        Robots page's Apply): the reads block the window for a few seconds per motor on real drives."""
+        rows = self._select_prepare()
+        if rows is None:
             return
+        results = self._select_read(rows)
+        self._select_finish(rows, results)
+
+    def _select_async(self, on_done):
+        """The same select with the slow part (object dictionary, PDO layout, reaching OP: seconds per drive) on a worker thread, so the
+        window keeps painting; the tabs and tables are built on the Tk thread when the reads are done. on_done(ok) runs on the Tk thread."""
+        rows = self._select_prepare()
+        if rows is None:
+            on_done(False); return
+        self._selecting = True
+        box = {}
+        def work():
+            try:
+                box["results"] = self._select_read(rows)
+            except Exception as e:
+                box["results"] = ("error", "select failed: %s" % e, None)
+        th = threading.Thread(target=work, daemon=True); th.start()
+        def poll():
+            if th.is_alive():
+                self._select_status("reading %s ..." % getattr(self, "_select_progress", ""))
+                self.after(100, poll); return
+            try:
+                self._select_finish(rows, box.get("results"))
+                ok = bool(self.motors) and all(mo["master"].running for mo in self.motors)
+            except Exception as e:
+                self._select_status("stopped: %s" % e); ok = False
+            finally:
+                self._selecting = False
+            on_done(ok)
+        self.after(100, poll)
+
+    def _select_prepare(self):
+        """Tk thread: the ticked rows, the questions, the old tabs cleared. None when nothing is to be done."""
+        if not self.buses:
+            return None
         rows = [r for r in self.select_rows if r["on"]]
         if not rows:
-            self._error("Select a node", "Tick at least one motor in the list first"); return
+            self._error("Select a node", "Tick at least one motor in the list first"); return None
         for r in rows:
             s = r["slave"]
-            if not s.is_axon and not messagebox.askyesno("Unidentified slave", "Node %d on %s did not report an Apptronik identity.\nContinue and treat it as an Axon?" % (s.pos + 1, r["bus"]["ifname"])):
-                return
-        # a bus can carry one selected motor per master; a second ticked slave on the same bus gets its own master
+            if not s.is_axon and not messagebox.askyesno("Unidentified slave", "Node %d on %s did not report an Apptronik identity.\nContinue and treat it as an Axon?" % (s.pos + 1, r["bus"]["ifname"]), parent=self):
+                return None
         for tab in self.node_tabs.tabs():
             self.node_tabs.forget(tab)
         self.motors = []
-        used = set()
+        return rows
+
+    def _select_read(self, rows):
+        """No Tk here (it runs on a worker thread for a test's system step): give each ticked slave a master, read it and reach OP.
+        Returns ("ok", None, [(row, master), ...]) or ("error", message, None)."""
+        used, out = set(), []
         for k, r in enumerate(rows, 1):
             b, s = r["bus"], r["slave"]
             m = b["master"]
             mc0 = r.get("cfg")
-            self._select_status("reading %d of %d: %s on %s (object dictionary, PDO layout, scales) ..." % (
-                k, len(rows), mc0.label() if mc0 else "slave", b["ifname"]))
-            if id(m) in used:
+            self._select_progress = "%d of %d: %s on %s" % (k, len(rows), mc0.label() if mc0 else "slave", b["ifname"])
+            if id(m) in used:                                 # a bus carries one selected motor per master; a second ticked slave gets its own
                 try:
                     m2 = AxonMaster(self._backend_for(b["ifname"]), log=self.log); m2.bus_name = b["ifname"]; m2.open_and_scan(); m = m2
                 except Exception as e:
-                    self._select_status("stopped: %s node %d: %s" % (b["ifname"], s.pos + 1, e))
-                    self._error("Select failed", "%s node %d: %s" % (b["ifname"], s.pos + 1, e)); return
+                    return ("error", "%s node %d: %s" % (b["ifname"], s.pos + 1, e), None)
             used.add(id(m))
             m.multi_bus = len(self.buses) > 1 or len(rows) > 1
             try:
                 if not m.running:
                     m.select(s.pos)
                     if not m.start():
-                        self._select_status("stopped: %s node %d did not reach OP: %s" % (b["ifname"], s.pos + 1, m.last_error))
-                        self._error("OP", "%s node %d: %s" % (b["ifname"], s.pos + 1, m.last_error)); return
+                        return ("error", "%s node %d did not reach OP: %s" % (b["ifname"], s.pos + 1, m.last_error), None)
             except Exception as e:
-                self._select_status("stopped: %s node %d: %s" % (b["ifname"], s.pos + 1, e))
-                self._error("Select failed", "%s node %d: %s" % (b["ifname"], s.pos + 1, e)); self.log("select failed: %s" % e); return
+                self.log("select failed: %s" % e)
+                return ("error", "%s node %d: %s" % (b["ifname"], s.pos + 1, e), None)
+            out.append((r, m))
+        return ("ok", None, out)
+
+    def _select_finish(self, rows, results):
+        """Tk thread: the tabs, the tables, the names, the limits, the active motor."""
+        if not results or results[0] != "ok":
+            msg = results[1] if results else "no result"
+            self._select_status("stopped: %s" % msg)
+            self._error("Select failed", msg); return
+        for r, m in results[2]:
+            b, s = r["bus"], r["slave"]
             node = len(self.motors) + 1
             fr = ttk.Frame(self.node_tabs)
             lay = ttk.Treeview(fr, columns=("dir", "off", "name", "bits", "kind", "group"), show="headings", height=12)
@@ -3652,6 +3701,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _on_close(self):
         self.closing = True
+        try:
+            from . import trace as _trace
+            _trace.QUIET = True                              # the orderly close takes seconds on purpose; the stall watcher stays quiet
+        except Exception:
+            pass
         if getattr(self, "fleet", None) is not None:
             try:
                 self.fleet.stop()

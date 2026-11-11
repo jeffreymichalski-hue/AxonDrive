@@ -53,6 +53,8 @@
 | 0.8.44 | the **result screen is drawn inside the application window** (it was a new toplevel; opening one as the test's threads wound down froze the window on the Tk build in /usr/local, as the simulator window did on connect). Same colored PASS/FAIL panel, same buttons |
 | 0.8.45 | with `--sim` the simulator window opens at startup and stays: a connect fills it, a disconnect empties it (hint shown), the Simulator button brings it back if closed; it is never created during a connect or a test |
 | 0.8.46 | **fix: a test run from cold on the rig stopped in its connect step**: the select step drained Tk's idle queue (`update_idletasks`) to repaint its status line, and on this laptop's Tk that never returned; the two drains on the connect path are removed |
+| 0.8.47 | a test's system step reads the drives (object dictionary, PDO layout, reaching OP: seconds per drive on real hardware) on a worker thread; the window keeps painting and shows "reading 2 of 3: ML_001 on enx..." meanwhile. The Select button and the Robots page's Apply read as before |
+| 0.8.48 | the trace's stall watcher stays quiet during a normal close (the window waits for the motors' soft release on purpose); a crash or an abnormal exit still reports |
 
 ## 2. Testing this version
 
@@ -62,7 +64,7 @@ Test in two parts. **Part 1 runs everything in the simulator** (`python run_axon
 
 ### Start and the launch screen
 
-- [ ] The window title reads AxonDrive 0.8.46 and the menu footer reads v0.8.46.
+- [ ] The window title reads AxonDrive 0.8.48 and the menu footer reads v0.8.48.
 - [ ] The window opens nearly the size of the screen (about 1830 x 980 on a 1920 x 1080 screen). The Apollo picture fills the frame between the top bar and a strip at the bottom, both robots whole. Resize the main window smaller and larger: the picture follows, the top bar stays, and the panel never covers a robot.
 - [ ] The menu is open at start with Work, Test, Analyze, Configure, Settings, Help and Close. Click the logo: it closes and opens. Press Esc with it open: it closes. Click outside it: it closes.
 - [ ] The small panel at the bottom right, in its own strip under the picture, shows "no bus", dashes for the readouts (cycles, wkc miss, cycle, abs, rel, delta), a red E-STOP button and ESTOP ?. With `--sim` the top bar shows an amber Simulator tag.
