@@ -1,0 +1,131 @@
+{
+  "test_id": "t_R001_R1L2L3",
+  "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture) (rotary on NIC 1)",
+  "description": "RCM shaker test with the 12 kg fixture (arm_rcm.json): three sines together 30 s, park forward, hold. Node order: rotary = node 1, coupled linears = nodes 2 and 3 (arm_rcm_R1_L2_L3.json).",
+  "type": "parallel",
+  "dut": {
+    "name": "RCM",
+    "part_number": "001",
+    "require_serial": true
+  },
+  "steps": [
+    {
+      "op": "system",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "arm_rcm_R1_L2_L3.json"
+      }
+    },
+    {
+      "op": "enable",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "sync",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "label": "go",
+        "timeout_s": 120.0
+      }
+    },
+    {
+      "op": "coupled_move",
+      "node": 2,
+      "move_id": "mL_R002",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "coupled_move",
+      "node": 2,
+      "move_id": "mL_R003",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "must_reach": false
+      }
+    },
+    {
+      "op": "hold",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "enable",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "hold": true
+      }
+    },
+    {
+      "op": "find_center",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "sync",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "label": "go",
+        "timeout_s": 120.0
+      }
+    },
+    {
+      "op": "move",
+      "node": 1,
+      "move_id": "mR_R002",
+      "duration_s": 30.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "home",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "hold",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    }
+  ]
+}

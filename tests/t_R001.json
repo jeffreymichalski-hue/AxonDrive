@@ -1,7 +1,7 @@
 {
   "test_id": "t_R001",
   "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture)",
-  "description": "The RCM test on the arm WITH the 12 kg fixture (arm_rcm.json): the coupled linears (node 1) and the rotary (node 3) enable holding, find their stops, meet at barrier go, run their sines (mL_R002 coupled, mR_R002) for 30 s together, then the rotary returns to center and the linears park leaned all the way forward (against the - stop) and every drive holds energized. The RCM barcode (serial) is asked for before each DUT and goes into the report name. PASS = every step passed.",
+  "description": "RCM shaker test with the 12 kg fixture (arm_rcm.json): three sines together 30 s, park forward, hold.",
   "type": "parallel",
   "dut": {
     "name": "RCM",

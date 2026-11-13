@@ -166,6 +166,14 @@ class MotionRunner:
         return True, str(m.limits)
 
     def enable(self, node=None, hold: bool = False, kp: float = None, kd: float = None, ff: float = 0.0) -> Tuple[bool, str]:
+        from .trace import trace
+        trace("runner.enable node %s hold %s" % (node, hold))
+        try:
+            return self._enable(node, hold, kp, kd, ff)
+        finally:
+            trace("runner.enable node %s done" % node)
+
+    def _enable(self, node=None, hold: bool = False, kp: float = None, kd: float = None, ff: float = 0.0) -> Tuple[bool, str]:
         """Enable; with hold=True the joint holds its current position (kp/kd, feed-forward ff) as soon as it is
         operation-enabled instead of floating - for an axis that would otherwise fall under its load."""
         if node is not None: self.set_node(node)

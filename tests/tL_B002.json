@@ -1,7 +1,7 @@
 {
   "test_id": "tL_B002",
   "name": "Linear ramp check (finds the center first)",
-  "description": "connect, enable, find center (20 mm/s, 30 s limit), ramp to +10 mm, ramp to -10 mm, home, de-energize.",
+  "description": "Linear ramp check: find center, ramp to +10 and -10 mm, home, de-energize.",
   "type": "sequential",
   "dut": {
     "name": "Axon linear actuator",

@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 1 - Running Tests (User Mode)
 
-*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.7.2, October 2026.*
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.48, November 2026.*
 
 ## 1. What AxonDrive is
 
@@ -11,27 +11,33 @@ AxonDrive is a laptop program that talks EtherCAT to Apptronik Axon actuators an
 - The bench is cabled: one Ethernet interface per motor on this fixture, no switches in the EtherCAT path, E-stop wired and released.
 - Power is on (32 V bench supply) and each motor's link light is lit.
 - The laptop user can open raw Ethernet (AxonDrive is normally launched with that already arranged).
-- Launch: `python run_axondrive.py` from the AxonDrive folder. The window title shows the version.
+- Launch: `python run_axondrive.py` from the AxonDrive folder. The launch screen opens (the Apollo picture and a menu); choose **Test**. The window title and the menu footer show the version.
 
-If the header button says **Mode: Developer**, click it once; it toggles to **Mode: User** and the window shows only Test and Monitor. The setting is remembered.
+Choosing **Test** on the launch screen opens user mode. If the button in the top row says **Mode: Developer**, click it once; it toggles to **Mode: User** and the window shows only Test and Monitor. The setting is remembered.
 
 ## 3. The header
 
-Across the top: the active motor and its bus state (green when the cyclic exchange is running), the number of motors on how many buses, the cycle count, **wkc miss** (lost frames - the number to watch on a cable fixture), the cycle time, the motor's position, and the **E-STOP** button, which quick-stops every motor and turns every drive off. E-STOP is always available.
+Three places carry the state. The **top row** of the application has the active motor and its bus state (green when the cyclic exchange is running), the Mode and Units buttons, the E-stop input state, and the **E-STOP** button, which quick-stops every motor and turns every drive off. E-STOP is always available. On the **banner**, bottom left, under the title: the cycle count, **wkc miss** (lost frames - the number to watch on a cable fixture), the cycle time, and the motor's position. At the top right of the **launch frame** above the window: the connection state - **Connected** (green) or **Disconnected** (red), plain text with a dot - and next to it a solid button, **Connect** or **Disconnect**, that changes it. Disconnect brings the motors to rest and closes the buses (it asks first if a drive is enabled); Connect opens them again on the interfaces ticked on the Connection page.
+
+![The connection state and its button in each state](images/topbar_connection.png)
+
+The words are only the state; the solid button beside them is what you press. **Connect** (green) opens the buses and then identifies the robot and selects its motors by itself. **Disconnect** (slate) brings the motors to rest and closes the buses; it asks first if a drive is enabled or a test is running, and stopping a running test saves its result as ABORTED. **Link lost** (amber) means a motor stopped answering: check the cable and the power, then press **Connect**.
 
 ## 4. Running a test
 
 ![The Test page in user mode](images/user_test_page.png)
 
+*Screenshot from 0.7.2. In 0.8 the screens are dark, the page is a window inside the launch frame, and the cycle and position readouts are on the banner.*
+
 1. **Mode: User.** Click to toggle to developer mode; the setting is remembered. In user mode only Test and Monitor exist.
-2. **The sidebar:** 6 Test and 7 Monitor. Back / Next step between them.
+2. **The sidebar:** in user mode it lists Test and Monitor; click one to switch between them.
 3. **Bus line:** the active motor and its state. Here "no bus - plug in the next DUT and press Run" because the last run de-energized everything; the test's system step reconnects.
-4. **cycles, wkc miss, cycle time** of the active bus. wkc miss counts lost or late frames: the number to watch on a cable fixture. Then the motor's position (abs / rel / delta).
+4. **cycles, wkc miss, cycle time** of the active bus (on the banner, bottom left in 0.8). wkc miss counts lost or late frames: the number to watch on a cable fixture. Then the motor's position (abs / rel / delta).
 5. **ESTOP OFF** shows the E-stop input is clear; **E-STOP** quick-stops every motor and turns every drive off. Always available.
 6. **Run** starts the selected test; **Stop** aborts it (every motor stopped, drives disabled); **Refresh** re-reads tests/ and moves/.
 7. **Import ... / Export ...** copy a test file in or out with its moves. New / Edit / Delete exist only in developer mode.
 8. **Outcome:** running, then PASS, FAIL or ABORTED.
-9. **The test table:** id (t rotary, tL linear, tm multi-axis), name, DUT and part number, type, step count, description. Click a row to select it.
+9. **The test table:** id (t rotary, tL linear, tm multi-axis), name, DUT and part number, type, step count, description. Click a row to select it. The **Search** box above the table filters the list as you type (every word must appear in the id, name, DUT, type or description); Clear shows all again.
 10. **Progress:** one row per step with STATUS (pending, running, pass, fail, skipped, aborted) and DETAIL (what was measured). tm01: a system step, then node 1's list and node 3's list.
 11. **Status log:** Show log / Expand log reveal it; Copy all and Save ... keep it. Save it with every report.
 
@@ -48,6 +54,8 @@ Serial numbers: a test can require a serial. If it does, a prompt asks for it be
 ## 5. Reading the result
 
 ![The result window after a PASS](images/user_result_pass.png)
+
+*Screenshot from 0.7.2; the result window is unchanged.*
 
 1. **PASS** in green (FAIL in red, ABORTED in amber): every step on every node passed. On a FAIL the failed steps are listed with the measured value and the pass criterion.
 2. **DUT** name and part number from the test, the serial if one was entered, and node 1's identity as read from the firmware (Axon Linear, HW 6.2, firmware 1.7, PB320_03).
@@ -70,7 +78,7 @@ Three motors: ML_001 and ML_002 (two coupled linears) and MR_003 (a rotary). The
 
 ## 7. The Monitor page
 
-The Monitor page plots the active motor's signals at 400 Hz (one tab per motor, plus "All motors" to overlay them): position, velocity, effort, or any PDO field you choose with **Signals to plot**. Use it while a test runs to see the sine waves and the effort they take. **Save CSV ...** writes the last two minutes of every signal to `monitor_data/` for analysis. **Read** (parameter or service by name) reads one value from the drive over SDO.
+The Monitor page plots the active motor's signals at 400 Hz (one tab per motor, plus "All motors" to overlay them): position, velocity, effort, or any PDO field you choose with **Signals to plot**. Use it while a test runs to see the sine waves and the effort they take. In **Signals to plot**, type part of a signal name in the Search box to show only those signals; the ticks of the others are kept. **Save CSV ...** writes the last two minutes of every signal to `monitor_data/` for analysis. **Read** (parameter or service by name) reads one value from the drive over SDO.
 
 ## 8. If something goes wrong
 

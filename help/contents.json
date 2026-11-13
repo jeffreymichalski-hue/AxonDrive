@@ -1,0 +1,44 @@
+{
+  "note": "The books of the AxonDrive help, in the order of the contents. A file that is missing is skipped. A document's first # heading is its title; ## are chapters and ### sections.",
+  "books": [
+    {
+      "file": "help/00_welcome.md"
+    },
+    {
+      "file": "help/20_quick_start.md"
+    },
+    {
+      "file": "help/10_launch_screen.md"
+    },
+    {
+      "file": "help/50_configure.md"
+    },
+    {
+      "file": "documentation/Training_1_User_Mode.md"
+    },
+    {
+      "file": "documentation/Training_2_Developer_Mode.md"
+    },
+    {
+      "file": "documentation/AxonDrive_Parameter_Manager.md"
+    },
+    {
+      "file": "help/40_robots.md"
+    },
+    {
+      "file": "documentation/TEST_WRITERS_MANUAL.md"
+    },
+    {
+      "file": "documentation/RCM_Test_Fixture_Script_Guide.md"
+    },
+    {
+      "file": "help/30_troubleshooting.md"
+    },
+    {
+      "file": "help/90_shortcuts.md"
+    },
+    {
+      "file": "help/95_whats_new.md"
+    }
+  ]
+}

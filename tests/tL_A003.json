@@ -1,7 +1,7 @@
 {
   "test_id": "tL_A003",
   "name": "Debug: coupled linear Find Home only",
-  "description": "Debug half of tL_A002: system, enable (hold), find_center on the coupled pair, deenergize. Compare its log with a Find Home from the Move page button; the effective-params lines must match.",
+  "description": "Debug half of tL_A002: coupled Find Home only, then de-energize.",
   "type": "sequential",
   "dut": {
     "name": "RCM_TEST_001",

@@ -1,6 +1,7 @@
 """Test page, saved-move library, move editor, move calculator and test builder for AxonDrive.
 Built as mix-in methods on the AxonGui class so gui.py stays readable."""
 import math
+import os
 import threading
 import time
 import tkinter as tk
@@ -12,7 +13,7 @@ from .syscfg import default_gains
 from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
 
-OK, BAD, WARN, ACCENT = "#2b8a3e", "#c92a2a", "#e8590c", "#0b7285"
+from .theme import OK, BAD, WARN, ACCENT, MUTED, FIELD
 
 
 class TestPagesMixin:
@@ -25,9 +26,10 @@ class TestPagesMixin:
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
+        self._rec_for = None
 
     def _make_master_for_runner(self):
-        """connect primitive: build a master with the backend chosen on the Connect page."""
+        """connect primitive: build a master with the backend chosen on the Connection page."""
         from .master import AxonMaster, PysoemBackend, SimBackend
         if self.buses:                     # the GUI already opened the buses: the first one is node 1
             return self.buses[0]["master"]
@@ -51,12 +53,7 @@ class TestPagesMixin:
     def _apply_mode(self):
         """User mode shows only Test and Monitor; developer mode shows every page and the editing buttons."""
         dev = self.app_mode == "developer"
-        for i, lbl in enumerate(self.step_labels):
-            if i < 5:                       # Connect, Select, Limits, Enable, Move
-                if dev:
-                    lbl.pack(fill="x", pady=2, before=self.step_labels[5])
-                else:
-                    lbl.pack_forget()
+        self.sidebar.set_mode(dev)          # user mode lists Test and Monitor only
         for w in getattr(self, "dev_only_widgets", []):
             if dev:
                 w.pack(side="left", padx=4, before=self.lbl_test_outcome)
@@ -73,8 +70,12 @@ class TestPagesMixin:
                 row.pack(anchor="w", fill="x", pady=(4, 0))
             else:
                 row.pack_forget()
-        if not dev and self.step < 5:
+        if not dev and self.step not in (5, 6):
             self.goto(5)
+        if getattr(self, "launch", None) is None:                # no launch frame (--direct): the banner follows the Mode button itself
+            self.set_banner_title("Configure" if dev else "Test")
+        if getattr(self, "launch", None) is not None:           # the launch frame's title and top bar follow the mode
+            self.launch.mode_changed(self.app_mode)
 
     # ------------------------------------------------------------------ Test page
     def _p_test(self):
@@ -91,6 +92,14 @@ class TestPagesMixin:
         ttk.Button(bar, text="Export ...", command=self._export_test).pack(side="left", padx=4)
         self.row_test_bar = bar
         self.lbl_test_outcome = ttk.Label(bar, text="", font=("TkDefaultFont", 12, "bold")); self.lbl_test_outcome.pack(side="left", padx=16)
+        srow = ttk.Frame(f); srow.pack(anchor="w", fill="x", pady=(6, 0))             # search the list of tests
+        ttk.Label(srow, text="Search").pack(side="left")
+        self.var_test_q = tk.StringVar()
+        ent = ttk.Entry(srow, textvariable=self.var_test_q, width=34); ent.pack(side="left", padx=6)
+        ent.bind("<Escape>", lambda e: self.var_test_q.set(""))
+        ttk.Button(srow, text="Clear", width=6, command=lambda: self.var_test_q.set("")).pack(side="left")
+        self.lbl_test_count = ttk.Label(srow, text="", foreground=MUTED); self.lbl_test_count.pack(side="left", padx=10)
+        self.var_test_q.trace_add("write", lambda *a: self._fill_tests())
         cols = (("id", "TEST ID", 80), ("name", "NAME", 240), ("dut", "DUT / P/N", 200), ("type", "TYPE", 90), ("steps", "STEPS", 60), ("notes", "DESCRIPTION", 420))
         self.tree_tests = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=7, selectmode="browse")
         for k, h, w in cols:
@@ -102,17 +111,32 @@ class TestPagesMixin:
         for k, h, w in pc:
             self.tree_prog.heading(k, text=h, anchor="center"); self.tree_prog.column(k, width=w, anchor="center" if k in ("n", "status") else "w")
         self.tree_prog.tag_configure("pass", foreground=OK); self.tree_prog.tag_configure("fail", foreground=BAD)
-        self.tree_prog.tag_configure("running", foreground=ACCENT); self.tree_prog.tag_configure("skipped", foreground="#888"); self.tree_prog.tag_configure("aborted", foreground=WARN)
+        self.tree_prog.tag_configure("running", foreground=ACCENT); self.tree_prog.tag_configure("skipped", foreground=MUTED); self.tree_prog.tag_configure("aborted", foreground=WARN)
         self.tree_prog.pack(anchor="w", fill="both", expand=True)
         self._refresh_tests()
         return f
 
     def _refresh_tests(self):
         self.tests = Test.load_all(); self.moves = Move.load_all()
+        self._fill_tests()
+
+    def _fill_tests(self):
+        """The test table: every test whose id, name, DUT, type or description contains all the words in the Search box."""
+        from .search import matches
+        q = self.var_test_q.get() if hasattr(self, "var_test_q") else ""
+        keep = self.tree_tests.selection()
         self.tree_tests.delete(*self.tree_tests.get_children())
+        shown = 0
         for t in self.tests.values():
             dut = ("%s %s%s" % (t.dut.name, t.dut.part_number, " (S/N)" if t.dut.require_serial else "")).strip()
+            if not matches(q, t.test_id, t.name, dut, t.type, t.description):
+                continue
             self.tree_tests.insert("", "end", iid=t.test_id, values=(t.test_id, t.name, dut, t.type, len(t.steps), t.description[:80]))
+            shown += 1
+        if keep and keep[0] in self.tree_tests.get_children():
+            self.tree_tests.selection_set(keep[0])                  # the chosen test stays chosen while it is still listed
+        if hasattr(self, "lbl_test_count"):
+            self.lbl_test_count.configure(text=("%d of %d tests" % (shown, len(self.tests))) if (q or shown != len(self.tests)) else "%d tests" % len(self.tests))
 
     def _selected_test(self):
         sel = self.tree_tests.selection()
@@ -168,6 +192,9 @@ class TestPagesMixin:
         self.lbl_test_outcome.configure(text="running", foreground=ACCENT)
         if serial:
             self.log("DUT %s  part %s  serial %s" % (t.dut.name, t.dut.part_number, serial))
+        missing = self._resolve_test_nodes(t)
+        if missing:
+            messagebox.showerror("Run", "This test names motors that are not in the system configuration it runs with: %s" % ", ".join(missing), parent=self); return
         if not self.engine.start(t, self.moves, serial):
             self.lbl_test_outcome.configure(text="not started", foreground=BAD)
 
@@ -177,16 +204,44 @@ class TestPagesMixin:
     def _refresh_test_progress(self):
         if hasattr(self, "btn_test_stop"):
             self.btn_test_stop.state(["!disabled"] if self.engine.running else ["disabled"])
+        fl = getattr(self, "fleet", None)
+        if fl is not None and self.engine.running and getattr(fl, "recorder", None) is None and getattr(self.engine, "csv_path", "") and self._rec_for != self.engine.csv_path \
+                and self.motors and all(mo["master"].running for mo in self.motors):
+            self._rec_for = self.engine.csv_path                                   # a test has started and its motors are running: record them until it ends
+            masters = []
+            for mo in self.motors:
+                if mo["master"] not in masters:
+                    mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]; masters.append(mo["master"])
+            fl.start_session_recording(self.engine, masters)
         if not self.engine.test:
             return
+        shown = getattr(self, "_prog_shown", None)
+        if shown is None or getattr(self, "_prog_shown_for", None) is not self.engine.results:
+            shown = {}; self._prog_shown = shown; self._prog_shown_for = self.engine.results
         for r in self.engine.results:
+            key = (r.status, r.detail[:120])
+            if shown.get(r.index) == key:
+                continue                                                        # unchanged: no redraw (every 50 ms it kept Tk and X busy for the whole test)
             if self.tree_prog.exists(str(r.index)):
                 self.tree_prog.item(str(r.index), values=(r.index + 1, r.label, r.status, r.detail[:120]), tags=(r.status,))
+                shown[r.index] = key
         if not self.engine.running and self.engine.outcome and self.engine.outcome != "running":
             self.lbl_test_outcome.configure(text=self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
                 self._results_shown_for = self.engine.result_path
                 self._show_result_screen()
+                fl = getattr(self, "fleet", None)
+                if fl is not None:                                               # the result and the Monitor's recording go to the fleet, off the Tk thread
+                    masters = []
+                    for mo in self.motors:
+                        if mo["master"] not in masters:
+                            masters.append(mo["master"])
+                    for mo in self.motors:
+                        try:
+                            mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                        except Exception:
+                            pass
+                    threading.Thread(target=fl.send_test_result, args=(self.engine, masters), daemon=True).start()
 
     RESULT_COLORS = {"PASS": "#6FC58B", "FAIL": "#E85555", "ABORTED": "#F2A03D"}
 
@@ -197,10 +252,13 @@ class TestPagesMixin:
         if not t:
             return
         self._hide_result_screen()
+        self._fleet_last_test, self._fleet_last_result = t.test_id, str(eng.outcome or "")        # for the fleet's live activity and alerts
         bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
-        w = tk.Toplevel(self, bg=bg); w.title("%s - Result" % t.test_id); w.transient(self)
-        w.geometry("1100x640+%d+%d" % (self.winfo_rootx() + 120, self.winfo_rooty() + 160))
-        w.protocol("WM_DELETE_WINDOW", self._hide_result_screen)
+        # drawn INSIDE the application window, not as a new toplevel: mapping a toplevel while the engine's threads wind down hung Tk
+        # on the /usr/local build (gdb: MapFrame), exactly as the simulator window did on the connect (0.8.44)
+        w = tk.Frame(self, bg=bg, bd=2, relief="ridge")
+        w.place(relx=0.5, rely=0.5, anchor="center", width=1100, height=640)
+        w.lift()
         self.result_screen = w
         f = tk.Frame(w, bg=bg); f.pack(fill="both", expand=True)
         logo = self._load_logo(128)
@@ -250,7 +308,7 @@ class TestPagesMixin:
         from . import __version__
         tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
         f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
-        w.grab_set(); w.focus_set()
+        w.focus_set()
 
     def _next_dut(self):
         """Close the result and return to the Test page ready to Run. The motors stay exactly as the test
@@ -588,7 +646,7 @@ class TestPagesMixin:
 
         for txt, cmd in (("\u2192  Add", lambda: add_from_palette()), ("\u2190  Remove", remove_selected), ("\u25b2  Up", lambda: move_selected(-1)), ("\u25bc  Down", lambda: move_selected(1))):
             ttk.Button(mid_, text=txt, width=12, command=cmd).pack(pady=4)
-        ttk.Label(mid_, text="or drag items\nbetween the lists", foreground="#666", justify="center").pack(pady=10)
+        ttk.Label(mid_, text="or drag items\nbetween the lists", foreground=MUTED, justify="center").pack(pady=10)
 
         # ---- step fields (node / start / duration) below the lists
         fld = ttk.LabelFrame(lists, text="Selected step", padding=6); fld.pack(fill="x", pady=(6, 0))
@@ -596,8 +654,8 @@ class TestPagesMixin:
         ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
         ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
         ttk.Label(fld, text="sync label").grid(row=0, column=6, padx=(10, 0)); v_sync = tk.StringVar(value="A"); e_sync = ttk.Entry(fld, textvariable=v_sync, width=6); e_sync.grid(row=0, column=7, padx=4)
-        lbl_hint = ttk.Label(fld, text="", foreground="#666"); lbl_hint.grid(row=0, column=9, padx=12)
-        self.lbl_node_map = ttk.Label(fld, text="", foreground="#666"); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
+        lbl_hint = ttk.Label(fld, text="", foreground=MUTED); lbl_hint.grid(row=0, column=9, padx=12)
+        self.lbl_node_map = ttk.Label(fld, text="", foreground=MUTED); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
         self._refresh_node_choices()
         def apply_fields():
             tv = current_tree(); i = selected_index(tv)
@@ -606,7 +664,11 @@ class TestPagesMixin:
             s = steps[i]
             try:
                 if v_type.get() != "parallel":
-                    s.node = int(v_node.get() or s.node)
+                    txt = (v_node.get() or "").strip()
+                    if txt and not txt.lstrip("-").isdigit():
+                        s.motor = txt                              # a motor id: the node is resolved when the test runs
+                    else:
+                        s.motor = ""; s.node = int(txt or s.node)
                 if s.op == "dwell":
                     s.duration_s = float(v_dur.get() or s.duration_s)
                 if s.op in ("move", "coupled_move"):
@@ -626,7 +688,7 @@ class TestPagesMixin:
             if i is None:
                 return
             s = steps[i]
-            v_node.set(str(s.node)); v_start.set("%.1f" % s.start_s); v_dur.set("%.1f" % s.duration_s if s.op == "dwell" else dur_of(s))
+            v_node.set(s.motor or str(s.node)); v_start.set("%.1f" % s.start_s); v_dur.set("%.1f" % s.duration_s if s.op == "dwell" else dur_of(s))
             is_action = s.op in self.ACTIONS
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
             e_dur.state(["!disabled"] if s.op in ("dwell", "move", "coupled_move") else ["disabled"])
@@ -634,7 +696,7 @@ class TestPagesMixin:
             v_sync.set(s.params.get("label", "A") if s.op == "sync" else v_sync.get())
             e_sync.state(["!disabled"] if s.op == "sync" else ["disabled"])
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
-            lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connect page unless the step names one), select every motor",
+            lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connection page unless the step names one), select every motor",
                                      "dwell": "a dwell always has a duration", "move": "duration: how long a sine or sweep runs, or the timeout of a ramp/step; it overrides the move's own timeout for this step",
                                      "sync": "parallel: a barrier every node with this label waits at; timed: a timestamped checkpoint",
                                      "coupled_move": "runs the move on the node's coupled group with the skew guard; duration as for a move"}.get(s.op, "actions have no duration; in a timed test every step starts at its start time, so give actions their own"))
@@ -644,7 +706,7 @@ class TestPagesMixin:
         v_newnode = tk.StringVar(value="2")
         btn_addnode = ttk.Button(pr, text="Add actuator list (node)", command=lambda: add_node_tab(int(v_newnode.get() or 2)))
         btn_addnode.pack(side="left"); ttk.Entry(pr, textvariable=v_newnode, width=5).pack(side="left", padx=4)
-        ttk.Label(pr, text="parallel tests: one list per actuator; the tabs scroll left/right with the mouse wheel over them", foreground="#666").pack(side="left", padx=10)
+        ttk.Label(pr, text="parallel tests: one list per actuator; the tabs scroll left/right with the mouse wheel over them", foreground=MUTED).pack(side="left", padx=10)
 
         def add_node_tab(node):
             if node in trees:
@@ -708,6 +770,11 @@ class TestPagesMixin:
         def save():
             t.name, t.type, t.description, t.steps = v_name.get(), v_type.get(), txt_desc.get("1.0", "end").strip(), steps
             t.dut = Dut(name=v_dut.get().strip(), part_number=v_pn.get().strip(), require_serial=bool(v_sn.get()))
+            if not t.description:                                               # a default description, editable later: what the test does in one line
+                kinds = [st.op for st in steps]
+                t.description = "%s: %d step%s (%s)%s." % (t.name or t.test_id, len(steps), "" if len(steps) == 1 else "s", ", ".join(dict.fromkeys(kinds)),
+                                                           (" on %s" % t.dut.name) if t.dut.name else "")
+                txt_desc.insert("1.0", t.description)
             errs = t.validate(self.moves)
             if errs:
                 self._error("Test", "\n".join(errs)); return
@@ -808,7 +875,7 @@ class TestPagesMixin:
         self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
         self.row_cfg_move = row0
         self.btn_save_cfg_move.pack(side="left", padx=(16, 3))
-        self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_move.pack(side="left", padx=4)
+        self.lbl_cfg_saved_move = ttk.Label(row0, text="", foreground=OK); self.lbl_cfg_saved_move.pack(side="left", padx=4)
         # Find Home speeds for the active motor (stored per motor in the system configuration)
         hrow = ttk.Frame(box); hrow.pack(anchor="w", fill="x", pady=(6, 0))
         ttk.Label(hrow, text="Find Home speeds:").pack(side="left")
@@ -818,7 +885,7 @@ class TestPagesMixin:
             ttk.Label(hrow, text=label).pack(side="left", padx=(10, 2))
             v = tk.StringVar(); self.home_vars[key] = v
             ttk.Entry(hrow, textvariable=v, width=7).pack(side="left")
-            ul = ttk.Label(hrow, text="", foreground="#777"); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
+            ul = ttk.Label(hrow, text="", foreground=MUTED); ul.pack(side="left", padx=(2, 0)); self.home_unit_labels.append((key, ul))
             v.trace_add("write", lambda *a: self._home_fields_changed())
         # the gravity feed-forward is part of the same per-motor set (key "ff") but lives in its own
         # "Move parameters" section under the move definition (_build_move_params), because it is not a
@@ -849,7 +916,7 @@ class TestPagesMixin:
                 w = ttk.Entry(grid, textvariable=v, width=width)
             w.grid(row=r + 1, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
             self.mv_widgets[key] = w
-            ul = ttk.Label(grid, text="", foreground="#777", font=("TkDefaultFont", 8))
+            ul = ttk.Label(grid, text="", foreground=MUTED, font=("TkDefaultFont", 8))
             ul.grid(row=r + 2, column=col, sticky="w", padx=(0 if col == 0 else 6, 0))
             self.mv_unit_labels[key] = ul
             v.trace_add("write", lambda *a: self._move_fields_changed())
@@ -860,9 +927,9 @@ class TestPagesMixin:
         self.mv_type_widget = None
         self._update_move_units()
         rb = ttk.LabelFrame(box, text="Check result", padding=4); rb.pack(anchor="w", fill="x", pady=(6, 2))
-        self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg="#fbfbfb")
+        self.txt_move_check = tk.Text(rb, height=3, font=("TkFixedFont", 9), wrap="word", relief="solid", bd=1, bg=FIELD)
         self.txt_move_check.pack(fill="x")
-        self.txt_move_check.tag_configure("pass", foreground=OK); self.txt_move_check.tag_configure("fail", foreground=BAD); self.txt_move_check.tag_configure("info", foreground="#555")
+        self.txt_move_check.tag_configure("pass", foreground=OK); self.txt_move_check.tag_configure("fail", foreground=BAD); self.txt_move_check.tag_configure("info", foreground=MUTED)
         self.txt_move_check.bind("<Key>", lambda e: "break")
         self._set_check_text([("press Check before Test or Save", "info")])
         cols = (("cid", "CHECK", 60), ("name", "NAME", 170), ("desc", "DESCRIPTION", 620), ("value", "VALUE", 80), ("limit", "LIMIT", 80), ("res", "RESULT", 70))
@@ -871,7 +938,7 @@ class TestPagesMixin:
             self.tree_checks.heading(k, text=h, anchor="center"); self.tree_checks.column(k, width=w, anchor="w" if k == "desc" else "center")
         self.tree_checks.tag_configure("pass", foreground=OK); self.tree_checks.tag_configure("fail", foreground=BAD)
         self.tree_checks.pack(anchor="w", fill="x", pady=(2, 0))
-        self.lbl_center = ttk.Label(box, text="", foreground="#555"); self.lbl_center.pack(anchor="w")
+        self.lbl_center = ttk.Label(box, text="", foreground=MUTED); self.lbl_center.pack(anchor="w")
         self._refresh_moves()
         self._clear_move_fields()
         self._update_home_buttons()
@@ -1012,32 +1079,64 @@ class TestPagesMixin:
             mv.kp, mv.kd = g["kp"], g["kd"]
         return mv
 
+    def _resolve_test_nodes(self, t):
+        """Steps that name a motor get their node number from the configuration the test runs with: the file its system step names,
+        else the configuration loaded now. Returns the motor ids that could not be found ([] when all resolved or none named)."""
+        if not any(s.motor for s in t.steps):
+            return []
+        from .syscfg import SYSCFG_DIR, SystemConfig
+        cfg = None
+        for s in t.steps:
+            if s.op == "system" and (s.params or {}).get("config"):
+                try:
+                    cfg = SystemConfig.load(os.path.join(SYSCFG_DIR, s.params["config"]))
+                except Exception as e:
+                    self.log("cannot read %s to resolve motor names: %s" % (s.params["config"], e))
+                break
+        if cfg is None:
+            cfg = self.syscfg
+        ids = [m.id for m in cfg.motors]
+        missing = t.resolve_nodes(ids)
+        self.log("test %s: motors resolved against %s: %s" % (t.test_id, os.path.basename(getattr(cfg, "path", "") or "the loaded configuration") or "the loaded configuration",
+                                                              ", ".join("%s=node %d" % (s.motor, s.node) for s in t.steps if s.motor)))
+        return missing
+
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked
         interface (params["interfaces"] ticks those first), load params["config"] from systems/,
         and select every motor. Returns (ok, detail) once the motors are running, or on failure."""
+        from .trace import trace
         done = threading.Event(); out = {"ok": False, "detail": ""}
         def finish(ok, detail):
-            out["ok"], out["detail"] = ok, detail; done.set()
+            trace("system step finish: %s %s" % (ok, detail[:80])); out["ok"], out["detail"] = ok, detail; done.set()
         def stage_select():
+            trace("system step: stage_select")
             try:
                 cfg = params.get("config") or ""
                 if cfg:
-                    import os
                     from .syscfg import SYSCFG_DIR
                     if not self._try_load_syscfg(os.path.join(SYSCFG_DIR, cfg), quiet=True):
                         finish(False, "system configuration %s was not accepted (see the log)" % cfg); return
+                elif not (self.syscfg.path and os.path.exists(self.syscfg.path)):
+                    # no configuration named and none loaded: identify the robot from the motors found, as the Robots page does; exactly one
+                    # saved configuration that fits is loaded (several, or none: the discovery defaults stay, as before)
+                    from . import robots as _R
+                    hits = _R.matching_configs([(m.type, m.part) for m in self.syscfg.motors])
+                    if len(hits) == 1 and self._try_load_syscfg(hits[0].path, quiet=True):
+                        cfg = hits[0].file
+                        self.log("system step: identified the robot, loaded %s" % cfg)
                 for i, r in enumerate(self.select_rows):          # every Axon ticked
                     r["on"] = bool(r["slave"].is_axon)
                     try:
                         vals = list(self.tree_nodes.item(str(i), "values")); vals[0] = "\u2611" if r["on"] else "\u2610"; self.tree_nodes.item(str(i), values=vals)
                     except Exception:
                         pass
-                self._select()
-                if not self.motors or any(not mo["master"].running for mo in self.motors):
-                    finish(False, "select did not start every motor (see the log)"); return
-                finish(True, "%d bus(es), %d motor(s) running%s: %s" % (len(self.buses), len(self.motors), (" with " + cfg) if cfg else "",
-                       ", ".join(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"] for mo in self.motors)))
+                def selected(ok):                           # the reads ran on a worker thread; the window kept painting meanwhile
+                    if not ok or not self.motors or any(not mo["master"].running for mo in self.motors):
+                        finish(False, "select did not start every motor (see the log)"); return
+                    finish(True, "%d bus(es), %d motor(s) running%s: %s" % (len(self.buses), len(self.motors), (" with " + cfg) if cfg else "",
+                           ", ".join(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"] for mo in self.motors)))
+                self._select_async(selected)
             except Exception as e:
                 finish(False, "system step failed: %s" % e)
         def poll_connect(t0):
@@ -1048,20 +1147,23 @@ class TestPagesMixin:
                 finish(False, "connect %s" % txt); return
             self.after(100, poll_connect, t0)
         def start():
+            trace("system step: start on the Tk thread")
             try:
                 for n in params.get("interfaces") or []:
                     if n in self.if_vars:
                         self.if_vars[n].set(True)
                 if self.motors and all(mo["master"].running for mo in self.motors) and not params.get("reconnect"):
                     stage_select(); return                      # already connected and selected: just (re)load the configuration
-                self._open()
+                self._open(auto=False)                          # this step loads the configuration and selects the motors itself: no jump to the Robots page
                 if not self.buses:
-                    finish(False, "no interface is ticked on the Connect page; tick them or give params.interfaces"); return
+                    finish(False, "no interface is ticked on the Connection page; tick them or give params.interfaces"); return
                 poll_connect(time.monotonic())
             except Exception as e:
                 finish(False, "system step failed: %s" % e)
-        self.after(0, start)
+        trace("system step: scheduling start")
+        self.ui_call(start)                                      # never after() from this thread: the Tk thread runs start from its tick
         done.wait(120.0)
+        trace("system step: returned %s" % out["ok"])
         return out["ok"], out["detail"] or "system step timed out"
 
     def _context(self) -> str:
@@ -1158,7 +1260,7 @@ class TestPagesMixin:
             ttk.Label(r0, text="Skew limit (unintended difference that disables the group)").pack(side="left")
             self.var_grp_skew = tk.StringVar(value="%g" % self.syscfg.group_skew(g))
             ttk.Entry(r0, textvariable=self.var_grp_skew, width=7).pack(side="left", padx=(6, 2))
-            ttk.Label(r0, text=unit, foreground="#777").pack(side="left")
+            ttk.Label(r0, text=unit, foreground=MUTED).pack(side="left")
             self.var_grp_skew.trace_add("write", lambda *a: self._group_strip_changed())
             self.grp_vars = {}
             for i in idx[1:]:
@@ -1167,13 +1269,13 @@ class TestPagesMixin:
                 ttk.Label(r, text="%s:" % mc.label(), width=14).pack(side="left")
                 ttk.Label(r, text="position delta").pack(side="left")
                 vd = tk.StringVar(value="%g" % off["delta"]); ttk.Entry(r, textvariable=vd, width=8).pack(side="left", padx=(4, 2))
-                ttk.Label(r, text="%s ahead of the leader (from each center)" % unit, foreground="#777").pack(side="left")
+                ttk.Label(r, text="%s ahead of the leader (from each center)" % unit, foreground=MUTED).pack(side="left")
                 ttk.Label(r, text="time delta / phase").pack(side="left", padx=(14, 0))
                 vp = tk.StringVar(value="%g" % off["phase_s"]); ttk.Entry(r, textvariable=vp, width=7).pack(side="left", padx=(4, 2))
-                ttk.Label(r, text="s behind the leader (sine, sweep, ramps)", foreground="#777").pack(side="left")
+                ttk.Label(r, text="s behind the leader (sine, sweep, ramps)", foreground=MUTED).pack(side="left")
                 self.grp_vars[mc.id] = (vd, vp)
                 vd.trace_add("write", lambda *a: self._group_strip_changed()); vp.trace_add("write", lambda *a: self._group_strip_changed())
-            ttk.Label(self.grp_rows, text="Kept by Save System Config", foreground="#777", font=("TkDefaultFont", 8)).pack(anchor="w", pady=(3, 0))
+            ttk.Label(self.grp_rows, text="Kept by Save System Config", foreground=MUTED, font=("TkDefaultFont", 8)).pack(anchor="w", pady=(3, 0))
         finally:
             self._loading_grp = False
         if not self.grp_box.winfo_ismapped():
@@ -1435,7 +1537,7 @@ class TestPagesMixin:
                     ok, detail = self.runner.run_move(mv, ab)
             except Exception as e:                     # a runner fault is a failed move, never a dead thread
                 ok, detail = False, "move raised %s: %s" % (type(e).__name__, e)
-            self.after(0, lambda: self.log("move %s %s: %s" % (mv.move_id, "PASS" if ok else "FAIL", detail)))
+            self.ui_call(lambda: self.log("move %s %s: %s" % (mv.move_id, "PASS" if ok else "FAIL", detail)))
         threading.Thread(target=work, daemon=True).start()
 
     def _stop_move_fields(self):
@@ -1485,7 +1587,7 @@ class TestPagesMixin:
                     self.log("Find Home failed: the drive has been disabled; enable it again before the next move")
                     self._error("Find Home", detail + "\n\nThe drive has been disabled.")
                 self._refresh_moves(); self._update_home_buttons()
-            self.after(0, done)
+            self.ui_call(done)
         threading.Thread(target=work, daemon=True).start()
 
     def _build_move_params(self, parent):
@@ -1502,17 +1604,17 @@ class TestPagesMixin:
         row = ttk.Frame(box); row.pack(anchor="w", fill="x")
         ttk.Label(row, text="Linear Gravity Feed-forward:").pack(side="left")
         e = ttk.Entry(row, textvariable=self.home_vars["ff"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["ff"] = e
-        ul = ttk.Label(row, text="", foreground="#777"); ul.pack(side="left"); self.home_unit_labels.append(("ff", ul))
+        ul = ttk.Label(row, text="", foreground=MUTED); ul.pack(side="left"); self.home_unit_labels.append(("ff", ul))
         ttk.Label(row, text="Rotational Gravity Torque (horizontal position):").pack(side="left", padx=(24, 0))
         e = ttk.Entry(row, textvariable=self.home_vars["gravity_nm"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_nm"] = e
-        ttk.Label(row, text="N m", foreground="#777").pack(side="left")
+        ttk.Label(row, text="N m", foreground=MUTED).pack(side="left")
         ttk.Label(row, text="Rotational Gravity Angle (horizontal):").pack(side="left", padx=(16, 0))
         e = ttk.Entry(row, textvariable=self.home_vars["gravity_zero_deg"], width=8); e.pack(side="left", padx=(6, 2)); self.param_entries["gravity_zero_deg"] = e
-        ttk.Label(row, text="deg from ctr", foreground="#777").pack(side="left")
+        ttk.Label(row, text="deg from ctr", foreground=MUTED).pack(side="left")
         self.btn_save_cfg_params = ttk.Button(row, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
         self.row_cfg_params = row
         self.btn_save_cfg_params.pack(side="left", padx=(24, 3))
-        self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground="#2a9d4b"); self.lbl_cfg_saved_params.pack(side="left", padx=4)
+        self.lbl_cfg_saved_params = ttk.Label(row, text="", foreground=OK); self.lbl_cfg_saved_params.pack(side="left", padx=4)
 
     def _apply_type_fields(self):
         """Grey the fields that do not apply to the active motor's type, and mirror the gravity model into the
@@ -1767,7 +1869,7 @@ class TestPagesMixin:
                     self._error(name + " All", "At least one motor failed; its drive has been disabled:\n\n" + "\n".join(
                         "%s: %s" % (mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], results.get(mo["node"], (False, "no result"))[1]) for mo in ready if not results.get(mo["node"], (False, ""))[0]))
                 self._refresh_moves(); self._update_home_buttons()
-            self.after(0, done)
+            self.ui_call(done)
         threading.Thread(target=wait, daemon=True).start()
 
     def _go_home_now(self):
@@ -1796,7 +1898,7 @@ class TestPagesMixin:
                 self.log("Go Home %s: %s%s" % ("PASS" if ok else "FAIL", detail, "" if ok else " - the drive has been disabled"))
                 self._set_check_text([("Go Home (%s): %s - %s" % (self._active_label(), "PASS" if ok else "FAIL", detail), "pass" if ok else "fail")])
                 self._update_home_buttons()
-            self.after(0, done)
+            self.ui_call(done)
         threading.Thread(target=work, daemon=True).start()
 
     def _update_home_buttons(self):

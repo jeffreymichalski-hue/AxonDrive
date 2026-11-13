@@ -1,7 +1,7 @@
 {
   "test_id": "t_A001",
   "name": "RCM tester: three sines together, 30 s",
-  "description": "RCM movement test fixture, runnable from a cold window in user mode: the system step connects every ticked interface, loads arm.json and selects every motor; then ML_001+ML_002 (coupled group A) and MR_003 enable, find their stops, meet at barrier go, run sine waves for 30 s together (the pair kept in sync by the skew guard), and every drive is de-energized. PASS = every step passed.",
+  "description": "RCM tester on the arm (arm.json): linears and rotary hold, find stops, run sines together 30 s, de-energize.",
   "type": "parallel",
   "dut": {
     "name": "RCM_TEST_001",

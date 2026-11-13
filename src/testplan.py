@@ -62,23 +62,27 @@ def _safe(s: str) -> str:
 class Step:
     op: str
     node: int = 1
+    motor: str = ""               # the motor's id in the system configuration ("ML_001"); when set, node is resolved from it at run time
     move_id: str = ""
     duration_s: float = 0.0
     start_s: float = 0.0          # timed tests
     params: Dict = field(default_factory=dict)
 
+    def who(self) -> str:
+        return ("%s, node %d" % (self.motor, self.node)) if self.motor else ("node %d" % self.node)
+
     def label(self) -> str:
         if self.op == "system":
             return "system (%s)" % (self.params.get("config") or "current configuration")
         if self.op == "move":
-            return "move %s (node %d)" % (self.move_id, self.node)
+            return "move %s (%s)" % (self.move_id, self.who())
         if self.op == "coupled_move":
-            return "coupled move %s (group of node %d)" % (self.move_id, self.node)
+            return "coupled move %s (group of %s)" % (self.move_id, self.who())
         if self.op == "sync":
-            return "sync '%s' (node %d)" % (self.params.get("label", ""), self.node)
+            return "sync '%s' (%s)" % (self.params.get("label", ""), self.who())
         if self.op == "dwell":
             return "dwell %.1f s" % self.duration_s
-        return "%s (node %d)" % (self.op, self.node)
+        return "%s (%s)" % (self.op, self.who())
 
 
 @dataclass
@@ -98,6 +102,7 @@ class Test:
     description: str = ""         # detailed
     dut: Dut = field(default_factory=Dut)
     notes: str = ""               # kept for files written by 0.2.0
+    version: str = ""             # the test's own version, set by its author ("1.2"); shown by AxonFleet beside the result
 
     def __post_init__(self):
         if self.notes and not self.description:
@@ -106,9 +111,21 @@ class Test:
     def path(self) -> str:
         return os.path.join(tests_dir(), "%s.json" % self.test_id)
 
+    def resolve_nodes(self, motor_ids: List[str]):
+        """Set each step's node from its motor id, given the motor ids in the order of the system configuration the test runs with
+        (node 1 is the first). A test that names its motors runs the same on any NIC order. Returns the motor ids it could not find."""
+        missing = []
+        for s in self.steps:
+            if s.motor:
+                if s.motor in motor_ids:
+                    s.node = motor_ids.index(s.motor) + 1
+                else:
+                    missing.append(s.motor)
+        return sorted(set(missing))
+
     def save(self):
         with open(self.path(), "w") as fh:
-            json.dump({"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type,
+            json.dump({"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type, "version": self.version,
                        "dut": asdict(self.dut), "steps": [asdict(s) for s in self.steps]}, fh, indent=2)
 
     @classmethod
@@ -117,7 +134,7 @@ class Test:
             d = json.load(fh)
         dd = d.get("dut", {}) or {}
         return cls(test_id=d["test_id"], name=d.get("name", d["test_id"]), type=d.get("type", "sequential"),
-                   description=d.get("description", d.get("notes", "")), steps=[Step(**s) for s in d.get("steps", [])],
+                   description=d.get("description", d.get("notes", "")), version=str(d.get("version", "")), steps=[Step(**s) for s in d.get("steps", [])],
                    dut=Dut(name=dd.get("name", ""), part_number=dd.get("part_number", ""), require_serial=bool(dd.get("require_serial", False))))
 
     @classmethod
@@ -215,6 +232,11 @@ class TestEngine:
             if s.op == "sync":
                 self._barriers.setdefault(s.params.get("label", ""), {"expected": set(), "arrived": {}})["expected"].add(s.node)
         self.abort.clear()
+        stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), test.test_id, _safe(test.name))
+        if dut_serial:
+            stem += "-SN" + _safe(dut_serial)
+        self.csv_path = os.path.join(results_dir(), stem + ".csv")           # the report's name is fixed when the test starts (the session recording uses it)
+        self.result_path = ""
         self.running = True
         self.outcome = "running"
         self.thread = threading.Thread(target=self._run, name="test-engine", daemon=True)
@@ -390,12 +412,16 @@ class TestEngine:
         r = self.results[i]
         r.status, r.t_start = "running", time.monotonic()
         self.log("  step %d: %s" % (i + 1, r.label))
+        from .trace import trace
+        trace("step %d start: %s" % (i + 1, s.label()))
         try:
             ok, detail = self._do(s)
             r.status, r.detail = ("pass" if ok else "fail"), detail
         except Exception as e:
             r.status, r.detail = "fail", str(e)
+            trace("step %d raised: %r" % (i + 1, e))
         r.t_end = time.monotonic()
+        trace("step %d end: %s %s" % (i + 1, r.status, (r.detail or "")[:80]))
         self.log("  step %d: %s %s" % (i + 1, r.status.upper(), r.detail))
 
     def _wait(self, cond: Callable[[], bool], timeout_s: float, what: str):
@@ -544,9 +570,7 @@ class TestEngine:
         return False, "sync '%s': node(s) %s did not arrive within %.1f s" % (label, ", ".join(str(n) for n in missing), timeout)
 
     def _write_result(self, t: Test, t0: float):
-        stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))
-        if self.dut_serial:
-            stem += "-SN" + _safe(self.dut_serial)
+        stem = os.path.splitext(os.path.basename(self.csv_path))[0] if self.csv_path else "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))
         path = os.path.join(results_dir(), stem + ".json")
         # CSV report: header block then one row per step
         self.csv_path = os.path.join(results_dir(), stem + ".csv")
@@ -564,7 +588,7 @@ class TestEngine:
         except Exception as e:
             self.log("CSV report not written: %s" % e)
         with open(path, "w") as fh:
-            json.dump({"test_id": t.test_id, "name": t.name, "description": t.description, "type": t.type, "outcome": self.outcome,
+            json.dump({"test_id": t.test_id, "name": t.name, "description": t.description, "type": t.type, "outcome": self.outcome, "version": t.version,
                        "dut": {"name": t.dut.name, "part_number": t.dut.part_number, "serial": self.dut_serial},
                        "started": self.started_str, "duration_s": round(time.monotonic() - t0, 2),
                        "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail,

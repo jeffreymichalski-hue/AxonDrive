@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.7.2.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.48.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -36,8 +36,8 @@ hand are picked up without restarting. Ids must match file names: `moves/mR_B004
 | torque, feed-forward | N·m at the output | N |
 | time | seconds | seconds |
 
-The **Units** button on the header shows deg or rad on a rotary node and mm or in on a linear node; it
-changes what the operator types and reads (Move page, Limits page, Monitor plots, header readout) and
+The **Units** button in the top row shows deg or rad on a rotary node and mm or in on a linear node; it
+changes what the operator types and reads (Move page, Limits page, Monitor plots, the position readout on the banner) and
 is remembered per type. Move files are always degrees (rotary) or mm (linear) and reports are always
 degrees or mm from center, whatever the display setting.
 
@@ -326,8 +326,8 @@ rather than a tracked unit leave `require_serial` false.
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
 Steps run against whichever master is current: a test that starts with `connect` and `select` is
-self-contained; one that omits them assumes the GUI has already connected. For User mode write
-self-contained tests.
+self-contained; one that omits them assumes the GUI has already connected (the **Connect** button at the top right of the frame, which also
+selects the motors; **Disconnect** stops a running test). For User mode write self-contained tests.
 
 ### 4.3 Test types
 
@@ -442,7 +442,9 @@ the move's own timeout for that step (how long a continuous sine or sweep runs).
 `enable`, `disable`, `deenergize`, `find_center` and `home` steps act on the whole group when any member is
 the step's node, and `coupled_move` runs the move on the group with the skew guard. A `system` step (params `config`: a file under systems/; optional `interfaces`: NIC names to tick) connects every
 ticked interface, loads the configuration and selects every motor, so a test can run from a cold window in user
-mode; in a parallel or timed test it runs before the node lists start. `tests/t_A001.json` is the
+mode (the step does this itself: the Connect button's jump to the Robots page is not used during a test). When no `config` is given and none is loaded,
+the step identifies the robot from the motors found, as the Robots page does: exactly one saved configuration whose motors fit is loaded, and with several or
+none the discovery defaults stay; in a parallel or timed test it runs before the node lists start. `tests/t_A001.json` is the
 RCM tester: it opens with a `system` step for arm.json, then group A and the rotary each enable and find their stops, meet at barrier `go`, run their sine
 (`mL_A001`, `mR_A001`) for 30 s, and de-energize; PASS means every step passed.
 
@@ -526,3 +528,18 @@ for m in moves.values():
 of your choice. **Import …** reads a test file; if its id is already in use the test is saved under
 the next free id, and any referenced move file found beside the imported file is copied into
 `moves/` (existing moves are not overwritten). Missing moves are reported.
+
+
+## Session Recording and Analysis
+
+From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `reports/<test stem>_monitor_<motor>.csv` beside the report (one column per telemetry and command field, relative time), and analyzed when the test ends into `<test stem>_analysis.json`: per signal min, max, mean, RMS, standard deviation and peak to peak, and the tracking error (max, RMS, mean) of position, velocity and effort against their commands. The Status Log prints one line per motor. The same files, the analysis and a 50 Hz copy of the recordings are sent to AxonFleet with the result. `src/analysis.py` recomputes the analysis from a recording: `python -c "from src.analysis import analyze_file; print(analyze_file('reports/x_monitor_ML_001.csv', 'linear'))"`.
+
+
+## Test Version
+
+A test file may carry `"version": "1.2"` (any short string). It is written into the report (`.json` and AxonFleet) so a result is tied to the version of the test that produced it; bump it when the steps or the limits change. A test without one shows the AxonDrive version in AxonFleet instead.
+
+
+## Threads and the Window
+
+The test engine runs each step on its own thread; only the Tk thread (the one that runs the window) may touch tkinter. Code that runs on a worker thread and needs the window - to log a line, to connect, to show a result - hands the work to `app.ui_call(fn, *args)`, which the window runs within 50 ms; `app.log()` is already safe. Calling `after()` or any widget from a worker thread wedges the window (0.8.36), and `simulation/test_gui_stubs.py` fails the build if such a call is added.

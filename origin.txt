@@ -1,0 +1,43 @@
+ORIGIN AND DEVELOPMENT TALLY - AxonDrive and AxonFleet
+======================================================
+Last updated: 2026-11-09 (Monday). Updated at the end of each Friday.
+
+AxonDrive
+  Origin:      Claude chat "Understanding axon_rotary source code"; began as a walkthrough of the Apptronik Axon 6.2
+               firmware (axon_rotary) and became a lightweight EtherCAT master GUI, first named axon_ecat, renamed
+               AxonDrive at 0.1.0.
+  Start date:  2026-10-16 (estimate; AxonDrive 0.1.x was running on AL-0427 by 2026-10-19)
+  Milestones:  0.1.0 first GUI; v0.1-rotary tag (rotary-only baseline)
+               2026-10-28  0.4.25  linear and rotary, single bus, first release (tag)
+               2026-10-29  0.7.0-0.7.2  multi-network, coupled motor groups, synchronized tests (v0.7.2 tag)
+               2026-11-05  0.8 redesign begins (QGroundControl-style Configure, Robots, parameters, help)
+               2026-11-08  0.8.21  Settings window, light theme, parameter change journal
+               2026-11-08  0.8.22-0.8.24  AxonFleet link, session recording and analysis
+               2026-11-09  0.8.27  shared signal catalog, test version field
+  Current:     0.8.27, branch feature/robot_system_integration, repo ~/repos/axondrive (GitHub jeffreymichalski-hue/AxonDrive)
+
+AxonFleet
+  Origin:      Specified Saturday 2026-11-08 in the AxonDrive development chat: fleet configuration manager
+               (versioned, reviewed robot configurations; development / testing / production groups; local
+               Python app plus web view; roles; alerts), separate from AxonDrive. Prototype 0.1.0 and the
+               architecture document built the same day.
+  Start date:  2026-11-08
+  Milestones:  2026-11-08  0.1.0 event store, roles, lifecycle, sync, web page, 21 tests, architecture PDF
+               2026-11-08  0.2.0 discovery (scan/import), alerts, live activity, groups replace tags
+               2026-11-08  0.3.0 readable configuration tables, test repository, session logs, admin/admin
+               2026-11-08  0.4.x analysis and files from the shared filesystem; address and CSRF fixes
+               2026-11-09  0.5.x ids, Logs/Tests/Analysis pages, standalone AxonDrive-style views, regex log search
+               2026-11-09  0.6.x shared signal catalog, plot zoom, group rename/kinds, dashboard by group
+  Current:     0.6.2, repo ~/repos/axonfleet (local git, main)
+
+DEVELOPMENT HOURS - RUNNING TALLY (30 h/week, 4.29 h/day; split per the Note column)
+------------------------------------------------------------------------------------
+Week (Mon-Sun)        AxonDrive h   AxonFleet h   Note
+-------------------   -----------   -----------   ------------------------------------------------------
+2026-10-12 .. 10-18        13.0           0.0    AxonDrive from 10-16 (3 days); first GUI 0.1.x
+2026-10-19 .. 10-25        30.0           0.0    rotary bench bring-up, linear support
+2026-10-26 .. 11-01        30.0           0.0    0.4.25 release, multi-network 0.7.x
+2026-11-02 .. 11-08        25.7           4.3    AxonDrive Mon-Sat; Sat 11-08 100 % AxonFleet (0.1-0.4)
+2026-11-09 .. 11-15         2.1           2.1    Mon 11-09, 50 % / 50 % (running)
+-------------------   -----------   -----------
+TOTAL to 2026-11-09       100.8           6.4    107.2 h over 25 days (10-16 .. 11-09)
