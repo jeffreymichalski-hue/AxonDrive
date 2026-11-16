@@ -718,7 +718,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _sim_sync_views(self):
         """One drawing per simulated motor, in selection order, each under its motor's name; rebuilt when the selected motors change."""
         mos = self._sim_motors()
-        if [v["mo"] for v in self.sim_views] == mos and self.sim_views:
+        if [v["mo"] for v in self.sim_views if v.get("mo") is not None] == mos and self.sim_views:
             return
         for v in self.sim_views:
             v["frame"].destroy()
@@ -733,15 +733,32 @@ class AxonGui(TestPagesMixin, tk.Tk):
             fr = ttk.Frame(self.sim_body); fr.pack(fill="both", expand=True, pady=(0, 2))
             view = ActuatorView(fr, height=self.SIM_VIEW_H if multi else 190); view.pack(fill="both", expand=True)
             self.sim_views.append({"mo": mo, "frame": fr, "view": view})
-        if multi:
+        # the IMU a simulated board carries, under the motors (0.8.54): attitude, gravity and rate from the same simulated IMU the Sensors page reads
+        try:
+            from . import sensors as _S
+            from .gui_sensors import ImuView
+            for imu in _S.find_imus(mos):
+                fr = ttk.Frame(self.sim_body); fr.pack(fill="both", expand=True, pady=(0, 2))
+                view = ImuView(fr, height=self.SIM_VIEW_H); view.pack(fill="both", expand=True)
+                self.sim_views.append({"mo": None, "imu": imu, "frame": fr, "view": view})
+        except Exception as e:
+            self.log("simulator: IMU view: %s" % e)
+        n_views = len(self.sim_views)
+        if n_views > 1:
             try:                                              # room for every drawing: taller, the same width
-                self.sim_win.geometry("%dx%d" % (max(300, int(self.sim_win.winfo_width() or 520)), self._sim_height(len(mos))))
+                self.sim_win.geometry("%dx%d" % (max(300, int(self.sim_win.winfo_width() or 520)), self._sim_height(n_views)))
             except Exception:
                 pass
 
     def _draw_sim_views(self):
         """Redraw every actuator from its own master's telemetry (the Move page's limits are drawn on the active motor's only)."""
         for v in getattr(self, "sim_views", []):
+            if v.get("imu") is not None:
+                try:
+                    v["view"].draw(v["imu"].read(), title=v["imu"].host)
+                except Exception:
+                    pass
+                continue
             mo = v["mo"]; mm = mo["master"]
             t = mm.telemetry; sw = int(t.get("status_word", 0)); enabled = bool(sw & D.SW_OPERATION_ENABLED)
             n = int(mo.get("node", 1) or 1)
@@ -919,7 +936,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         try:
             from .gui_config import OverviewFrame, SectionFrame, SensorsFrame
             from .gui_config import JointFrame
-            w = OverviewFrame(f, self) if name == "overview" else SensorsFrame(f, self) if name == "sensors" else JointFrame(f, self) if name == "joint" else SectionFrame(f, self, name)
+            from .gui_sensors import SensorsPage
+            w = OverviewFrame(f, self) if name == "overview" else SensorsPage(f, self) if name == "sensors" else JointFrame(f, self) if name == "joint" else SectionFrame(f, self, name)
             w.pack(fill="both", expand=True)
             self.page_widgets[CP.PAGE[name]] = w
         except ImportError as e:
@@ -1050,21 +1068,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def _build_names_box(self, parent):
         """The motor names and the system configuration controls (Apply names, the System config box with Load and Browse, Save system config,
         Save as ...): the robot's profile, built at the foot of the Robots page."""
-        self.names_box = ttk.LabelFrame(parent, text="Motor names and system configuration (saved under systems/)", padding=6)
+        self.names_box = ttk.LabelFrame(parent, text="Motor names (taken when the configuration is saved)", padding=6)
         self.names_box.pack(anchor="w", fill="x", pady=(4, 0))
         self.name_rows = ttk.Frame(self.names_box); self.name_rows.pack(anchor="w")
         self.name_vars = {}
-        crow = ttk.Frame(self.names_box); crow.pack(anchor="w", fill="x", pady=(6, 0))                 # two short rows: the box sits in the Robots page's right column
-        ttk.Button(crow, text="Apply names", command=self._apply_motor_names).pack(side="left")
-        ttk.Label(crow, text="Config:").pack(side="left", padx=(10, 4))
-        self.v_syscfg_file = tk.StringVar()
-        self.cmb_syscfg = ttk.Combobox(crow, textvariable=self.v_syscfg_file, state="readonly", width=18, postcommand=self._refresh_syscfg_files); self.cmb_syscfg.pack(side="left")
-        crow2 = ttk.Frame(self.names_box); crow2.pack(anchor="w", fill="x", pady=(4, 0))
-        ttk.Button(crow2, text="Load", command=self._load_syscfg_selected).pack(side="left")
-        ttk.Button(crow2, text="Browse ...", command=self._load_syscfg_dialog).pack(side="left", padx=4)
-        self.btn_save_cfg_connect = ttk.Button(crow2, text="Save system config", style="Green.TButton", command=self._save_syscfg); self.btn_save_cfg_connect.pack(side="left", padx=(6, 4))
-        ttk.Button(crow2, text="Save as ...", command=self._save_syscfg_as).pack(side="left")
-        self.row_cfg_connect = crow2
+        self.v_syscfg_file = tk.StringVar()                      # kept for the pages that show the file name; the drop-down itself is gone (0.8.51)
+        self.cmb_syscfg = None
+        self.row_cfg_connect = None
         self.lbl_syscfg = ttk.Label(self.names_box, text="no motors discovered yet", foreground=MUTED); self.lbl_syscfg.pack(anchor="w", pady=(4, 0))
         self._refresh_syscfg_files()
         self._rebuild_name_rows()
@@ -1114,7 +1124,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         for iid in self.tree_nodes.get_children():
             r = self.select_rows[int(iid)]
             if r.get("cfg"):
-                vals = list(self.tree_nodes.item(iid, "values")); vals[1] = r["cfg"].id; vals[2] = r["cfg"].label(); vals[3] = r["cfg"].group or "-"; self.tree_nodes.item(iid, values=vals)
+                vals = list(self.tree_nodes.item(iid, "values")); vals[1] = r["cfg"].id; vals[2] = r["cfg"].label(); vals[3] = self._group_cell(r["cfg"].group); self.tree_nodes.item(iid, values=vals)
         for mo in self.motors:
             mc = mo.get("cfg")
             if mc:
@@ -1147,7 +1157,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self._error("System configuration", "%s could not be read: %s" % (path, e)); return False
         why = other.mismatch([(m.type, m.part) for m in self.syscfg.motors])
         if why:
-            self._error("System configuration", "%s does not match the system discovery:\n\n%s\n\nThe motor numbers and names from the discovery are kept." % (path, why))
+            if not quiet:
+                self._error("System configuration", "%s does not match the system discovery:\n\n%s\n\nThe motor numbers and names from the discovery are kept." % (path, why))
             self.log("system config %s rejected: %s" % (path, why))
             return False
         self.syscfg.adopt(other)
@@ -1186,7 +1197,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return sorted(os.path.join(SYSCFG_DIR, f) for f in os.listdir(SYSCFG_DIR) if f.lower().endswith(".json"))
 
     def _refresh_syscfg_files(self):
-        if hasattr(self, "cmb_syscfg"):
+        if getattr(self, "cmb_syscfg", None) is not None:
             files = [os.path.basename(p) for p in self._syscfg_files()]
             self.cmb_syscfg["values"] = files
             cur = os.path.basename(getattr(self.syscfg, "path", "") or "")
@@ -1229,6 +1240,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         first; a failure lists what is wrong and nothing is written."""
         if not self.syscfg.motors:
             self._error("System configuration", "Nothing to save: no motors discovered"); return False
+        if getattr(self, "name_vars", None):
+            self._apply_motor_names()                        # the name boxes are taken at save time (no Apply names button since 0.8.51)
         self._stash_active_limits()
         if hasattr(self, "mv_vars") and self.motors:
             errs = self._stash_active_move(check=check_moves)
@@ -1933,7 +1946,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.lbl_signal_count.configure(text=("%d of %d signals" % (shown, len(self.plot_vars))) if q else "%d signals for this %s drive" % (shown, drive))
         pre = ttk.Frame(self.signal_inner); pre.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
         ttk.Label(pre, text="Presets:", foreground=MUTED).pack(side="left")
-        for name in ("Physical", "Mechanical", "Electrical", "Temperature", "Faults"):
+        for name in ("Physical", "Mechanical", "Electrical", "Temperature", "IMU", "Faults"):
             ttk.Button(pre, text=name, width=11, command=lambda n=name: (self._set_plots(SIG.preset(n, self.plot_vars)), self._fill_signal_panel())).pack(side="left", padx=2)
         if getattr(self, "var_raw_names", None) is None:
             self.var_raw_names = tk.BooleanVar(value=False)
@@ -2217,6 +2230,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     mt = "linear" if str(getattr(s, "motor_type", "")).lower() == "linear" else "rotary"
                     sp = spec_for(getattr(s, "actuator_type", "") or "", mt)
                     found.append((mt, getattr(sp, "part", "") or ""))
+        prev_path = getattr(self.syscfg, "path", "") or ""      # a file loaded before this (re)scan: kept when the same motors are found again
         self.syscfg = SystemConfig.from_discovery(found)        # always blank at start: no file is loaded by itself
         self._refresh_syscfg_files()
         k = 0
@@ -2253,6 +2267,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         empty = [b["ifname"] for b in self.buses if not b["slaves"]]
         self.lbl_connect.configure(text="connected: %d Axon on %d bus%s%s" % (n_ax, n_bus, "es" if n_bus != 1 else "", (" - nothing found on " + ", ".join(empty)) if empty else ""),
                                    foreground=OK if n_ax and not empty else WARN)
+        if prev_path and os.path.exists(prev_path) and n_ax:
+            # a rescan used to drop the loaded configuration to discovery defaults without a word (names, groups, limits gone while the Robots
+            # page still called the file Current). The file is loaded again when it fits what was found; if it no longer fits, the log says so.
+            if self._try_load_syscfg(prev_path, quiet=True):
+                self.log("rescan: %s kept" % os.path.basename(prev_path))
+            else:
+                self.log("rescan: %s no longer fits the motors found; discovery defaults are in force" % os.path.basename(prev_path))
         for name in empty:
             self.log("%s: no slave answered - check the cable, the motor's power and the link LED on that port, then Rescan" % name)
 

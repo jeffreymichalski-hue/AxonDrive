@@ -1,7 +1,7 @@
 """Run the Tk window code (floating window, launch overlay, Help, Parameters page) against a stand-in for Tk that remembers
 what it is asked to do. It finds wrong names, wrong arguments and broken logic in code that otherwise needs a display; it does not
 check how anything looks. Run as its own process (python simulation/test_gui_stubs.py): it replaces tkinter for the whole process."""
-import json, os, re, sys, tempfile, types
+import json, os, re, sys, tempfile, time, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 STACK = []                                         # every Misc.lift(widget), in order
@@ -191,7 +191,10 @@ class Tree(W):
     def selection(self): return self.sel
     def selection_set(self, x): self.sel = (x,) if isinstance(x, str) else tuple(x)
     def selection_remove(self, *x): self.sel = ()
-    def item(self, iid, **k): self.items[iid].update(k) if k else None
+    def item(self, iid, option=None, **k):
+        if option is not None:
+            return self.items[iid].get(option, ())
+        self.items[iid].update(k) if k else None
     def bbox(self, *a): return (10, 10, 100, 20)
     def identify_row(self, y): return next(iter(self.items), "")
     def identify_column(self, x): return "#2"
@@ -239,7 +242,7 @@ def install():
         setattr(tk, n, W)
     tk.Tk = Root
     tk.Text, tk.Listbox, tk.Misc = Text, Listbox, Misc
-    tk.StringVar = tk.BooleanVar = tk.IntVar = Var
+    tk.StringVar = tk.BooleanVar = tk.IntVar = tk.DoubleVar = Var
     tk.TclError = type("TclError", (Exception,), {})
     for n in ("Frame", "Label", "Button", "Entry", "Scrollbar", "Checkbutton", "Panedwindow", "Style", "Separator", "Notebook"):
         setattr(ttk, n, W)
@@ -636,7 +639,7 @@ def test_robots_identify_load_and_select_after_a_connect():
         app.syscfg = S.SystemConfig.from_discovery(found); app.auto_calls = 0
         f._sel = None; f.auto_setup()
         assert app.auto_calls == 0 and app.syscfg.robot == "" and f._sel == "torso_arm"                 # the one robot among the candidates is shown
-        assert "2 saved configurations fit them: arm_a, arm_other" in f.lbl_ident.opts["text"] and "Load file ..." in f.lbl_ident.opts["text"]
+        assert "2 saved configurations fit them: arm_a, arm_other" in f.lbl_ident.opts["text"] and "Assign file ..." in f.lbl_ident.opts["text"]
         assert f.lbl_ident.opts["fg"] == GR.T.WARN
         # none fits
         app.syscfg = S.SystemConfig.from_discovery([("rotary", "RB150")])
@@ -1110,6 +1113,87 @@ def test_apply_lists_the_values_a_load_would_change():
         GR._ask_diff, GR.messagebox.askyesno = real_diff, real_box
 
 
+# ------------------------------------------------------------------ a rescan keeps the loaded configuration
+def test_rescan_keeps_the_loaded_configuration():
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        from src.master import AxonMaster, SimBackend
+        masters = [AxonMaster(SimBackend(linear=True)), AxonMaster(SimBackend(linear=True)), AxonMaster(SimBackend(linear=False))]
+        for m in masters:
+            m.open_and_scan()
+        app.buses = [{"ifname": n, "master": m, "slaves": m.slaves} for n, m in zip(("sim-linear", "sim-linear17", "sim-rotary"), masters)]
+        app._show_slaves([(b["ifname"], s) for b in app.buses for s in b["slaves"]])
+        assert [mc.group for mc in app.syscfg.motors] == ["", "", ""]
+        path = os.path.join(tmp, "arm_x.json")
+        cfg = S.SystemConfig.from_discovery([(m.type, m.part) for m in app.syscfg.motors]); cfg.set_group(0, "A"); cfg.set_group(1, "A"); cfg.save(path)
+        assert app._try_load_syscfg(path) and [mc.group for mc in app.syscfg.motors] == ["A", "A", ""]
+        assert app.tree_nodes.item("0", "values")[3] == "[ A ]"                                        # one format for the COUPLED cell
+        app._show_slaves([(b["ifname"], s) for b in app.buses for s in b["slaves"]])                  # a rescan with the same motors
+        assert [mc.group for mc in app.syscfg.motors] == ["A", "A", ""] and app.syscfg.path == path   # the file stays loaded
+        assert app.tree_nodes.item("0", "values")[3] == "[ A ]"
+        assert any("kept" in l for l in app.log_lines[-3:]) if hasattr(app, "log_lines") else True
+    finally:
+        M.settings_path = old
+
+
+# ------------------------------------------------------------------ the Sensors page
+def test_sensors_page_lists_the_simulated_vn100():
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        from src.master import AxonMaster, SimBackend
+        m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
+        try:
+            time.sleep(0.2)
+            app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
+            page = app.page_widgets[CP.PAGE["sensors"]]
+            page.refresh()
+            assert len(page.imus) == 1 and page.cur is page.imus[0] and page.cur.kind == "vn100"
+            r = page.cur.read(); page._show(r)
+            assert "streaming" in page.v["health"].opts["text"] and page.badges["orientation"].opts["bg"] == "#2b8a3e"
+            assert page.simrow.calls and page.simrow.calls[-1][0] == "pack"                         # the simulated tilt row shows for a simulated IMU
+            page.v_sim_roll.set(15.0); page._sim_tilt(); assert m.b.imu_pose == [15.0, 0.0, 0.0]
+            page._sim_place((0, 90, 0)); assert m.b.imu_pose == [0, 90, 0]
+            for mode, data in (("attitude", {}), ("sphere", {"points": [([0, 0, 9.8], "level"), ([9.8, 0, 0], "nose down")]}),
+                               ("gyro", {"traces": [[0.01, 0.012], [-0.008, -0.007], [0.004, 0.004]], "bias": [0.011, -0.0075, 0.004]}), ("level", {"label": "x"})):
+                page._set_view(mode, data); page._draw_view(page.cur.read())                        # every drawing draws without error
+            page._wizard_clear(); assert page._view_mode == "attitude"
+            # the simulator window draws the IMU under the motors, from the same simulated IMU
+            app.sim_views = []; app.sim_win = None
+            app._open_sim_window(); app._sim_sync_views()
+            kinds = [("imu" if v.get("imu") is not None else "motor") for v in app.sim_views]
+            assert kinds == ["motor", "imu"], kinds
+            app._draw_sim_views()                                                                    # draws without error
+            # the IMU's parameters may be written while the drive is enabled (the guard is for gains and limits)
+            m.enable(); time.sleep(0.2)
+            m.write_param("imu__ref_frame__r00", 1.0, commit=False)
+            try:
+                m.write_param("Actuator__Speed_ratio", 80.0, commit=False); raise AssertionError("a gain-type parameter was written while enabled")
+            except RuntimeError:
+                pass
+            m.disable()
+            app.motors = []; page.refresh(); assert page.imus == [] and page.cur is None and "No IMU" in page.lbl_none.opts["text"]
+            # a serial VN-100 (a fake one speaking the protocol) joins the list through the page's row
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from test_vn100_serial import FakeVN100
+            from src import vn100_serial as V
+            ser = V.SerialVN100("/dev/fake0", 115200, transport=FakeVN100()); time.sleep(0.3)
+            page.serial_imus.append(ser); page.refresh()
+            assert len(page.imus) == 1 and page.cur is ser and page.imus[0].kind == "vn100_serial"
+            r = page.cur.read(); page._show(r); assert "streaming" in page.v["health"].opts["text"]
+            assert "VN-100 on fake0" == ser.host
+            page._serial_disconnect(); assert page.serial_imus == [] and page.imus == []
+        finally:
+            m.stop()
+    finally:
+        M.settings_path = old
+
+
 # ------------------------------------------------------------------ the select's slow part runs off the Tk thread
 def test_select_reads_on_a_worker_and_finishes_on_tk():
     G = _gui()
@@ -1510,7 +1594,9 @@ def test_whole_application_builds_and_navigates():
             return widget is target or any(contains(k, target) for k in widget.kids)
         assert app.names_box.master is app.robots_frame.names_host                  # the motor names and system configuration controls are on the Robots page ...
         assert contains(app.frames[CP.PAGE["robots"]], app.names_box) and not contains(app.frames[CP.PAGE["connect"]], app.names_box)    # ... not on the Connection page
-        assert "Browse ..." in GC_text(app.names_box) and "Apply names" in GC_text(app.names_box) and "Save system config" in GC_text(app.names_box)
+        assert "Browse ..." not in GC_text(app.names_box) and "Apply names" not in GC_text(app.names_box) and "Save system config" not in GC_text(app.names_box)
+        rtext = GC_text(app.robots_frame.detail)
+        assert "Assign file ..." in rtext and "Save as ..." in rtext and "Save" in rtext and "3   APPLY" not in rtext and "Load file" not in rtext
         assert "Robots page opens by itself" in GC_text(app.frames[CP.PAGE["connect"]])
         app.launch.go_home(); app.goto(CP.PAGE["monitor"])
         app.launch._select("configure")                                  # the menu's Configure: the Robots page first

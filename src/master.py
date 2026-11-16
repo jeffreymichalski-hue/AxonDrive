@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.48"
+__version__ = "0.8.55"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -394,6 +394,14 @@ def _linear_layout(entries):
     return out
 
 
+SIM_IMU_FIELDS = ["imu__delta_vel_x__mps", "imu__delta_vel_y__mps", "imu__delta_vel_z__mps", "imu__delta_time__s",
+                  "imu__c1_gyro_x__radps__c2_delta_theta_x__deg", "imu__c1_gyro_y__radps__c2_delta_theta_y__deg", "imu__c1_gyro_z__radps__c2_delta_theta_z__deg",
+                  "imu__quaternion_x__x", "imu__quaternion_y__x", "imu__quaternion_z__x", "imu__quaternion_w__x", "imu__timestamp__ns", "imu__status__bits",
+                  "imu__config_detected", "imu__packets_sent__x", "imu__packets_dropped__x", "imu__rx_errors__x", "diag__status_1__x"]
+SIM_IMU_PARAMS = ["imu__ref_frame__r%d%d" % (i, j) for i in range(3) for j in range(3)] + ["imu__gyro_cal__gain%d%d" % (i, j) for i in range(3) for j in range(3)] + \
+                 ["imu__gyro_cal__bias_x", "imu__gyro_cal__bias_y", "imu__gyro_cal__bias_z"]
+
+
 class SimBackend(Backend):
     """A one-joint Axon stand-in: CiA 402 state machine plus a mass-spring-damper joint."""
     KT_N = 0.046 * 100.0       # Nm per A at the joint (Kt x N)
@@ -416,6 +424,23 @@ class SimBackend(Backend):
         if legacy:
             mo = [e for e in mo if e[0] not in ("control_word", "control_mode")]
             mi = [e for e in mi if e[0] not in ("diag__status_0__x", "diag__faults_0__x")] + [("fsm_state", 16, "u"), ("diag__faults__x", 16, "u"), ("diag__warnings__x", 16, "u")]
+        self.imu = (not linear) and (not legacy)            # the simulated rotary carries a VectorNav VN100, as the PMU does
+        if self.imu:
+            mi = list(mi) + [(n, 32, "u" if n in ("imu__timestamp__ns", "imu__status__bits", "imu__config_detected", "imu__packets_sent__x",
+                                                   "imu__packets_dropped__x", "imu__rx_errors__x") else "f") for n in SIM_IMU_FIELDS]
+            self.imu_params = {n: 0.0 for n in SIM_IMU_PARAMS}
+            for k in ("imu__ref_frame__r00", "imu__ref_frame__r11", "imu__ref_frame__r22", "imu__gyro_cal__gain00", "imu__gyro_cal__gain11", "imu__gyro_cal__gain22"):
+                self.imu_params[k] = 1.0
+            self.imu_nvm = dict(self.imu_params)              # what the IMU itself holds; READ copies it out, WRITE copies it in
+            self.imu_cmds = {"imu__ref_frame__rw_cmd": 0, "imu__gyro_cal__rw_cmd": 0}
+            self.imu_pose = [0.0, 0.0, 0.0]                   # roll, pitch, yaw (deg) of the simulated body; the page can tilt it
+            self.imu_packets = 0
+            # what the firmware does not know yet: the IMU is really mounted yawed 90 deg with a 1.5 deg roll error, and the gyro has a bias.
+            # The six-side calibration finds the mounting, the level trim the residual, the hold-still capture the bias (0.8.53)
+            from . import sensors as _S0
+            self.imu_true_mount = _S0._mul(_S0.MOUNT_ORIENTATIONS["ROTATION_YAW_90"], _S0._rot("x", 1.5))
+            self.imu_true_bias = (0.012, -0.008, 0.004)       # rad/s
+            self.imu_noise = 0.02                             # m/s^2 on the accelerometer, scaled on the gyro
         self.layout_in = PdoLayout.from_entries(mi)
         self.layout_out = PdoLayout.from_entries(mo)
         self.scales = {"fxp_rad": FxpScale(0.0, 7.85 / 65536), "fxp_radps": FxpScale(0.0, 25.0 / 65536),
@@ -460,11 +485,34 @@ class SimBackend(Backend):
     def sdo_read(self, pos, index, sub, size):
         if index == D.IDX_PARAMS and sub == 1 and size == 4:       # Actuator__Speed_ratio
             return struct.pack("<f", 4000.0 if self.linear else 80.0)
+        if getattr(self, "imu", False):
+            if index == D.IDX_PARAMS and 0x40 <= sub < 0x40 + len(SIM_IMU_PARAMS):
+                return struct.pack("<f", float(self.imu_params[SIM_IMU_PARAMS[sub - 0x40]]))[:size]
+            if index == D.IDX_SERVICES and sub in (0x60, 0x61):
+                return struct.pack("<H", self.imu_cmds["imu__ref_frame__rw_cmd" if sub == 0x60 else "imu__gyro_cal__rw_cmd"])[:size]
+            if index == D.IDX_SERVICES and sub == 0x62:
+                return struct.pack("<I", 100425)[:size]
+            if index == D.IDX_SERVICES and sub == 0x63:
+                return struct.pack("<I", 0x0205)[:size]
         if self.legacy and index == D.IDX_SERVICES and sub == 0x82:
             return struct.pack("<H", self.svc_mode)[:size]
         return b"\x00" * size
 
     def sdo_write(self, pos, index, sub, data):
+        if getattr(self, "imu", False):
+            if index == D.IDX_PARAMS and 0x40 <= sub < 0x40 + len(SIM_IMU_PARAMS):
+                self.imu_params[SIM_IMU_PARAMS[sub - 0x40]] = struct.unpack("<f", bytes(data[:4]))[0]; return
+            if index == D.IDX_SERVICES and sub in (0x60, 0x61):
+                cmd = int.from_bytes(bytes(data[:2]), "little")
+                group = [n for n in SIM_IMU_PARAMS if n.startswith("imu__ref_frame")] if sub == 0x60 else [n for n in SIM_IMU_PARAMS if n.startswith("imu__gyro_cal")]
+                if cmd == 1:                                   # READ: the IMU's copy into the parameters
+                    for n in group:
+                        self.imu_params[n] = self.imu_nvm[n]
+                elif cmd == 2:                                 # WRITE: the parameters into the IMU (and flash)
+                    for n in group:
+                        self.imu_nvm[n] = self.imu_params[n]
+                self.imu_cmds["imu__ref_frame__rw_cmd" if sub == 0x60 else "imu__gyro_cal__rw_cmd"] = 0   # done at once: back to IDLE
+                return
         if self.legacy and index == D.IDX_SERVICES and sub == 0x82:
             self.svc_mode_pending = int.from_bytes(bytes(data[:2]), "little")
         if self.legacy and index == D.IDX_SERVICES and sub == 0x7F:
@@ -489,6 +537,11 @@ class SimBackend(Backend):
         for i, f in enumerate(self.layout_out.fields, start=1):
             names[(D.IDX_MOSI, i)] = (f.name, 8)
         names[(D.IDX_PARAMS, 1)] = ("Actuator__Speed_ratio", 8)
+        if getattr(self, "imu", False):
+            for i, n in enumerate(SIM_IMU_PARAMS, start=0x40):
+                names[(D.IDX_PARAMS, i)] = (n, 8)
+            names[(D.IDX_SERVICES, 0x60)] = ("imu__ref_frame__rw_cmd", 6); names[(D.IDX_SERVICES, 0x61)] = ("imu__gyro_cal__rw_cmd", 6)
+            names[(D.IDX_SERVICES, 0x62)] = ("imu__serial_number", 7); names[(D.IDX_SERVICES, 0x63)] = ("imu__firmware_version", 7)
         if self.legacy:
             names[(D.IDX_SERVICES, 0x82)] = ("mode", 6)
             names[(D.IDX_SERVICES, 0x7F)] = ("clear_faults", 6)
@@ -580,6 +633,32 @@ class SimBackend(Backend):
                 "A1339_temp_c": 33.0, "driver_fet_temp_A_c": 36.0, "driver_fet_temp_B_c": 36.5, "driver_fet_temp_C_c": 35.8,
                 "motor__phase_current_A_a": self.cur * 0.8, "motor__phase_current_B_a": -self.cur * 0.4,
                 "motor__phase_current_C_a": -self.cur * 0.4, "vbus_current__a__fxp": abs(self.cur) * 0.2}
+        if self.imu:
+            import random
+            from . import sensors as _S
+            r, pch, y = self.imu_pose
+            Rpose = _S.rpy_to_matrix(r, pch, y)                               # world <- body
+            Rstored = _S.unflat([self.imu_nvm[n] for n in _S.REF_FRAME])        # what the IMU applies (sensor -> body, as calibrated)
+            Rtrue = self.imu_true_mount                                        # how it is really mounted (sensor -> body)
+            g_body = _S.apply(_S.transpose(Rpose), (0.0, 0.0, _S.G))           # gravity in the body frame for this pose
+            g_sens = _S.apply(_S.transpose(Rtrue), g_body)                     # what the sensor's axes feel
+            g_out = _S.apply(Rstored, g_sens)                                  # what the IMU reports after its stored reference frame
+            g_out = [v + random.gauss(0.0, self.imu_noise) for v in g_out]
+            # attitude as the IMU reports it: right once the stored frame equals the true one
+            Rrep = _S._mul(_S._mul(Rpose, Rtrue), _S.transpose(Rstored))
+            q = _S.matrix_to_quat(Rrep)
+            gain = _S.unflat([self.imu_nvm[n] for n in _S.GYRO_GAIN]); bias_cal = [self.imu_nvm[n] for n in _S.GYRO_BIAS]
+            raw = [self.imu_true_bias[i] + random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
+            gy = _S.apply(gain, [raw[i] - bias_cal[i] for i in range(3)])      # the stored gyro calibration applied
+            self.imu_packets += 1
+            vals.update({"imu__delta_vel_x__mps": g_out[0] * dt, "imu__delta_vel_y__mps": g_out[1] * dt, "imu__delta_vel_z__mps": g_out[2] * dt,
+                         "imu__delta_time__s": dt,
+                         "imu__c1_gyro_x__radps__c2_delta_theta_x__deg": gy[0], "imu__c1_gyro_y__radps__c2_delta_theta_y__deg": gy[1],
+                         "imu__c1_gyro_z__radps__c2_delta_theta_z__deg": gy[2],
+                         "imu__quaternion_x__x": q[0], "imu__quaternion_y__x": q[1], "imu__quaternion_z__x": q[2], "imu__quaternion_w__x": q[3],
+                         "imu__timestamp__ns": int(self.t * 1e9) & 0xFFFFFFFF, "imu__status__bits": 0, "imu__config_detected": 1,
+                         "imu__packets_sent__x": self.imu_packets & 0xFFFFFFFF, "imu__packets_dropped__x": 0, "imu__rx_errors__x": 0,
+                         "diag__status_1__x": 0})
         if self.legacy:
             vals["fsm_state"] = self.fsm17
             vals["diag__faults__x"] = (self.svc_faults | (0x0002 if self.fsm17 != 2 else 0)) & 0xFFFF   # idle over-current reading, as on the bench
@@ -1306,8 +1385,8 @@ class AxonMaster:
         return ok
 
     def write_param(self, name: str, value: float, commit=True):
-        if self.status_word & D.SW_OPERATION_ENABLED:
-            raise RuntimeError("refusing to write parameters while operation is enabled")
+        if (self.status_word & D.SW_OPERATION_ENABLED) and not name.startswith("imu__"):
+            raise RuntimeError("refusing to write parameters while operation is enabled")   # gains and limits; the IMU's calibration does not touch motion
         sub = self.params_by_name.get(name)
         if sub is None:
             raise KeyError(name)

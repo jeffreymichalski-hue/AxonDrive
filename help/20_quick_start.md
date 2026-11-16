@@ -16,7 +16,7 @@ Stop the run with **Stop**; stop everything at once with **E-STOP**. The full st
 
 1. Choose **Configure** on the launch screen. The list down the left is the sidebar ([The Configure Window](50_configure.md)).
 2. **Connect:** press **Connect** at the top right (with `--sim` the simulated buses are ticked by default; live, the wired ports are; the **Connection** item shows the interfaces). The state changes to **Connected - N bus(es)**.
-3. **Robots:** this page opens by itself. It identifies the robot from the motors found, loads its system configuration and selects the motors, and the state changes to **Connected - N motor(s)**. If more than one saved configuration fits, or none does, it says so: choose the robot and a configuration and press **Apply**, or **Load file ...**.
+3. **Robots:** this page opens by itself. It identifies the robot from the motors found, loads its system configuration and selects the motors, and the state changes to **Connected - N motor(s)**. If more than one saved configuration fits, or none does, it says so: choose the robot and a configuration and press **Apply**, or **Browse ...**.
 4. **Failsafes** (the limits): check each motor's limits, then **Apply limits**.
 5. **Motors**, tab **Enable**: enable a motor. Keep a hand near E-STOP.
 6. **Motors**, tab **Move**: try a small move, then Find Home.
@@ -29,7 +29,7 @@ Start `python run_axondrive.py --sim`, choose **Configure**, tick the simulator 
 
 ## 4. Choose the robot
 
-Open **Configure**, then **Robots** in the sidebar. Click the robot type (Torso Arm, A2 Biped, A2.5 Wheelbase, A3 or A3 Wheelbase), pick one of its system configurations and press **Apply** (or **Load file ...** for any file). The interfaces must be connected first; Apply selects the motors too. See [Robots](40_robots.md).
+Open **Configure**, then **Robots** in the sidebar. Click the robot type (Torso Arm, A2 Biped, A2.5 Wheelbase, A3 or A3 Wheelbase), pick one of its system configurations and press **Apply** (or **Browse ...** for any file). The interfaces must be connected first; Apply selects the motors too. See [Robots](40_robots.md).
 
 ## 5. Change a setting
 

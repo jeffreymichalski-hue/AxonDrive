@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 2 - Developing Tests (Developer Mode)
 
-*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.48, November 2026.*
+*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.55, November 2026.*
 
 ## 1. The Configure sidebar
 
@@ -23,7 +23,7 @@ Work through Connection, Select, Failsafes and Motors left to right the first ti
 
 ## 2. Connect
 
-Tick the Ethernet interfaces that have motors on them (or the simulator box for simulated motors) and press **Connect**. One EtherCAT master opens per ticked interface and scans its bus. The slave table lists every device per bus with its node type, motor type (from the firmware), hardware version and identity; each motor found gets an id (`ML_001`, `MR_003`: counted across buses in discovery order). This page only connects. The motor names and the system configuration controls (**Apply names**, the **System config** box with **Load** and **Browse ...**, **Save system config**, **Save as ...**) are on the **Robots** page, which opens by itself when the scan ends.
+Tick the Ethernet interfaces that have motors on them (or the simulator box for simulated motors) and press **Connect**. One EtherCAT master opens per ticked interface and scans its bus. The slave table lists every device per bus with its node type, motor type (from the firmware), hardware version and identity; each motor found gets an id (`ML_001`, `MR_003`: counted across buses in discovery order). This page only connects. The motor name boxes and the Save / Save as ... buttons are on the **Robots** page, which opens by itself when the scan ends.
 
 The **Connect** button at the top right of the frame does the same from anywhere (with the simulator ticked the three simulated buses are connected; live, the wired ports ticked here):
 
@@ -132,4 +132,4 @@ The **Robots** item is the robot's profile: which robot the bench is (Torso Arm,
 
 **After a connect it sets itself up.** The page opens by itself and identifies the robot from the motors found: the saved configurations whose motors fit them (same number, order, type and part). When **exactly one** fits, the robot is identified, its card chosen, the file loaded and the motors selected, with no question. When **several** fit (more than one version or make) or **none** does, it says so and waits.
 
-**By hand**, the same three steps: **1** click the robot's card, **2** pick one of its system configurations in the panel on the right, **3** press **Apply**. Apply loads the configuration and then **selects the motors** (the work of the Select page); the tick *Also select the motors* turns the second half off, and **Select motors** does it on its own. **Load file ...** is the alternative to the cards: any system configuration file, for a version or make that has no card of its own. **Save current as new ...** saves the configuration on the bench for the chosen robot, and **Assign file ...** marks an existing file in `systems/`. The robot is stored in the configuration file as `"robot"`. The motor names and the System config / Save controls are at the foot of the page. The Robots guide has the details.
+**By hand**, the same two steps: **1** click the robot's card, **2** pick one of its system configurations in the panel on the right and press **Apply**. Apply loads the configuration and then **selects the motors**; the tick *Also select the motors* turns the second half off. **Assign file ...** is the alternative to the cards for a file that has no card of its own (a file from anywhere; it is copied into `systems/`). A robot with no configuration gets one with **Save as ...** then **Assign file ...**; **Unassign selected** takes the mark off.

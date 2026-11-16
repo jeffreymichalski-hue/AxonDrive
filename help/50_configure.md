@@ -38,7 +38,20 @@ A joint is what moves: one motor, or coupled motors that act as one. The page li
 
 ## Sensors
 
-The position sensors of each motor (motor encoder and absolute position sensor), from the specification of its part number. IMUs are not shown yet; planned: the IMU on each Axon controller with its orientation and calibration, and the encoder calibration status.
+The IMUs the selected boards publish, one line each: host, kind (VectorNav VN100 on a UART; the SPI IMUs join when their board fields are known), status (streaming, no data, reference-frame faults, packets dropped), output configuration, packet counts, serial number and firmware. Below, as QGroundControl lays it out:
+
+- **Calibration** badges: Orientation (the mounting rotation the IMU stores; red when missing, invalid or unknown, orange on a mismatch with the board's copy), Gyroscope, Level horizon (green when the attitude reads within a degree of level).
+- **Mount orientation**: the standard rotations (ROTATION_NONE, ROTATION_YAW_90, ROTATION_ROLL_180 ...), written to the IMU as its reference-frame matrix with **Apply**.
+- **Calibrate orientation (6 sides)**: place the robot level, upside down, nose up, nose down, on its left and on its right, pressing Capture each time and holding still two seconds; the best-fit rotation is shown with its residual, then **Write to IMU**.
+- **Calibrate gyroscope**: leave the robot still five seconds; the bias is shown, then written.
+- **Level horizon**: a small trim so the current pose reads level, folded into the reference frame.
+- **Read from IMU** shows what the IMU holds; **Verify** asks the firmware to compare it with the board's copy (the mismatch and missing faults clear when they agree).
+- **Live**: acceleration, rate, quaternion, roll/pitch/yaw, a horizon; the right pane draws the attitude as a turning axes triad, and during a calibration what that calibration sees: the body sphere with the gravity arrow and the captured sides (orientation), the X/Y/Z rate traces with the bias lines (gyroscope), a bubble level with 1, 3 and 5 degree rings (level horizon).
+- **A VN-100 on USB**: plug its adapter in (it appears as /dev/ttyUSB0 or /dev/ttyACM0), pick the port in the **USB / serial IMU** row, keep 115200 baud unless the sensor was changed, press **Connect**. The sensor's model, serial and firmware are read and it joins the list; if the live values stay at "no data", **Start stream** sets the sensor's async output to VNYMR at 40 Hz. The calibrations then work on the sensor's own registers (26 reference frame, 84 gyro compensation), saved to its non-volatile memory; a reference-frame write resets the sensor, which takes about two seconds.
+- **A VN-100 on USB**: the *USB / serial IMU* row lists the serial ports (`/dev/ttyUSB*`, `/dev/ttyACM*`); Connect opens the sensor at the baud given (115200 is the VN-100's default) and it joins the list as "VN-100 on ttyUSB0". The page then talks the sensor's own protocol: live values from its VNYMR stream (Start stream sets it to 40 Hz if the sensor is silent), the reference frame from register 26, the gyro compensation from register 84; a write goes to the sensor's non-volatile memory, and a reference-frame write resets the sensor (a second of silence) so it takes effect. A permission error on the port means your user is not in the `dialout` group (`sudo usermod -aG dialout $USER`, then log out and in). `python tools/imu_probe.py --serial /dev/ttyUSB0` checks a sensor from the terminal.
+- **With the simulator** the IMU is a bench to calibrate: it is really mounted yawed 90 degrees with a 1.5 degree roll error and its gyro has a bias, so uncalibrated it reads a 90 degree yaw and a 1.5 degree roll at rest. Six buttons place the simulated body (Level, Upside down, Nose up, Nose down, Left side, Right side) for the six-side wizard; after Write to IMU the attitude reads right, the gyro capture shows the bias and the level trim takes out what is left. Two sliders tilt the body freely.
+
+Every command runs off the display thread and the wizards are panels in the page, not windows. The IMU signals are the **Sensors** group of the Monitor's picker and of AxonFleet's analysis.
 
 ## Battery
 

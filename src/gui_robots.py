@@ -1,18 +1,18 @@
 """The Robots page: choose the robot type and the system configuration that goes with it, in the style of QGroundControl's Airframe setup.
 
 Top, the robot the application is set up for now. Under it, a filter (All, Arm, Walking, Wheelbase) and the robot types as cards with their
-photos. The page is one flow, in three steps: 1 click the robot's card, 2 pick one of its system configurations (the files in systems/ marked for
-it) in the right panel, 3 press Apply. Apply loads the configuration the way the Connection page's Load does (it must match the motors found)
-and then selects the motors, the work of the Select page: every Axon found is ticked and read, so the robot is ready to use. The tick under the
-list ("Also select the motors") turns that second part off. A robot with no configuration yet can be given one: Save current as new saves what
-is on the bench now for that robot, and Assign file marks an existing file.
+photos. The page is one flow, in two steps: 1 click the robot's card, 2 pick one of its system configurations (the files in systems/ marked for
+it) in the right panel and press Apply. Apply loads the configuration the way the Connection page's Load does (it must match the motors found)
+and then selects the motors: every Axon found is ticked and read, so the robot is ready to use. The tick under the list ("Also select the
+motors") turns that second part off. A robot with no configuration yet can be given one: save what is on the bench with Save as ..., then
+Assign file ... marks it (or any file, copied into systems/ if needed) for the robot; Unassign selected takes the mark off.
 
 The flow starts by itself: when a connect finishes the application opens this page and calls auto_setup(), which identifies the robot from the
 motors found - the saved configurations whose motors fit them (robots.matching_configs). When exactly one fits it is loaded and the motors are
 selected with no further action; when several fit (more than one version or make) or none does, the page says so and waits for you: pick a
-configuration, or **Load file ...** to browse for any system configuration file. The motor names and the system configuration controls
-(Apply names, the System config box with Load and Browse, Save system config, Save as) are at the foot of this page: they belong to the robot's
-profile, not to the connection.
+configuration, or **Assign file ...** to bring any system configuration file in (a file from outside systems/ is copied in and marked for the
+robot). **Save** and **Save as ...** store what is on the bench (names, limits, moves) as the robot's configuration; the motor name boxes under
+them are taken at save time.
 
 The robot types and the file handling live in robots.py and the pictures in robot_icons.py (both tested without Tk); this file is the screen.
 """
@@ -27,6 +27,7 @@ from . import robot_icons as RI
 from . import robots as R
 from . import syscfg as S
 from . import theme as T
+from .syscfg import SYSCFG_DIR
 
 CARD_W, CARD_PIC = 176, (150, 210)           # the photos are portrait (300 x 420)
 DETAIL_PIC = (190, 266)
@@ -125,25 +126,24 @@ class RobotsFrame(ttk.Frame):
         self.chk_auto.pack(fill="x", padx=12, pady=(2, 2))                                                                              # shows no tick on Linux
         self.chk_auto.bind("<Button-1>", lambda e: self._toggle_auto())
         self._draw_auto()
-        self.names_host = tk.Frame(self.detail, bg=T.FIELD)              # the application puts the motor names and system configuration controls here
-        self.names_host.pack(fill="x", padx=12, pady=(6, 0))
-        tk.Label(self.detail, text="3   APPLY", bg=T.FIELD, fg=T.MUTED, font=("TkDefaultFont", 9, "bold"), anchor="w").pack(fill="x", padx=12, pady=(4, 0))
+        # the actions on the chosen configuration (0.8.51): Assign file (any file, copied into systems/), Unassign, Apply / Discard; Save and
+        # Save as store what is on the bench. The names box below holds only the motor name entries
         row = tk.Frame(self.detail, bg=T.FIELD)
-        row.pack(fill="x", padx=12, pady=(0, 4))
+        row.pack(fill="x", padx=12, pady=(2, 2))
+        ttk.Button(row, text="Assign file ...", command=self._assign_dialog).pack(side="left")
+        self.btn_unassign = ttk.Button(row, text="Unassign selected", command=self._unassign)
+        self.btn_unassign.pack(side="left", padx=6)
         self.btn_apply = ttk.Button(row, text="Apply", command=self._apply)
         self.btn_discard = ttk.Button(row, text="Discard", command=self._discard)
         self.btn_apply.pack(side="right")
         self.btn_discard.pack(side="right", padx=(0, 6))
         row2 = tk.Frame(self.detail, bg=T.FIELD)
         row2.pack(fill="x", padx=12, pady=(0, 4))
-        ttk.Button(row2, text="Load file ...", command=self._load_file).pack(side="left")
-        ttk.Button(row2, text="Select motors", command=self._select_now).pack(side="left", padx=6)
-        row3 = tk.Frame(self.detail, bg=T.FIELD)
-        row3.pack(fill="x", padx=12, pady=(0, 12))
-        ttk.Button(row3, text="Save current as new ...", command=self._save_new).pack(side="left")
-        ttk.Button(row3, text="Assign file ...", command=self._assign_dialog).pack(side="left", padx=6)
-        self.btn_unassign = ttk.Button(row3, text="Unassign selected", command=self._unassign)
-        self.btn_unassign.pack(side="left")
+        self.btn_save = ttk.Button(row2, text="Save", style="Green.TButton", command=lambda: self.app._save_syscfg())
+        self.btn_save.pack(side="left")
+        ttk.Button(row2, text="Save as ...", command=lambda: self.app._save_syscfg_as()).pack(side="left", padx=6)
+        self.names_host = tk.Frame(self.detail, bg=T.FIELD)              # the application puts the motor names and system configuration controls here
+        self.names_host.pack(fill="x", padx=12, pady=(6, 12))
         self.lbl_status = ttk.Label(self, text="", foreground=T.MUTED)
         self.lbl_status.pack(anchor="w", pady=(4, 0))
         self.select_host = ttk.Frame(self)                             # the application builds "Select the EtherCAT Device Nodes" here (the node table and the motor tabs)
@@ -275,7 +275,7 @@ class RobotsFrame(ttk.Frame):
         cur_path = self._current_path()
         if not mine:
             tk.Label(self.options, text="No system configuration is saved for this robot yet. Connect and select its motors, set them up, "
-                     "then press 'Save current as new ...'; or 'Assign file ...' to use one that is already in systems/.", bg=T.FIELD, fg=T.MUTED,
+                     "then save it with 'Save as ...' and 'Assign file ...' it; or 'Assign file ...' one that is already in systems/.", bg=T.FIELD, fg=T.MUTED,
                      font=("TkDefaultFont", 9), anchor="w", justify="left", wraplength=360).pack(fill="x", pady=4)
         for c in mine:
             is_cur = bool(cur_path) and os.path.abspath(c.path) == cur_path and self._current_robot() == r.id
@@ -399,10 +399,10 @@ class RobotsFrame(ttk.Frame):
         self._pending = None
         if matches:
             self.lbl_ident.configure(text="Found %d motor%s (%s). %d saved configurations fit them: %s. Choose one (step 2) and press Apply, "
-                                          "or Load file ... to use another." % (len(found), "" if len(found) == 1 else "s", self._found, len(matches), names), fg=T.WARN)
+                                          "or Assign file ... to use another." % (len(found), "" if len(found) == 1 else "s", self._found, len(matches), names), fg=T.WARN)
         else:
-            self.lbl_ident.configure(text="Found %d motor%s (%s). No saved configuration fits them. Choose the robot and Save current as new ..., "
-                                          "or Load file ... to use a file." % (len(found), "" if len(found) == 1 else "s", self._found), fg=T.WARN)
+            self.lbl_ident.configure(text="Found %d motor%s (%s). No saved configuration fits them. Choose the robot, Save as ... and Assign file ..., "
+                                          "or Assign file ... to use a file." % (len(found), "" if len(found) == 1 else "s", self._found), fg=T.WARN)
         self.refresh()
 
     def _load_file(self):
@@ -458,32 +458,35 @@ class RobotsFrame(ttk.Frame):
         self.refresh()
 
     def _assign_dialog(self):
+        """Mark a system configuration file for the selected robot. The file dialog opens in systems/; a file from anywhere else is copied
+        in first (that is the former Browse ...), so every configuration a robot owns lives in systems/."""
+        from tkinter import filedialog
+        import shutil
         r = R.robot(self._sel)
         if r is None:
             self._status("Select a robot type first.", "warn")
             return
-        files = R.unassigned()
-        if not files:
-            self._status("Every file in systems/ is already assigned to a robot.", "warn")
+        os.makedirs(SYSCFG_DIR, exist_ok=True)
+        p = filedialog.askopenfilename(title="Assign a configuration file to the %s" % r.name, initialdir=os.path.abspath(SYSCFG_DIR),
+                                       filetypes=[("System configuration", "*.json")], parent=self.winfo_toplevel())
+        if not p:
             return
-        top = tk.Toplevel(self)
-        top.title("Assign a configuration to the %s" % r.name)
-        top.transient(self.winfo_toplevel())
-        tk.Label(top, text="Files in systems/ that are not assigned to a robot:").pack(anchor="w", padx=12, pady=(12, 4))
-        lb = tk.Listbox(top, height=min(12, len(files)), width=40, exportselection=False)
-        for c in files:
-            lb.insert("end", "%s   (%d motors)" % (c.name, c.motors))
-        lb.pack(padx=12, pady=4)
-
-        def ok():
-            sel = lb.curselection()
-            top.destroy()
-            if sel:
-                self._assign_file(files[sel[0]])
-        row = tk.Frame(top)
-        row.pack(pady=10)
-        ttk.Button(row, text="Assign", command=ok).pack(side="left", padx=6)
-        ttk.Button(row, text="Cancel", command=top.destroy).pack(side="left", padx=6)
+        dest = os.path.join(os.path.abspath(SYSCFG_DIR), os.path.basename(p))
+        if os.path.abspath(p) != dest:
+            if os.path.exists(dest):
+                self._status("%s is already in systems/; assigning that one." % os.path.basename(p), "warn")
+            else:
+                try:
+                    shutil.copy(p, dest)
+                except OSError as e:
+                    self._status("Could not copy %s into systems/: %s" % (os.path.basename(p), e), "bad"); return
+                self.app.log("robots: copied %s into systems/" % os.path.basename(p))
+        c = next((x for x in R.list_configs() if os.path.abspath(x.path) == dest), None)
+        if c is None:
+            self._status("%s is not a valid system configuration." % os.path.basename(p), "bad"); return
+        if c.robot and c.robot != r.id:
+            self._status("%s belongs to %s; Unassign it there first." % (c.file, c.robot), "warn"); return
+        self._assign_file(c)
 
     def _assign_file(self, c):
         r = R.robot(self._sel)

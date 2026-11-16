@@ -5,15 +5,18 @@ the keys of the history and the CSV columns; this module gives each one a label 
 under, its unit for a rotary or a linear drive, and whether it matters for that kind of drive. Standard library only (no Tk)."""
 import re
 
-CATEGORIES = ("Physical", "Mechanical", "Electrical", "Temperature", "Command", "Encoders / Feedback", "Status")
+CATEGORIES = ("Physical", "Mechanical", "Electrical", "Temperature", "Command", "Encoders / Feedback", "Sensors", "Status")
 GROUP_ORDER = {"Physical": ("Position", "Velocity", "Acceleration"), "Mechanical": ("Effort", "Spring", "Load"), "Electrical": ("Currents", "Voltages", "Power"),
-               "Temperature": ("Drive", "Motor", "Encoder"), "Command": ("Position", "Velocity", "Effort", "Gains", "Mode"),
-               "Encoders / Feedback": ("Absolute encoder", "Quadrature", "Stepper", "Position sensor"), "Status": ("Faults", "Status words", "Link and timing", "Other")}
+               "Temperature": ("Drive", "Motor", "Encoder", "Sensor"), "Command": ("Position", "Velocity", "Effort", "Gains", "Mode"),
+               "Encoders / Feedback": ("Absolute encoder", "Quadrature", "Stepper", "Position sensor"),
+               "Sensors": ("IMU acceleration", "IMU rate", "IMU attitude", "IMU health"), "Status": ("Faults", "Status words", "Link and timing", "Other")}
 PRESETS = {"Physical": ("actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"),
            "Mechanical": ("actuator__effort__fxp_nm", "actuator__effortDes__fxp", "cmd:cmd__actuator__effort__nm"),
            "Electrical": ("motor__effort__a__fxp", "vbus_current__a__fxp", "motor__voltage__fxp_v", "slow:bus_voltage__fxp_v"),
            "Temperature": ("driver_fet_temp_A_c", "driver_fet_temp_B_c", "driver_fet_temp_C_c", "motor__core_2_temp_c"),
-           "Faults": ("diag__faults_0__x", "diag__status_0__x", "status_word", "ecat_miss_count")}
+           "Faults": ("diag__faults_0__x", "diag__status_0__x", "status_word", "ecat_miss_count"),
+           "IMU": ("imu__delta_vel_x__mps", "imu__delta_vel_y__mps", "imu__delta_vel_z__mps", "imu__c1_gyro_x__radps__c2_delta_theta_x__deg",
+                   "imu__c1_gyro_y__radps__c2_delta_theta_y__deg", "imu__c1_gyro_z__radps__c2_delta_theta_z__deg", "imu__accel_z__mps2")}
 
 _RULES = [
     # (pattern on the bare name, category, group, label, rotary unit, linear unit, kinds)
@@ -64,6 +67,20 @@ _RULES = [
     (r"^A1339", "Encoders / Feedback", "Absolute encoder", None, "", "", "rotary"),
     (r"^quad_", "Encoders / Feedback", "Quadrature", None, "", "", "both"),
     (r"^stepper", "Encoders / Feedback", "Stepper", None, "", "", "linear"),
+    (r"^imu__delta_vel_([xyz])__mps", "Sensors", "IMU acceleration", "IMU delta velocity \\1", "m/s", "m/s", "both"),
+    (r"^imu__accel_([xyz])__mps2", "Sensors", "IMU acceleration", "IMU acceleration \\1", "m/s\u00b2", "m/s\u00b2", "both"),
+    (r"^imu__delta_time__s", "Sensors", "IMU rate", "IMU delta time", "s", "s", "both"),
+    (r"^imu__c1_gyro_([xyz])__radps__c2_delta_theta_[xyz]__deg$", "Sensors", "IMU rate", "IMU gyro \\1", "rad/s", "rad/s", "both"),
+    (r"^imu__gyro_([xyz])__radps", "Sensors", "IMU rate", "IMU gyro \\1", "rad/s", "rad/s", "both"),
+    (r"^imu__quaternion_([xyzw])__x", "Sensors", "IMU attitude", "IMU quaternion \\1", "", "", "both"),
+    (r"^imu__temperature__c", "Temperature", "Sensor", "IMU temperature", "C", "C", "both"),
+    (r"^imu__status__bits", "Sensors", "IMU health", "IMU status", "", "", "both"),
+    (r"^imu__config_detected", "Sensors", "IMU health", "IMU output configuration", "", "", "both"),
+    (r"^imu__packets_sent", "Sensors", "IMU health", "IMU packets sent", "", "", "both"),
+    (r"^imu__packets_dropped", "Sensors", "IMU health", "IMU packets dropped", "", "", "both"),
+    (r"^imu__rx_errors", "Sensors", "IMU health", "IMU receive errors", "", "", "both"),
+    (r"^imu__timestamp__ns", "Sensors", "IMU health", "IMU timestamp", "ns", "ns", "both"),
+    (r"^diag__status_1__x", "Status", "Status words", "Status flags 1 (IMU)", "", "", "both"),
     (r"^diag__faults", "Status", "Faults", "Faults", "", "", "both"),
     (r"^diag__status", "Status", "Status words", "Status flags", "", "", "both"),
     (r"^ecat_miss_count", "Status", "Link and timing", "EtherCAT misses", "", "", "both"),
