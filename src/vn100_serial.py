@@ -22,16 +22,34 @@ from typing import Dict, List, Optional
 from . import sensors as S
 
 
-def list_ports() -> List[str]:
+def list_ports(usb_only: bool = True) -> List[str]:
+    """The serial ports a VN-100's USB adapter can show up as; usb_only leaves out the machine's own UARTs (/dev/ttyS*)."""
     out = []
     for pat in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/tty.usbserial*", "/dev/tty.usbmodem*", "/dev/cu.usbserial*"):
         out += sorted(glob.glob(pat))
-    try:
-        import serial.tools.list_ports as lp
-        out += [p.device for p in lp.comports() if p.device not in out]
-    except Exception:
-        pass
+    if not usb_only:
+        try:
+            import serial.tools.list_ports as lp
+            out += [p.device for p in lp.comports() if p.device not in out]
+        except Exception:
+            pass
     return out
+
+
+def find_sensor(bauds=None, log=None):
+    """Every USB serial port, every rate: the first (port, baud, model) where a VN-100 answers, or (None, None, note)."""
+    ports = list_ports()
+    if not ports:
+        return None, None, "no USB serial port (/dev/ttyUSB*, /dev/ttyACM*)"
+    notes = []
+    for port in ports:
+        if log:
+            log("trying %s" % port)
+        b, note = find_baud(port, bauds or BAUDS, log=log)
+        if b is not None:
+            return port, b, note
+        notes.append("%s: %s" % (port, note))
+    return None, None, "; ".join(notes)
 
 
 def checksum(body: str) -> str:
@@ -132,7 +150,7 @@ class _TermiosPort:
         os.close(self.fd)
 
 
-BAUDS = (115200, 460800, 921600, 230400, 57600, 38400, 19200, 9600)
+BAUDS = (460800, 115200, 921600, 230400, 57600, 38400, 19200, 9600)      # the robot's rate first, then the sensor's default
 
 
 def find_baud(port, bauds=BAUDS, settle=0.6, log=None):
@@ -181,6 +199,7 @@ class SerialVN100:
         self._replies = []                           # command answers the reader hands over
         self._stop = threading.Event()
         self.n_lines = 0; self.n_bad = 0; self.n_binary = 0     # binary async frames (0xFA sync), the output the Apptronik firmware configures
+        self._rate_n = 0; self._rate_t = time.monotonic(); self.rate_hz = 0.0   # measured VNYMR lines per second
         self.model = self.serial = self.firmware = None
         self._thread = threading.Thread(target=self._reader, daemon=True); self._thread.start()
         if identify:
@@ -213,6 +232,9 @@ class SerialVN100:
             if f[0] == "VNYMR" and len(f) >= 13:
                 try:
                     self._ymr = [float(x) for x in f[1:13]]; self._t_ymr = time.monotonic()
+                    self._rate_n += 1
+                    if self._t_ymr - self._rate_t >= 1.0:
+                        self.rate_hz = self._rate_n / (self._t_ymr - self._rate_t); self._rate_n = 0; self._rate_t = self._t_ymr
                 except ValueError:
                     self.n_bad += 1
             else:
@@ -261,7 +283,7 @@ class SerialVN100:
             yaw, pitch, roll = y[0], y[1], y[2]
             out["mag"] = y[3:6]; out["accel"] = y[6:9]; out["gyro"] = y[9:12]
             out["rpy"] = (roll, pitch, yaw); out["quat"] = self._quat
-        out["packets"] = (self.n_lines, self.n_bad, self.n_binary)
+        out["packets"] = (self.n_lines, self.n_bad, self.n_binary); out["rate_hz"] = self.rate_hz
         if not out["ok"]:
             out["no_data"] = True
         self.last = out

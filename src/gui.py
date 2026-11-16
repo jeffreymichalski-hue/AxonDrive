@@ -3326,7 +3326,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
             return
         self._tick_n = getattr(self, "_tick_n", 0) + 1
         if self._tick_n % 40 == 0:
-            from .trace import trace
+            from .trace import trace, configure_report
+            trace("configure events: " + configure_report())
             mm = self.master_
             trace("tick %d: %d motor(s), master %s, cycles %s, test %s" % (self._tick_n, len(self.motors), "-" if mm is None else getattr(mm, "label", "?"),
                                                                             getattr(mm, "cycles", "-"), "running" if getattr(getattr(self, "engine", None), "running", False) else "-"))
@@ -3805,6 +3806,9 @@ def main(argv=None):
     --direct leaves the launch screen out."""
     argv = sys.argv[1:] if argv is None else argv
     app = AxonGui(simulate="--sim" in argv, launcher="--direct" not in argv)
+    from .trace import ON as _trace_on, count_configure
+    if _trace_on:
+        app.bind_all("<Configure>", count_configure, add="+")      # TRACE: which widgets keep re-laying out (a layout that never settles)
     app.after(500, app.start_fleet_link)
     if app.simulate:
         app.after(900, app._open_sim_window)        # with --sim the simulator window opens once, now, while nothing else runs; a connect only fills it

@@ -101,10 +101,15 @@ class SensorsPage(ttk.Frame):
         self.cmb_port = ttk.Combobox(ser, textvariable=self.v_port, width=22, postcommand=self._list_ports); self.cmb_port.pack(side="left", padx=4)
         ttk.Label(ser, text="baud").pack(side="left")
         ttk.Entry(ser, textvariable=self.v_baud, width=8).pack(side="left", padx=(2, 6))
+        ttk.Label(ser, text="rate").pack(side="left")
+        self.v_rate = tk.StringVar(value="40")
+        ttk.Combobox(ser, textvariable=self.v_rate, values=("20", "40", "50", "100", "200"), width=5, state="readonly").pack(side="left", padx=(2, 6))
         self.btn_ser = ttk.Button(ser, text="Connect", command=self._serial_connect); self.btn_ser.pack(side="left")
-        self.btn_ser_off = ttk.Button(ser, text="Disconnect", command=self._serial_disconnect); self.btn_ser_off.pack(side="left", padx=4)
-        ttk.Button(ser, text="Start stream (40 Hz)", command=lambda: self._run(self._do_stream, "setting the async output")).pack(side="left", padx=(8, 0))
+        ttk.Button(ser, text="Auto connect", command=self._serial_auto).pack(side="left", padx=4)
+        self.btn_ser_off = ttk.Button(ser, text="Disconnect", command=self._serial_disconnect); self.btn_ser_off.pack(side="left")
+        ttk.Button(ser, text="Set rate", command=lambda: self._run(self._do_stream, "setting the stream rate")).pack(side="left", padx=(8, 0))
         self.serial_imus = []
+        self._auto_tried = False
 
         body = ttk.Frame(self); body.pack(fill="both", expand=True, pady=(8, 0))
         # left: QGC-style status badges and the calibration buttons
@@ -161,14 +166,29 @@ class SensorsPage(ttk.Frame):
         from . import vn100_serial as V
         self.cmb_port["values"] = V.list_ports()
 
+    def _serial_auto(self):
+        """Scan the USB serial ports for a VN-100 and connect to the first that answers (a worker; the page keeps painting)."""
+        from . import vn100_serial as V
+        if self._busy or self.serial_imus:
+            return
+        self._busy = "looking for a VN-100 on the USB ports"; self.lbl_busy.configure(text=self._busy + " ...")
+        def work():
+            port, baud, note = V.find_sensor(log=lambda m: self.app.log("sensors: " + m))
+            def done():
+                self._busy = False; self.lbl_busy.configure(text="")
+                if port is None:
+                    self.app.log("sensors: no VN-100 found (%s)" % note); return
+                self.v_port.set(port); self.v_baud.set(str(baud))
+                self.app.log("sensors: VN-100 (%s) answers on %s at %d" % (note, port, baud))
+                self._serial_connect()
+            self.app.ui_call(done)
+        threading.Thread(target=work, daemon=True).start()
+
     def _serial_connect(self):
         from . import vn100_serial as V
         port = self.v_port.get().strip()
         if not port:
-            self._list_ports(); ports = list(self.cmb_port["values"])
-            if not ports:
-                self.app.log("sensors: no serial port found (/dev/ttyUSB*, /dev/ttyACM*)"); return
-            port = ports[0]; self.v_port.set(port)
+            self._serial_auto(); return
         try:
             baud = int(self.v_baud.get() or "auto")
         except ValueError:
@@ -186,7 +206,11 @@ class SensorsPage(ttk.Frame):
                     self.app.ui_call(self.v_baud.set, str(b))
                 imu = V.SerialVN100(port, b, log=self.app.log, identify=False)
                 time.sleep(0.4)
-                self.app.log("sensors: VN-100 session setup: " + ", ".join(imu.session_setup(40)))
+                try:
+                    hz = int(self.v_rate.get())
+                except ValueError:
+                    hz = 40
+                self.app.log("sensors: VN-100 session setup: " + ", ".join(imu.session_setup(hz)))
                 time.sleep(0.6)
                 r = imu.read()
                 def done():
@@ -209,11 +233,20 @@ class SensorsPage(ttk.Frame):
 
     def _do_stream(self, imu):
         if getattr(imu, "kind", "") != "vn100_serial":
-            return "Start stream applies to a serial VN-100."
-        imu.set_async(40); time.sleep(0.5); r = imu.read()
-        return "async output set to VNYMR at 40 Hz: %s" % ("streaming" if r["ok"] else "still no data; check the port and the baud rate (115200 is the sensor's default)")
+            return "Set rate applies to a serial VN-100."
+        try:
+            hz = int(self.v_rate.get())
+        except ValueError:
+            hz = 40
+        imu.set_async(hz); time.sleep(1.5); r = imu.read()
+        return "VNYMR at %d Hz requested; measured %.0f lines/s: %s" % (hz, r.get("rate_hz", 0.0), "streaming" if r["ok"] else "no data; check the port and the baud rate")
 
     def refresh(self):
+        if not self._auto_tried and not getattr(self, "serial_imus", []) and not self._busy:
+            self._auto_tried = True
+            from . import vn100_serial as V
+            if V.list_ports():                                   # a USB serial port is there: see whether a VN-100 answers on it
+                self.after(300, self._serial_auto)
         self.imus = S.find_imus(getattr(self.app, "motors", []) or []) + list(getattr(self, "serial_imus", []))
         for i in self.tree.get_children():
             self.tree.delete(i)
@@ -260,7 +293,7 @@ class SensorsPage(ttk.Frame):
                         st += " (packets dropped)"
                     p = r.get("packets", (0, 0, 0))
                     vals = list(self.tree.item(str(k), "values"))
-                    vals[2], vals[3], vals[4] = st, r.get("config", "-"), ("%d sent, %d dropped, %d rx err" % p if imu.kind == "vn100" else "%d lines, %d bad" % p[:2] if imu.kind == "vn100_serial" else "-")
+                    vals[2], vals[3], vals[4] = st, r.get("config", "-"), ("%d sent, %d dropped, %d rx err" % p if imu.kind == "vn100" else "%.0f lines/s, %d lines, %d bad" % (r.get("rate_hz", 0.0), p[0], p[1]) if imu.kind == "vn100_serial" else "-")
                     self.tree.item(str(k), values=vals)
                 if self.cur is not None:
                     self._show(self.cur.last or self.cur.read())

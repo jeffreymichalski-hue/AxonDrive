@@ -327,7 +327,7 @@ class SessionRecorder:
     def __init__(self, masters, stem, drive_of=None):
         self.masters = list(masters)
         self.stem = stem
-        self.drive_of = drive_of or (lambda m: getattr(m, "motor_type", "rotary"))
+        self.drive_of = drive_of or (lambda m: getattr(m, "drive_kind", None) or getattr(m, "motor_type", "rotary"))   # drive_kind: from the system configuration
         self.paths = {}
         self._stop = threading.Event()
         self._thread = None

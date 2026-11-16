@@ -212,6 +212,7 @@ class TestPagesMixin:
             for mo in self.motors:
                 if mo["master"] not in masters:
                     mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]; masters.append(mo["master"])
+                    mo["master"].drive_kind = (mo["cfg"].type if mo.get("cfg") and mo["cfg"].type else None) or mo["master"].motor_type   # the configuration knows a PB320 is linear; the field names do not
             fl.start_session_recording(self.engine, masters)
         if not self.engine.test:
             return
@@ -239,6 +240,7 @@ class TestPagesMixin:
                     for mo in self.motors:
                         try:
                             mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                            mo["master"].drive_kind = (mo["cfg"].type if mo.get("cfg") and mo["cfg"].type else None) or mo["master"].motor_type
                         except Exception:
                             pass
                     threading.Thread(target=fl.send_test_result, args=(self.engine, masters), daemon=True).start()
@@ -308,6 +310,10 @@ class TestPagesMixin:
         from . import __version__
         tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
         f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
+        try:
+            w.grab_set()                                          # modal: the result must be acknowledged before anything else is clicked (0.8.59)
+        except Exception:
+            pass
         w.focus_set()
 
     def _next_dut(self):

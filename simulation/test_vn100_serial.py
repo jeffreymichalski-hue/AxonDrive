@@ -134,7 +134,31 @@ def test_find_baud_uses_a_register_read():
 
 
 def test_port_listing_is_safe_without_ports():
-    assert isinstance(V.list_ports(), list)
+    assert isinstance(V.list_ports(), list) and all("/ttyS" not in p for p in V.list_ports())
+
+
+def test_find_sensor_scans_the_usb_ports():
+    real_list, real_open = V.list_ports, V.open_port
+    try:
+        V.list_ports = lambda usb_only=True: ["/dev/ttyUSB0", "/dev/ttyUSB1"]
+        class Deaf(FakeVN100):
+            def write(self, data): pass
+        V.open_port = lambda port, baud: Deaf() if port.endswith("0") else FakeVN100()
+        port, baud, model = V.find_sensor(bauds=(460800,))
+        assert port == "/dev/ttyUSB1" and baud == 460800 and model == "VN-100T-CR"
+        V.list_ports = lambda usb_only=True: []
+        assert V.find_sensor()[0] is None
+    finally:
+        V.list_ports, V.open_port = real_list, real_open
+
+
+def test_rate_is_measured():
+    dev = FakeVN100(); imu = V.SerialVN100("/dev/fake", 115200, transport=dev, identify=False)
+    try:
+        time.sleep(2.3); r = imu.read()
+        assert 25 <= r["rate_hz"] <= 45, r["rate_hz"]                                    # the fake streams at 40 Hz
+    finally:
+        imu.close()
 
 
 if __name__ == "__main__":

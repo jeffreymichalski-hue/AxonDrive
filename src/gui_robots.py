@@ -103,6 +103,7 @@ class RobotsFrame(ttk.Frame):
         body.grid_columnconfigure(0, weight=1)
         body.grid_columnconfigure(1, minsize=440)
         body.grid_rowconfigure(0, weight=1)
+        self.body = body
         self.cards_panel = self._panel(body)
         self.cards_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         tk.Label(self.cards_panel, text="1   CHOOSE THE ROBOT", bg=T.FIELD, fg=T.MUTED, font=("TkDefaultFont", 9, "bold"), anchor="w").pack(fill="x", padx=12, pady=(10, 0))
@@ -175,6 +176,20 @@ class RobotsFrame(ttk.Frame):
         self._draw_filter()
         self._draw_cards()
         self._draw_detail()
+        self._fit_body()
+
+    def _fit_body(self):
+        """The two panels sit in a grid whose size used to follow their content, while their content was laid out from the width the grid
+        gave them: once a select changed the detail panel, the two never agreed again and the page re-laid itself out some 400 times a
+        second for the rest of the session (seen with the TRACE configure counter; the display thread then starved clicks). The grid now
+        keeps a height of its own, taken from the panels' requested sizes after each redraw, so the panels cannot feed back into it (0.8.59)."""
+        try:
+            h = max(int(self.cards_panel.winfo_reqheight() or 0), int(self.detail.winfo_reqheight() or 0)) + 4
+            if h > 40:
+                self.body.configure(height=h)
+                self.body.grid_propagate(False)
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- the current robot
     def _draw_header(self):
@@ -245,6 +260,7 @@ class RobotsFrame(ttk.Frame):
         self._cols = cols
         for i, rid in enumerate([r.id for r in self._visible() if r.id in self._cards]):
             self._cards[rid].grid(row=i // cols, column=i % cols, padx=6, pady=6, sticky="n")
+        self.after_idle(self._fit_body)                            # the cards wrapped differently: the grid's height follows, once
 
     def _select(self, rid):
         if rid != self._sel:
@@ -255,6 +271,10 @@ class RobotsFrame(ttk.Frame):
 
     # ---------------------------------------------------------------- the right panel
     def _draw_detail(self):
+        self._draw_detail_inner()
+        self.after_idle(self._fit_body)
+
+    def _draw_detail_inner(self):
         for w in self.options.winfo_children():
             w.destroy()
         r = R.robot(self._sel)

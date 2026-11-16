@@ -58,6 +58,14 @@ def test_recorder_captures_the_whole_test_and_analysis_finds_the_tracking_error(
     a2 = AN.analyze([], {}, "rotary"); assert a2["samples"] == 0 and a2["signals"] == {}
 
 
+def test_drive_kind_comes_from_the_configuration_and_is_stated():
+    a = AN.analyze([0.0, 0.0025, 0.005], {"actuator__position__fxp_rad": [0.0, 0.001, 0.002]}, drive="linear")
+    assert a["drive"] == "linear" and a["signals"]["actuator__position__fxp_rad"]["unit"] == "m"
+    m = M("ML_001", n=10); m.motor_type = "rotary"; m.drive_kind = "linear"                        # the field names say rotary; the configuration says linear
+    rec = FL.SessionRecorder([m], os.path.join(tempfile.mkdtemp(), "x")); rec.start(); m.feed(5); rec._drain()
+    assert rec.stop()["ML_001"]["drive"] == "linear"
+
+
 def test_recorder_is_the_0_8_31_one():
     """The recorder copies the ring under the lock and writes the new tail (0.8.31). Other drains froze the window; this one must stay."""
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "fleetlink.py")).read()

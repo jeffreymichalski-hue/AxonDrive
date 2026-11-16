@@ -47,7 +47,7 @@ def stats(values):
 def analyze(t, cols, drive="rotary"):
     """{"duration_s", "samples", "signals": {name: {label, unit, stats...}}, "tracking": {name: {label, unit, max_abs, rms, mean}}}"""
     out = {"duration_s": (t[-1] - t[0]) if len(t) > 1 else 0.0, "samples": len(t), "rate_hz": round((len(t) - 1) / (t[-1] - t[0]), 1) if len(t) > 1 and t[-1] > t[0] else None,
-           "signals": {}, "tracking": {}}
+           "drive": drive, "signals": {}, "tracking": {}}
     for name, vals in cols.items():
         st = stats(vals)
         if st is None:
