@@ -179,9 +179,11 @@ def test_the_robot_travels_with_the_system_configuration():
     assert mine.robot == ""
     mine.adopt(other)
     assert mine.robot == "a2_5_wheelbase"                                      # loading a configuration makes its robot the current one
-    old = json.loads(open(os.path.join(os.path.dirname(__file__), "..", "systems", "arm_rcm.json")).read()) if os.path.exists(
-        os.path.join(os.path.dirname(__file__), "..", "systems", "arm_rcm.json")) else {"motors": []}
-    assert "robot" not in old                                                  # the bench files that exist now are not assigned to any robot
+    # the shipped bench file may or may not be assigned to a robot (Assign file does that on the bench); when it is, the tag names a known robot
+    path = os.path.join(os.path.dirname(__file__), "..", "systems", "arm_rcm.json")
+    if os.path.exists(path):
+        old = json.loads(open(path).read())
+        assert old.get("robot", "") in ("",) + tuple(r.id for r in R.ROBOTS), old.get("robot")
 
 
 def test_the_robots_page_is_wired_in_source():
