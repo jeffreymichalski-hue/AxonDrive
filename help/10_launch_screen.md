@@ -50,7 +50,7 @@ The bottom right of the launch frame holds a small panel, in a strip of its own 
 
 Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Analyze, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
 
-**Configure** and **Test** open the application in a window inside the frame. It opens filling the frame above the status strip, so the page and the status panel (cycle counts, E-STOP) are both in view.
+**Configure** and **Test** open the application in a window inside the frame. It opens with the full height of the frame, up and to the left of the status panel (the column at the right stays clear), so the page has its height - the Test page's Progress list, the Sensors page's live view - and the status panel (cycle counts, E-STOP) is never covered.
 
 ### Move, resize and fit
 

@@ -9,7 +9,7 @@ with the same frame, or $VNERR,code. Registers used:
     26 reference frame rotation, 3x3 row-major (needs $VNWNV and $VNRST to take effect)
     27 yaw, pitch, roll, magnetic, acceleration, angular rate (the $VNYMR message)
     84 gyro compensation: 3x3 gain C row-major and bias B (rad/s)
-    $VNWNV writes the settings to non-volatile memory; $VNRST resets the sensor.
+    $VNWNV writes the settings to non-volatile memory; $VNRST resets the sensor; $VNTAR makes the attitude now the zero (tare).
 The driver reads the async $VNYMR stream on a thread and keeps the latest sample; the quaternion is polled from register 9 every second.
 """
 import glob
@@ -304,6 +304,15 @@ class SerialVN100:
         except Exception as e:
             self.log("vn100: reset: %s" % e)
         return True
+
+    def tare(self):
+        """The sensor's own zero: $VNTAR makes the attitude it has now the zero (it rotates its reference frame register itself), saved
+        with $VNWNV. Returns the reference frame the sensor holds afterwards."""
+        self._cmd("VNTAR", "VNTAR", timeout=2.5)
+        self._cmd("VNWNV", "VNWNV", timeout=4.0)
+        time.sleep(0.3)
+        self.log("vn100: tare: the attitude now is the zero (reference frame rotated by the sensor, saved)")
+        return self.read_ref_frame()
 
     def verify_ref_frame(self) -> bool:
         return S.is_rotation(self.read_ref_frame())

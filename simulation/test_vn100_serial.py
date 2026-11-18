@@ -36,6 +36,10 @@ class FakeVN100:
             self.nvm_writes += 1; self._reply("VNWNV")
         elif f[0] == "VNRST":
             self.resets += 1; self._reply("VNRST")
+        elif f[0] == "VNTAR":                                       # the sensor's tare: this attitude becomes the zero
+            self.tares = getattr(self, "tares", 0) + 1
+            R = S._mul(S.rpy_to_matrix(*self.rpy), S.unflat([float(v) for v in self.regs.get(26, ["1", "0", "0", "0", "1", "0", "0", "0", "1"])]))
+            self.regs[26] = ["%.6f" % v for v in S.flat(R)]; self.rpy = (0.0, 0.0, 0.0); self._reply("VNTAR")
         else:
             self._reply("VNERR,1")
 
@@ -165,3 +169,12 @@ if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_") and callable(f):
             f(); print("ok", n)
+
+
+def test_tare_zeroes_the_attitude_on_the_sensor():
+    fake = FakeVN100(); imu = V.SerialVN100("/dev/fake0", 115200, transport=fake); time.sleep(0.3)
+    assert imu.read()["ok"] and abs(imu.read()["rpy"][2] - 45.0) < 1e-6
+    R = imu.tare(); time.sleep(0.1)
+    assert fake.tares == 1 and fake.nvm_writes >= 1 and S.is_rotation(R)
+    assert imu.read()["rpy"] == (0.0, 0.0, 0.0) and [round(v, 3) for v in S.flat(imu.read_ref_frame())] == [round(v, 3) for v in S.flat(R)]
+    imu.close()

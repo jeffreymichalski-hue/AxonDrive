@@ -5,7 +5,8 @@ the table of IMUs (name, interface, status); the USB row for a VN-100 on a seria
 composed from three drop-downs (roll, pitch, yaw in 90-degree steps, read back as QGroundControl names it), then the Gyroscope,
 Accelerometer and Level horizon cards with their state and a Calibrate button. A calibration runs in the panel under the cards:
 the accelerometer one shows the six sides as pictures, detects which side the IMU rests on, boxes that picture while the IMU is held
-still, ticks it when captured, and fills a six-segment bar above; the gyroscope and level ones ask to keep the robot IMU still.
+still, ticks it when captured, and fills a six-segment bar above; the gyroscope and zero-attitude ones ask to keep the robot IMU still.
+One tab per IMU (as the Move page has one per motor) when a robot carries several.
 
 Everything that blocks (the firmware's commands, the sample loops) runs on a worker thread and reports back through app.ui_call; the
 page opens no window and never drains Tk's idle queue."""
@@ -29,9 +30,10 @@ SIDE_ORDER = [n for n, _, _ in S.SIX_SIDES]
 
 
 # ------------------------------------------------------------------ drawing
-def _project(v, az=-30.0, el=22.0):
-    """Orthographic projection of a world vector (x forward, y right, z down) seen from the front-right and a little above (+X goes
-    to the upper right, +Y to the lower right, +Z down):
+def _project(v, az=25.0, el=20.0):
+    """Orthographic projection of a world vector (x forward, y right, z down) seen from the front-right and a little above, so the nose
+    end, the +Y side and the top of the box are all in view: at zero attitude +X points right, +Y comes out of the screen toward you
+    (down and to the left), +Z points down:
     screen x, screen y (down the screen), depth toward the viewer."""
     ca, sa = math.cos(math.radians(az)), math.sin(math.radians(az)); ce, se = math.cos(math.radians(el)), math.sin(math.radians(el))
     x = ca * v[0] - sa * v[1]; y = sa * v[0] + ca * v[1]; z = v[2]
@@ -114,7 +116,7 @@ class ImuView(tk.Canvas):
 
 CARDS = (("gyro", "GYROSCOPE", "Measures the gyroscope offset while the robot IMU is still."),
          ("accel", "ACCELEROMETER", "Hold the robot IMU on each of its six sides."),
-         ("level", "LEVEL HORIZON", "Sets the attitude the robot IMU reads as level. Needs the gyroscope and accelerometer done first."))
+         ("zero", "ZERO ATTITUDE", "Makes the pose the robot IMU is in now read pitch, roll and yaw 0 (tare)."))
 SIDE_LABELS = {"level": "Lying flat", "nose up": "Nose up", "left side": "Left side", "right side": "Right side", "nose down": "Nose down", "upside down": "On its back"}
 
 
@@ -143,7 +145,7 @@ def save_records(rec):
 class SensorsPage(ttk.Frame):
     """QGroundControl's Sensors setup for the robot IMU: the sensor cards (a filled circle when calibrated, Calibrate beside it, the
     calibration's date under it) to the left of the live view; the accelerometer calibration turns the live view into the six
-    positions with a six-bar progress above it; the gyroscope and level ones run in their card with a bar and "keep still"."""
+    positions with a six-bar progress above it; the gyroscope and zero-attitude ones run in their card with a bar and "keep still"."""
 
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -153,8 +155,10 @@ class SensorsPage(ttk.Frame):
         self._busy = False
         self._cal = None                                # the running calibration: {"stop": Event, "machine": ..., "kind": ...}
         self._stored = None                             # the mount orientation the IMU stores, as (roll, pitch, yaw), once read
-        self.cal_state = {"gyro": None, "accel": None, "level": None}   # from what the IMU stores: None unknown, True, False
+        self.cal_state = {"gyro": None, "accel": None, "zero": None}    # from what the IMU stores: None unknown, True, False
         self.records = load_records()                   # when each IMU was calibrated here, by serial number
+        self.sim_imu = None                             # the standalone simulated IMU (--sim), made on the first refresh
+        self._motors_key = None
         self._wiz_view = {}                             # the accelerometer calibration's state for the live view
         self._build()
         self._tick()
@@ -178,12 +182,11 @@ class SensorsPage(ttk.Frame):
         self.lbl_busy = ttk.Label(ser, text="", foreground=WARN); self.lbl_busy.pack(side="left", padx=(12, 0))
         self.serial_imus = []
         self._auto_tried = False
-        cols = ("imu", "interface", "status", "serial", "firmware")
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=2)
-        for c, w in zip(cols, (170, 260, 220, 110, 90)):
-            self.tree.heading(c, text=c.upper()); self.tree.column(c, width=w, anchor="w")
-        self.tree.pack(fill="x", pady=(4, 0))
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._pick())
+        # one tab per IMU, as the Move page has one per motor: the tab names the IMU and its interface; the line under it is its status
+        self.tabs = ttk.Notebook(self, height=1); self.tabs.pack(fill="x", pady=(6, 0))
+        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self._pick())
+        self._syncing_tabs = False
+        self.lbl_status = ttk.Label(self, text="", foreground=MUTED); self.lbl_status.pack(anchor="w", pady=(2, 0))
         self.lbl_none = ttk.Label(self, text="", foreground=MUTED, wraplength=900, justify="left"); self.lbl_none.pack(anchor="w")
 
         main = ttk.Frame(self); main.pack(fill="both", expand=True, pady=(6, 0))
@@ -198,10 +201,10 @@ class SensorsPage(ttk.Frame):
             rb = tk.Canvas(st, width=18, height=18, bg=T.PANEL2, highlightthickness=0); rb.pack(anchor="w")
             lab = tk.Label(st, text="Unknown", bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)); lab.pack(anchor="w")
             self.radios[key] = rb; self.badges[key] = lab
-            start = {"gyro": self._start_gyro, "accel": self._start_accel, "level": self._start_level}[key]
-            self.cal_buttons[key] = ttk.Button(row, text="Calibrate", command=start); self.cal_buttons[key].pack(side="left", padx=(16, 0), anchor="n")
+            start = {"gyro": self._start_gyro, "accel": self._start_accel, "zero": self._start_zero}[key]
+            self.cal_buttons[key] = ttk.Button(row, text="Set zero" if key == "zero" else "Calibrate", command=start); self.cal_buttons[key].pack(side="left", padx=(16, 0), anchor="n")
             tk.Label(card, text=desc, bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w", pady=(2, 0))
-            # the card's own progress (gyroscope and level horizon run here): a bar, the instruction, Cancel
+            # the card's own progress (gyroscope and zero attitude run here): a bar, the instruction, Cancel
             pf = tk.Frame(card, bg=T.PANEL2)
             pb = ttk.Progressbar(pf, length=200, mode="determinate", maximum=1.0); pb.pack(side="left")
             ttk.Button(pf, text="Cancel", width=7, command=self._wizard_close).pack(side="left", padx=(6, 0))
@@ -237,7 +240,7 @@ class SensorsPage(ttk.Frame):
         self.box = tk.Canvas(right, width=600, height=300, bg=CANVAS_BG, highlightthickness=0); self.box.pack(fill="both", expand=True)
         tiles = ttk.Frame(right); tiles.pack(fill="x", pady=(4, 0))
         self.tiles = {}
-        for k, name in (("roll", "ROLL"), ("pitch", "PITCH"), ("yaw", "YAW")):
+        for k, name in (("pitch", "PITCH"), ("roll", "ROLL"), ("yaw", "YAW")):
             t = tk.Frame(tiles, bg=T.PANEL2, padx=10, pady=3); t.pack(side="left", fill="x", expand=True, padx=2)
             tk.Label(t, text=name, bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)).pack(anchor="w")
             v = tk.Label(t, text="-", bg=T.PANEL2, fg=T.TEXT, font=("TkFixedFont", 14, "bold")); v.pack(anchor="w")
@@ -300,7 +303,7 @@ class SensorsPage(ttk.Frame):
                 state, text = None, "No IMU"
             elif when or self.cal_state.get(key) is True:
                 state, text = True, "Calibrated"
-            elif self.cal_state.get(key) is False or (key == "level" and self.cal_state.get("accel") is not None):
+            elif self.cal_state.get(key) is False or (key == "zero" and self.cal_state.get("accel") is not None):
                 state, text = False, "Uncalibrated"
             else:
                 state, text = None, "Unknown"
@@ -416,11 +419,13 @@ class SensorsPage(ttk.Frame):
     def _interface(imu):
         if getattr(imu, "kind", "") == "vn100_serial":
             return "USB %s @ %s" % (getattr(imu, "port", "?"), getattr(imu, "baud", "?"))
+        if getattr(imu, "kind", "") == "vn100_sim":
+            return "simulator"
         return "EtherCAT, %s (%s)" % (imu.host, S.KINDS.get(imu.kind, {}).get("bus", ""))
 
     @staticmethod
     def _imu_name(imu):
-        return {"vn100": "VectorNav VN100", "vn100_serial": "VectorNav VN-100", "spi_imu": "SPI IMU"}.get(getattr(imu, "kind", ""), "IMU")
+        return {"vn100": "VectorNav VN100", "vn100_serial": "VectorNav VN-100", "vn100_sim": "Simulated VN100", "spi_imu": "SPI IMU"}.get(getattr(imu, "kind", ""), "IMU")
 
     def _rescan(self):
         """The Rescan button: the boards, and the USB ports again (the automatic scan runs once, when the page is first shown)."""
@@ -428,70 +433,100 @@ class SensorsPage(ttk.Frame):
         self.refresh()
 
     def refresh(self):
-        if not self._auto_tried and not getattr(self, "serial_imus", []) and not self._busy:
-            self._auto_tried = True
+        if not self._auto_tried and not getattr(self, "serial_imus", []) and not self._busy and not getattr(self.app, "simulate", False):
+            self._auto_tried = True                              # with --sim only the simulated IMU is shown: a real sensor on USB is left alone (Connect opens it by hand)
             from . import vn100_serial as V
             if V.list_ports():                                   # a USB serial port is there: see whether a VN-100 answers on it
                 self.after(300, self._serial_auto)
-        self.imus = S.find_imus(getattr(self.app, "motors", []) or []) + list(getattr(self, "serial_imus", []))
-        for i in self.tree.get_children():
-            self.tree.delete(i)
-        for k, imu in enumerate(self.imus):
-            self.tree.insert("", "end", iid=str(k), values=(self._imu_name(imu), self._interface(imu), "-", "-", "-"))
-        self.cal_state = {"gyro": None, "accel": None, "level": None}
+        sim_imus = []
+        if getattr(self.app, "simulate", False):                 # with --sim a simulated IMU is there as soon as the page opens, no robot needed
+            if self.sim_imu is None:
+                self.sim_imu = S.SimImu()
+            sim_imus = [self.sim_imu]
+        self.imus = sim_imus + S.find_imus(getattr(self.app, "motors", []) or []) + list(getattr(self, "serial_imus", []))
+        self._syncing_tabs = True
+        try:
+            for t in self.tabs.tabs():
+                self.tabs.forget(t)
+            for imu in self.imus:
+                self.tabs.add(ttk.Frame(self.tabs), text="%s  -  %s" % (self._imu_name(imu), self._interface(imu)))
+        finally:
+            self._syncing_tabs = False
+        self.cal_state = {"gyro": None, "accel": None, "zero": None}
         if self.imus:
             self.lbl_none.configure(text="")
-            self.tree.selection_set("0"); self._pick(auto_read=False)
-            self._run(self._do_identify, "reading serial number and firmware version", quiet=True)     # identity, then the stored calibration
+            self.cur = None; self._pick(auto_read=False, index=0)
+            for imu in self.imus:                                    # serial number and firmware of each, the stored calibration of the shown one
+                self._run_on(imu, self._do_identify, "reading serial number and firmware version", quiet=True)
         else:
+            self.lbl_status.configure(text="")
             self.lbl_none.configure(text="No IMU yet. A board that publishes imu__ fields appears here once its motors are selected (Robots page); a VN-100 on a USB "
                                          "adapter is found by Rescan (the ports are scanned at every baud rate) or opened by Connect with the port and baud below.")
             self.cur = None
             self.lbl_mount_stored.configure(text="stored in the IMU: not read yet"); self._stored = None
             self._refresh_cards({"ok": False, "faults": [], "rpy": (0, 0, 0)})
-        sim = any(getattr(getattr(getattr(imu, "m", None), "b", None), "imu", False) for imu in self.imus)
+        sim = any(self._sim_backend(imu) is not None for imu in self.imus)
         (self.simrow.pack(fill="x", pady=(4, 0)) if sim else self.simrow.pack_forget())
 
-    def _pick(self, auto_read=True):
-        sel = self.tree.selection()
-        new = self.imus[int(sel[0])] if sel and self.imus else None
+    def _pick(self, auto_read=True, index=None):
+        """The tab chosen names the IMU the page shows and calibrates."""
+        if self._syncing_tabs:
+            return
+        if index is None:
+            try:
+                index = self.tabs.index(self.tabs.select())
+            except Exception:
+                index = 0
+            if not isinstance(index, int):
+                index = 0
+        new = self.imus[index] if self.imus and 0 <= index < len(self.imus) else None
         if new is not self.cur:
+            if self._cal is not None:
+                self._wizard_close()                                   # a calibration belongs to the IMU it started on
             self.cur = new
-            self.cal_state = {"gyro": None, "accel": None, "level": None}
-            if auto_read and new is not None and not self._busy and self._cal is None:
-                self._run(self._do_read, "reading the IMU's stored calibration", quiet=True)
+            self.cal_state = {"gyro": None, "accel": None, "zero": None}
+            self._stored = None; self.lbl_mount_stored.configure(text="stored in the IMU: not read yet")
+            self._refresh_cards(new.last if new is not None else {})
+            if auto_read and new is not None:                              # queued behind whatever is running (a quiet read waits its turn)
+                if getattr(new, "serial_no", None) is None:                 # not identified yet: identity, then the stored calibration
+                    self._run_on(new, self._do_identify, "reading serial number and firmware version", quiet=True)
+                else:
+                    self._run_on(new, self._do_read, "reading the IMU's stored calibration", quiet=True)
+
+    @staticmethod
+    def _status_line(imu, r):
+        st = "OK" if r.get("ok") else "NO DATA"
+        if r.get("faults"):
+            st += ": " + ", ".join(f.replace("IMU_REF_FRAME_", "ref frame ").lower() for f in r["faults"])
+        if r.get("dropped"):
+            st += " (packets dropped)"
+        if getattr(imu, "kind", "") == "vn100_serial":
+            st += ", %.0f Hz" % r.get("rate_hz", 0.0)
+        return "%s   status %s   serial %s   firmware %s" % (SensorsPage._interface(imu), st, getattr(imu, "serial_no", None) or getattr(imu, "serial", None) or "-",
+                                                           getattr(imu, "firmware_no", None) or getattr(imu, "firmware", None) or "-")
 
     def _sim_tilt(self):
         self._sim_place((float(self.v_sim_roll.get()), float(self.v_sim_pitch.get()), 0.0))
 
     def _sim_place(self, pose):
         for imu in self.imus:
-            b = getattr(getattr(imu, "m", None), "b", None)
-            if getattr(b, "imu", False):
+            b = self._sim_backend(imu)
+            if b is not None:
                 b.imu_pose = list(pose)
 
     # ------------------------------------------------------------------ the live tick
     def _tick(self):
         try:
             key = tuple(id(mo["master"]) for mo in (getattr(self.app, "motors", []) or [])) + tuple(id(x) for x in getattr(self, "serial_imus", []))
-            if key != getattr(self, "_motors_key", None):                  # the selection changed (a select or a disconnect): rescan by itself
+            if key != self._motors_key:                  # the selection changed (a select or a disconnect): rescan by itself
                 self._motors_key = key
                 if self.winfo_ismapped() or self.imus:
                     self.refresh()
-            if self.winfo_ismapped() and self.imus:
-                for k, imu in enumerate(self.imus):
-                    r = imu.last if (self._cal is not None and imu is self.cur and imu.last) else imu.read()   # a running calibration reads it on its worker
-                    st = "OK" if r["ok"] else "NO DATA"
-                    if r.get("faults"):
-                        st += ": " + ", ".join(f.replace("IMU_REF_FRAME_", "ref frame ").lower() for f in r["faults"])
-                    if r.get("dropped"):
-                        st += " (packets dropped)"
-                    if imu.kind == "vn100_serial":
-                        st += ", %.0f Hz" % r.get("rate_hz", 0.0)
-                    vals = list(self.tree.item(str(k), "values")); vals[2] = st
-                    self.tree.item(str(k), values=vals)
-                if self.cur is not None:
-                    self._show(self.cur.last or self.cur.read())
+            if self.winfo_ismapped() and self.cur is not None:
+                imu = self.cur
+                r = imu.last if (self._cal is not None and imu.last) else imu.read()   # a running calibration reads it on its worker
+                self.lbl_status.configure(text=self._status_line(imu, r), foreground=OK if r.get("ok") else BAD)
+                self._show(r)
         except Exception:
             pass
         finally:
@@ -576,12 +611,16 @@ class SensorsPage(ttk.Frame):
             if not quiet:
                 self.app.log("sensors: no IMU selected")
             return
+        self._run_on(self.cur, fn, what, quiet)
+
+    def _run_on(self, imu, fn, what, quiet=False):
         if self._busy:
-            if not quiet:
+            if quiet and imu in self.imus:                              # a quiet read waits its turn rather than being dropped
+                self.after(300, lambda: self._run_on(imu, fn, what, quiet))
+            elif not quiet:
                 self.app.log("sensors: busy (%s)" % self._busy)
             return
         self._busy = what; self.lbl_busy.configure(text=what + " ...")
-        imu = self.cur
         def work():
             try:
                 text = fn(imu)
@@ -593,7 +632,9 @@ class SensorsPage(ttk.Frame):
     def _done(self, text, err, what="", quiet=False):
         self._busy = False; self.lbl_busy.configure(text="")
         if err:
-            self.app.log("sensors: " + err); self._put("ERROR " + err); self._action(False, err)
+            self.app.log("sensors: " + err); self._put("ERROR " + err)
+            if not quiet:
+                self._action(False, err)
         elif text:
             self._put(text)
             if not quiet:
@@ -610,12 +651,8 @@ class SensorsPage(ttk.Frame):
         ident = imu.identity() if getattr(imu, "kind", "") != "vn100_serial" else {"serial": imu.serial, "firmware": imu.firmware}
         if ident.get("serial"):
             imu.serial_no = ident["serial"]                     # the key of this IMU's calibration record
-        def put():
-            for k, x in enumerate(self.imus):
-                if x is imu:
-                    vals = list(self.tree.item(str(k), "values")); vals[3] = str(ident.get("serial") or "-"); vals[4] = str(ident.get("firmware") or "-")
-                    self.tree.item(str(k), values=vals)
-        self.app.ui_call(put)
+        if ident.get("firmware"):
+            imu.firmware_no = ident["firmware"]
         if imu is self.cur:
             return self._do_read(imu)
         return None
@@ -623,6 +660,8 @@ class SensorsPage(ttk.Frame):
     def _do_read(self, imu):
         rf = imu.read_ref_frame(); gain, bias = imu.read_gyro_cal()
         def put():
+            if imu is not self.cur:                                        # the tab changed meanwhile: this belongs to another IMU
+                return
             if S.is_rotation(rf):
                 self._show_stored_mount(rf)
                 self.cal_state["accel"] = any(abs(rf[i][j] - (1.0 if i == j else 0.0)) > 1e-6 for i in range(3) for j in range(3)) or self.cal_state.get("accel") or False
@@ -674,7 +713,7 @@ class SensorsPage(ttk.Frame):
         return sign
 
     def _wizard_open(self, kind):
-        """A calibration starts: the other Calibrate buttons wait; the card shows its bar (gyro, level) or the live view turns into
+        """A calibration starts: the other Calibrate buttons wait; the card shows its bar (gyro, zero) or the live view turns into
         the six positions with the bars above it (accel)."""
         self._wiz_view = {"kind": kind}
         for b in self.cal_buttons.values():
@@ -695,7 +734,7 @@ class SensorsPage(ttk.Frame):
         self.segbar.pack_forget(); self.banner.pack_forget(); self.banner2.pack_forget()
         for key, cp in self.cardp.items():
             cp["frame"].pack_forget(); cp["msg"].pack_forget(); cp["msg"].configure(text="")
-            self.cal_buttons[key].configure(text="Calibrate", command={"gyro": self._start_gyro, "accel": self._start_accel, "level": self._start_level}[key])
+            self.cal_buttons[key].configure(text="Set zero" if key == "zero" else "Calibrate", command={"gyro": self._start_gyro, "accel": self._start_accel, "zero": self._start_zero}[key])
             self.cal_buttons[key].state(["!disabled"])
         self._wiz_view = {}
         if self.cur is not None:
@@ -757,6 +796,35 @@ class SensorsPage(ttk.Frame):
         self._wiz_view.update({"captured": [], "detected": None, "next": SIDE_ORDER[0], "hold": 0.0})
         self._draw_segments(6, [0.0] * 6, [DONE_COLOR] * 6); self._draw_sides(self._wiz_view, r)
         self._cal_loop(imu, machine, self._accel_state, self._accel_done, kind="accel")
+        self._sim_drive(imu, machine)
+
+    @staticmethod
+    def _sim_backend(imu):
+        """What holds a simulated IMU's pose: the standalone simulated IMU itself, or the simulator backend behind a simulated board."""
+        if getattr(imu, "kind", "") == "vn100_sim":
+            return imu
+        b = getattr(getattr(imu, "m", None), "b", None)
+        return b if getattr(b, "imu", False) else None
+
+    def _sim_drive(self, imu, machine):
+        """With the simulator the calibration pretends the robot IMU is being handled: a thread turns the simulated body onto each side
+        the accelerometer calibration still needs, waits for the capture, and lays it flat again at the end."""
+        b = self._sim_backend(imu)
+        if b is None or self._cal is None:
+            return
+        stop = self._cal["stop"]
+        self.app.log("sensors: simulator: turning the IMU onto its six sides")
+        def work():
+            for name, _, _ in S.SIX_SIDES:
+                if stop.is_set():
+                    return
+                b.imu_pose = list(S.SIDE_POSES[name]); t0 = time.monotonic()
+                while not stop.is_set() and name not in machine.captured and time.monotonic() - t0 < 10.0:
+                    time.sleep(0.05)
+                time.sleep(0.4)
+            if not stop.is_set():
+                b.imu_pose = [0.0, 0.0, 0.0]
+        threading.Thread(target=work, daemon=True).start()
 
     def _accel_state(self, st, r):
         if self._cal is None:
@@ -822,16 +890,14 @@ class SensorsPage(ttk.Frame):
     def _still_state(self, st, r):
         if self._cal is None:
             return
-        cp = self.cardp[self._cal["kind"]]; level = self._cal["kind"] == "level"
+        cp = self.cardp[self._cal["kind"]]; zero = self._cal["kind"] == "zero"
         cp["bar"].configure(value=st.get("frac", 0.0))
         if st.get("moved"):
-            cp["msg"].configure(text="It moved - keep the robot IMU still; starting over", fg=HOLD_COLOR)
-        elif st.get("tilted"):
-            cp["msg"].configure(text="Hold the robot IMU level (roll %+.1f, pitch %+.1f)" % tuple(r.get("rpy", (0, 0, 0))[:2]), fg=HOLD_COLOR)
+            cp["msg"].configure(text="It moved - hold the robot IMU still; starting over", fg=HOLD_COLOR)
         elif st.get("still"):
-            cp["msg"].configure(text="Hold the robot IMU level and still ..." if level else "Keep the robot IMU still ...", fg=T.TEXT)
+            cp["msg"].configure(text="Hold the robot IMU still in its zero pose ..." if zero else "Keep the robot IMU still ...", fg=T.TEXT)
         else:
-            cp["msg"].configure(text="Hold the robot IMU level" if level else "Keep the robot IMU still", fg=HOLD_COLOR)
+            cp["msg"].configure(text="Hold the robot IMU still in the pose that is to read zero" if zero else "Keep the robot IMU still", fg=HOLD_COLOR)
 
     def _gyro_done(self, machine):
         if self._cal is None:
@@ -854,37 +920,45 @@ class SensorsPage(ttk.Frame):
             return "gyroscope calibrated: bias %s rad/s stored in the IMU" % " ".join("%+.5f" % v for v in bias)
         self._busy = False; self._run(fn, "Gyroscope calibration")
 
-    # ---- level horizon: hold level, then the trim is stored
-    def _start_level(self):
+    # ---- zero attitude: hold still in the pose that is to read zero; the attitude is folded into the reference frame (a tare)
+    def _start_zero(self):
         if not self._can_start():
             return
-        imu = self.cur; r = imu.last or imu.read(); sign = self._gravity_sign(imu, r)
-        self._wizard_open("level")
-        self._busy = "level horizon calibration"
-        self.cardp["level"]["msg"].configure(text="Hold the robot IMU level", fg=T.TEXT)
-        machine = S.StillCapture(1.5, level=True, sign=sign)
-        self._cal_loop(imu, machine, self._still_state, self._level_done, feed=lambda m, t, r: m.feed(t, r.get("accel", [0, 0, 0]), r.get("gyro", [0, 0, 0]), r.get("rpy", (0, 0, 0))), kind="level")
+        imu = self.cur
+        self._wizard_open("zero")
+        self._busy = "zero attitude"
+        self.cardp["zero"]["msg"].configure(text="Hold the robot IMU still in the pose that is to read zero", fg=T.TEXT)
+        machine = S.StillCapture(1.5)
+        self._cal_loop(imu, machine, self._still_state, self._zero_done, feed=lambda m, t, r: m.feed(t, r.get("accel", [0, 0, 0]), r.get("gyro", [0, 0, 0]), r.get("rpy", (0, 0, 0))), kind="zero")
 
-    def _level_done(self, machine):
+    def _zero_done(self, machine):
         if self._cal is None:
             return
         self._cal = None
-        g, _, _ = machine.result(); before = S._rpy_from_gravity(g)
-        self.cardp["level"]["msg"].configure(text="Storing the level trim in the IMU ...", fg=T.TEXT)
+        before = machine.mean_rpy()
+        self.cardp["zero"]["msg"].configure(text="Storing the zero in the IMU ...", fg=T.TEXT)
         def fn(imu):
-            trim = S.level_trim(g); cur = imu.read_ref_frame(); new = S._mul(trim, cur)
-            ok = imu.write_ref_frame(new); time.sleep(0.3)
-            if not ok:
-                self.app.ui_call(self._wizard_close)
-                raise RuntimeError("the level trim was sent but the firmware gave no confirmation")
-            aft = [imu.read() for _ in range(10)]
-            after = S._rpy_from_gravity([machine.sign * sum(s["accel"][i] for s in aft) / max(1, len(aft)) for i in range(3)])
-            self.app.log("sensors: level horizon calibrated: roll %+.2f pitch %+.2f before, %+.2f %+.2f after; stored in the IMU%s" % (
-                before[0], before[1], after[0], after[1], "" if ok else " (no confirmation)"))
+            if hasattr(imu, "tare"):                                   # a VN-100 on USB zeroes itself ($VNTAR) and reports the frame it made
+                new = imu.tare()
+            else:                                                      # a board-hosted IMU: the attitude composed onto the stored frame
+                cur = imu.read_ref_frame(); new = S.zero_attitude(before, cur)
+                if not S.is_rotation(new):
+                    raise RuntimeError("the zero did not compose to a rotation (the stored frame is invalid: write the orientation first)")
+                ok = imu.write_ref_frame(new); time.sleep(0.3)
+                if not ok:
+                    self.app.ui_call(self._wizard_close)
+                    raise RuntimeError("the zero was sent but the firmware gave no confirmation")
+            t0 = time.monotonic()                                      # the stream resumes before the "after" is read (a VN-100 is silent after a write)
+            while time.monotonic() - t0 < 4.0 and not imu.read().get("ok"):
+                time.sleep(0.1)
+            time.sleep(0.3)
+            after = S.mean_rpy([imu.read()["rpy"] for _ in range(10) if not time.sleep(0.03)])
+            self.app.log("sensors: zero attitude: roll %+.2f pitch %+.2f yaw %+.2f before, %+.2f %+.2f %+.2f after; stored in the IMU" % (tuple(before) + tuple(after)))
             def put():
-                self._mark("level", {"before": [round(before[0], 3), round(before[1], 3)], "after": [round(after[0], 3), round(after[1], 3)]})
+                self._show_stored_mount(new)
+                self._mark("zero", {"before": [round(v, 3) for v in before], "after": [round(v, 3) for v in after]})
                 self._wizard_close()
             self.app.ui_call(put)
-            return "level horizon calibrated: roll %+.2f pitch %+.2f before, %+.2f %+.2f after\n" % (before[0], before[1], after[0], after[1]) + \
-                self._fmt_matrix(trim, "Level trim") + "\n\n" + self._fmt_matrix(new, "New reference frame written to the IMU")
-        self._busy = False; self._run(fn, "Level horizon")
+            return "zero attitude set: roll %+.2f pitch %+.2f yaw %+.2f now read %+.2f %+.2f %+.2f\n" % (tuple(before) + tuple(after)) + \
+                self._fmt_matrix(new, "New reference frame written to the IMU")
+        self._busy = False; self._run(fn, "Zero attitude")

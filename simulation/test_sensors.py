@@ -119,6 +119,26 @@ def test_still_capture_restarts_when_moved_and_can_demand_level():
     st = lv.feed(0.2, [0, 0, -S.G], (0, 0, 0), rpy=(0.5, -0.3, 0.0)); assert not st["tilted"] and lv.result()[0][2] > 0    # the sign makes it gravity
 
 
+def test_zero_attitude_makes_the_pose_read_zero():
+    m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
+    try:
+        time.sleep(0.3)
+        imu = S.find_imus([{"master": m, "cfg": None, "node": 1}])[0]
+        m.b.imu_pose = [10.0, -20.0, 170.0]; time.sleep(0.1)
+        rpys = [imu.read()["rpy"] for _ in range(20)]
+        mean = S.mean_rpy(rpys); assert abs(mean[2]) > 90                                            # the sim's true yaw-90 mounting adds to the pose yaw
+        new = S.zero_attitude(mean, imu.read_ref_frame())
+        assert S.is_rotation(new) and imu.write_ref_frame(new); time.sleep(0.1)
+        after = S.mean_rpy([imu.read()["rpy"] for _ in range(20)])
+        assert all(abs(v) < 0.5 for v in after), after                                                 # this pose now reads 0, 0, 0
+        m.b.imu_pose = [10.0, -20.0, 180.0]; time.sleep(0.1)
+        after = S.mean_rpy([imu.read()["rpy"] for _ in range(20)]); assert abs(after[2] - 10.0) < 0.5    # and a 10 degree turn reads 10
+    finally:
+        m.stop()
+    # the quaternion mean does not fold across +-180
+    assert abs(abs(S.mean_rpy([(0, 0, 179.0), (0, 0, -179.0)])[2]) - 180.0) < 0.01
+
+
 def _avg(imu, n=15):
     acc = [0.0, 0.0, 0.0]; gy = [0.0, 0.0, 0.0]; r = None
     for _ in range(n):

@@ -91,8 +91,9 @@ class FloatingWindow(tk.Frame):
         self.place(x=x, y=y, width=w, height=h)
 
     def default_rect(self):
-        """How a window opens (0.8.60): filling the frame above the status strip, up and to the left, so the Test page's Progress list
-        and the status panel's E-STOP are both in view. The centered three-quarter size is the alternative the Fit button toggles to."""
+        """How a window opens: filling the frame's height, up and to the left of the status panel (0.8.63; 0.8.60 filled the width above
+        the panel's strip instead), so the Test page's Progress list, the Sensors page's live view and the status panel's E-STOP are all in
+        view. The centered three-quarter size is the alternative the Fit button toggles to."""
         return W.clamp_rect(W.fit_rect(self._fit_bounds()), self._bounds(), MIN_W, MIN_H)
 
     def compact_rect(self):
@@ -324,9 +325,12 @@ class LaunchOverlay:
         return (0, L.BAR_H, w, h)                    # a window can be moved and resized anywhere in the frame (the status panel is drawn over it)
 
     def _fit_bounds(self):
-        """Where the default size and Fit put a window: above the strip at the bottom, so the status panel is clear of it."""
+        """Where the default size and Fit put a window (0.8.63): the full height of the frame, and the width up to the status panel's
+        column at the right, so the E-STOP and the cycle counts are clear of it and the window has the height a page needs (the Sensors
+        page's live view, the Test page's Progress list). Before 0.8.63 it was the full width above the panel's strip, which gave up the
+        height instead."""
         x0, y0, x1, y1 = self._bounds()
-        return (x0, y0, x1, max(y0 + 300, y1 - L.BOTTOM_H))
+        return (x0, y0, max(x0 + 600, x1 - L.STATUS_W - 2 * L.STATUS_MARGIN), y1)
 
     def _stack(self):
         """The windows that are shown sit above the backdrop; the ones that are not sit below it (still laid out, so their widgets

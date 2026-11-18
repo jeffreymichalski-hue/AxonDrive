@@ -26,6 +26,7 @@ KINDS = {
     "vn100": {"label": "VectorNav VN100", "detect": ("imu__quaternion_w__x", "imu__delta_vel_x__mps"), "bus": "UART"},
     "spi_imu": {"label": "SPI IMU (BMI330 / ASM330LHHX)", "detect": ("imu__accel_x__mps2", "imu__gyro_x__radps"), "bus": "SPI"},
     "vn100_serial": {"label": "VectorNav VN-100 (serial / USB)", "detect": (), "bus": "serial"},
+    "vn100_sim": {"label": "VectorNav VN100 (simulated)", "detect": (), "bus": "simulator"},
 }
 
 # firmware enumerations (vn100.cpp): correct here if the board's header says otherwise
@@ -206,7 +207,7 @@ class StillCapture:
                 moved = True; self.restarts += 1
             self.held = []
         else:
-            self.held.append((t, [self.sign * v for v in accel], list(gyro)))
+            self.held.append((t, [self.sign * v for v in accel], list(gyro), tuple(rpy)))
         frac = min(1.0, (t - self.held[0][0]) / self.seconds) if self.held else 0.0
         self.state = {"frac": frac, "moved": moved, "still": still, "tilted": tilted, "done": frac >= 1.0}
         return self.state
@@ -214,6 +215,31 @@ class StillCapture:
     def result(self):
         n = max(1, len(self.held))
         return ([sum(h[1][i] for h in self.held) / n for i in range(3)], [sum(h[2][i] for h in self.held) / n for i in range(3)], [h[2] for h in self.held])
+
+    def mean_rpy(self):
+        """The mean attitude held (roll, pitch, yaw in degrees), averaged as quaternions so a yaw near +-180 does not fold."""
+        return mean_rpy([h[3] for h in self.held])
+
+
+def mean_rpy(rpys):
+    if not rpys:
+        return (0.0, 0.0, 0.0)
+    acc = [0.0, 0.0, 0.0, 0.0]; first = None
+    for rpy in rpys:
+        q = rpy_to_quat(*rpy)
+        if first is None:
+            first = q
+        if sum(a * b for a, b in zip(q, first)) < 0:                     # q and -q are the same rotation: keep them on one side
+            q = tuple(-v for v in q)
+        acc = [a + b for a, b in zip(acc, q)]
+    n = math.sqrt(sum(v * v for v in acc)) or 1.0
+    return quat_to_rpy(*[v / n for v in acc])
+
+
+def zero_attitude(rpy_now, stored):
+    """The reference frame that makes the attitude read now (roll, pitch, yaw) the zero: the attitude's rotation composed onto the
+    stored frame (what VectorNav's Tare does). After it, the IMU reads 0, 0, 0 in this pose."""
+    return _mul(rpy_to_matrix(*rpy_now), stored)
 
 
 # ----------------------------------------------------------------------------------------------------------------------- math
@@ -479,6 +505,66 @@ class Imu:
             except Exception:
                 out[key] = None
         return out
+
+
+class SimImu:
+    """A simulated VN100 with nothing behind it: the same model as the simulator's board-hosted one (really mounted yawed 90 degrees
+    with a 1.5 degree roll error, a gyro bias the stored calibration does not know, a little noise), so the Sensors page has an IMU to
+    show and calibrate the moment it opens with --sim, no robot selected. The page tilts it through imu_pose (roll, pitch, yaw in
+    degrees); the calibrations store into its own non-volatile copy (ref_frame, gyro gain and bias)."""
+    kind = "vn100_sim"
+    imu = True                                                   # as the simulator backend's flag: the page's placement buttons apply
+
+    def __init__(self):
+        import random
+        self._random = random
+        self.host = "simulator"
+        self.serial_no = 100426; self.firmware_no = "sim 1.0"
+        self.imu_pose = [0.0, 0.0, 0.0]
+        self.imu_true_mount = _mul(MOUNT_ORIENTATIONS["ROTATION_YAW_90"], _rot("x", 1.5))
+        self.imu_true_bias = (0.012, -0.008, 0.004)
+        self.imu_noise = 0.02
+        self.ref_frame = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        self.gyro_gain = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; self.gyro_bias = [0.0, 0.0, 0.0]
+        self.writes = 0
+        self.last = {}
+
+    def read(self) -> Dict:
+        r, p, y = self.imu_pose
+        Rpose = rpy_to_matrix(r, p, y)
+        g_body = apply(transpose(Rpose), (0.0, 0.0, G))
+        g_sens = apply(transpose(self.imu_true_mount), g_body)
+        g_out = [v + self._random.gauss(0.0, self.imu_noise) for v in apply(self.ref_frame, g_sens)]
+        Rrep = _mul(_mul(Rpose, self.imu_true_mount), transpose(self.ref_frame))
+        q = matrix_to_quat(Rrep)
+        raw = [self.imu_true_bias[i] + self._random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
+        gy = apply(self.gyro_gain, [raw[i] - self.gyro_bias[i] for i in range(3)])
+        out = {"kind": self.kind, "host": self.host, "ok": True, "accel": g_out, "gyro": gy, "quat": list(q), "rpy": quat_to_rpy(*q), "config": 1,
+               "faults": [], "packets": (0, 0, 0), "no_data": False, "dropped": False}
+        self.last = out
+        return out
+
+    def read_ref_frame(self):
+        return [row[:] for row in self.ref_frame]
+
+    def write_ref_frame(self, matrix) -> bool:
+        if not is_rotation(matrix):
+            raise ValueError("not a rotation matrix")
+        self.ref_frame = [[float(v) for v in row] for row in matrix]; self.writes += 1
+        return True
+
+    def verify_ref_frame(self) -> bool:
+        return True
+
+    def read_gyro_cal(self):
+        return [row[:] for row in self.gyro_gain], list(self.gyro_bias)
+
+    def write_gyro_cal(self, gain, bias) -> bool:
+        self.gyro_gain = [[float(v) for v in row] for row in gain]; self.gyro_bias = [float(v) for v in bias]; self.writes += 1
+        return True
+
+    def identity(self) -> Dict:
+        return {"serial": self.serial_no, "firmware": self.firmware_no}
 
 
 def _rpy_from_gravity(accel):

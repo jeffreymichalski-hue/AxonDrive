@@ -397,16 +397,16 @@ def test_overlay_pages_windows_and_stacking():
     assert ov._bounds() == (0, LS.L.BAR_H, 1400, 1000)                # a window can be moved and resized anywhere in the frame
     fx0, fy0, fx1, fy1 = ov._fit_bounds()
     sx0, sy0, sx1, sy1 = LS.L.status_layout(1400, 1000)["panel"]
-    assert (fx0, fy0, fx1) == (0, LS.L.BAR_H, 1400) and fy1 <= sy0 - LS.L.STATUS_MARGIN + 1    # the default size and Fit end above the panel's strip
+    assert (fx0, fy0, fy1) == (0, LS.L.BAR_H, 1000) and fx1 <= sx0 - LS.L.STATUS_MARGIN + 1    # the default size and Fit: full height, left of the panel (0.8.63)
     ov.window.fit(); x, y, wd, ht = ov.window.rect
-    assert ov.window.mode == "fit" and y + ht <= fy1 and wd > 1300                              # Fit leaves the panel clear
+    assert ov.window.mode == "fit" and x + wd <= fx1 and ht > 850 and wd < sx0                  # Fit leaves the panel clear and takes the height
     ov.window._start("s", Ev(x_root=0, y_root=0)); ov.window._motion(Ev(x_root=0, y_root=5000))  # by hand the window grows to the frame bottom ...
     x, y, wd, ht = ov.window.rect
     assert y + ht == 1000 and ov.window.mode == "custom"
     ov.window._motion(Ev(x_root=0, y_root=-5000))                                                # ... and shrinks back to its minimum height
     assert ov.window.rect[3] == LS.MIN_H
-    ov.window._start("e", Ev(x_root=0, y_root=0)); ov.window._motion(Ev(x_root=-300, y_root=0))    # the sides resize too
-    assert ov.window.rect[2] < wd
+    ov.window._start("e", Ev(x_root=0, y_root=0)); ov.window._motion(Ev(x_root=300, y_root=0))     # the sides resize too (wider, over the panel's column, by hand)
+    assert ov.window.rect[2] > wd
     ov.window._end(); ov.window.apply_default()
     app.cycle_text = "cycles 99   wkc miss 0   cycle 200 us"; before = ov._snap
     ov._poll()                                                       # a window is open and the numbers moved: the panel is redrawn
@@ -1201,22 +1201,32 @@ def test_sensors_page_lists_the_simulated_vn100():
         m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
         try:
             time.sleep(0.2)
-            app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
             page = app.page_widgets[CP.PAGE["sensors"]]
-            page.refresh()
-            assert len(page.imus) == 1 and page.cur is page.imus[0] and page.cur.kind == "vn100"
-            assert page.tree.items["0"]["values"][:2] == ("VectorNav VN100", "EtherCAT, node 1 (UART)")        # the table: name and interface
+            from src import vn100_serial as V
+            old_ports = V.list_ports; V.list_ports = lambda *a, **k: ["/dev/ttyUSB0"]                         # a real sensor on USB is left alone with --sim
+            try:
+                page.refresh()
+                assert not page._auto_tried                                                                      # no USB scan scheduled
+            finally:
+                V.list_ports = old_ports
+            # with --sim a simulated IMU is there before anything is selected: the page works the moment it opens
+            assert len(page.imus) == 1 and page.cur is page.sim_imu and page.cur.kind == "vn100_sim"
+            tabs = [c for c in page.tabs.calls if c[0] == "add"]
+            assert tabs and tabs[-1][2]["text"] == "Simulated VN100  -  simulator"
             assert _drain(app, 3.0, lambda: page._stored is not None)                                            # identity read, then the stored calibration
-            assert page._stored == (0, 0, 0) and "No rotation" in page.lbl_mount.opts["text"] and page.tree.items["0"]["values"][3] == "100425"
-            assert page._rec_key() == "serial:100425"
+            assert page._stored == (0, 0, 0) and "No rotation" in page.lbl_mount.opts["text"] and page.cur.serial_no == 100426
+            assert page._rec_key() == "serial:100426"
+            page._tick(); assert "serial 100426" in page.lbl_status.opts["text"] and "status OK" in page.lbl_status.opts["text"]
+            sim = page.sim_imu
+            assert list(page.tiles) == ["pitch", "roll", "yaw"]                                                 # pitch before roll
             r = page.cur.read(); page._show(r)
             assert "streaming" in page.lbl_health.opts["text"] and page.tiles["roll"].opts["text"].endswith("\u00b0")     # the ROLL / PITCH / YAW tiles
             assert page.badges["accel"].opts["text"] == "Uncalibrated" and page.badges["gyro"].opts["text"] == "Uncalibrated"   # identity frame, zero bias
             assert page.radios["gyro"].called("create_oval")[-1][2].get("fill") == ""                           # the empty circle
             assert page.box.called("create_polygon") and page.box.called("create_line")                          # the box with its arrows
             assert page.simrow.calls and page.simrow.calls[-1][0] == "pack"                                      # the simulated placement row shows for a simulated IMU
-            page.v_sim_roll.set(15.0); page._sim_tilt(); assert m.b.imu_pose == [15.0, 0.0, 0.0]
-            page._sim_place((0, 90, 0)); assert m.b.imu_pose == [0, 90, 0]; page._sim_place((0, 0, 0))
+            page.v_sim_roll.set(15.0); page._sim_tilt(); assert sim.imu_pose == [15.0, 0.0, 0.0]
+            page._sim_place((0, 90, 0)); assert sim.imu_pose == [0, 90, 0]; page._sim_place((0, 0, 0))
             # the mount orientation from the three drop-downs, compiled as QGroundControl names it
             page.v_roll.set("180"); page.v_yaw.set("90"); page._compile_mount()
             assert page.v_mount.get() == "ROTATION_ROLL_180_YAW_90" and page.lbl_mount.opts["text"].startswith("Roll 180\u00b0, Yaw 90\u00b0")
@@ -1233,33 +1243,46 @@ def test_sensors_page_lists_the_simulated_vn100():
             page._start_accel(); assert page._cal is not None and page._cal["kind"] == "accel"
             assert page.segbar.called("pack") and page.banner.opts["text"] == "Ready to calibrate"            # the six bars above the live view
             assert page.cal_buttons["accel"].opts["text"] == "Cancel"
-            for name in ("level", "upside down", "nose down", "right side", "left side", "nose up"):                # any order
-                page._sim_place(S.SIDE_POSES[name])
-                assert _drain(app, 6.0, lambda: name in page._wiz_view.get("captured", [])), (name, page._wiz_view)
+            # the simulator pretends the IMU is being turned onto each side: the captures arrive by themselves, in the listed order
+            assert _drain(app, 8.0, lambda: "nose up" in page._wiz_view.get("captured", [])), page._wiz_view
+            assert page._wiz_view["captured"][:2] == ["level", "nose up"]
             texts = [c[2].get("text") for c in page.box.called("create_text")]
             assert "Done" in texts and ("Suggested" in texts or "Waiting" in texts)                               # the six positions in the live view
-            assert _drain(app, 6.0, lambda: page._cal is None and page.records.get("serial:100425", {}).get("accel"))   # stored by itself, dated
-            R = S.unflat([m.b.imu_nvm[n] for n in S.REF_FRAME])
-            assert max(abs(R[i][j] - m.b.imu_true_mount[i][j]) for i in range(3) for j in range(3)) < 0.02        # the true mounting (yaw 90, 1.5 deg roll) is stored
+            assert _drain(app, 25.0, lambda: page._cal is None and page.records.get("serial:100426", {}).get("accel"))   # all six, stored by itself, dated
+            assert _drain(app, 3.0, lambda: sim.imu_pose == [0.0, 0.0, 0.0])                                      # laid flat again
+            R = sim.read_ref_frame()
+            assert max(abs(R[i][j] - sim.imu_true_mount[i][j]) for i in range(3) for j in range(3)) < 0.02         # the true mounting (yaw 90, 1.5 deg roll) is stored
             assert page.lbl_when["accel"].opts["text"].startswith("Calibrated 20") and page.cal_buttons["accel"].opts["text"] == "Calibrate"
             assert os.path.exists(GSn.records_path())
             # the gyroscope calibration runs in its card: keep still five seconds, then the bias is stored and dated
             page._start_gyro(); assert page._cal is not None and page.cardp["gyro"]["msg"].opts["text"].startswith("Keep the robot IMU still")
             assert page.cardp["gyro"]["frame"].calls[-1][0] == "pack" and page.cal_buttons["gyro"].opts["text"] == "Cancel"
-            assert _drain(app, 9.0, lambda: page.records.get("serial:100425", {}).get("gyro")), page.cardp["gyro"]["msg"].opts["text"]
+            assert _drain(app, 9.0, lambda: page.records.get("serial:100426", {}).get("gyro")), page.cardp["gyro"]["msg"].opts["text"]
             assert _drain(app, 2.0, lambda: page._cal is None and page.cal_buttons["gyro"].opts["text"] == "Calibrate")
-            assert abs(m.b.imu_nvm["imu__gyro_cal__bias_x"] - 0.012) < 0.003
+            assert abs(sim.gyro_bias[0] - 0.012) < 0.003
             page._show(page.cur.read()); assert page.badges["gyro"].opts["text"] == "Calibrated" and page.lbl_when["gyro"].opts["text"].startswith("Calibrated 20")
             assert page.radios["gyro"].called("create_oval")[-1][2].get("fill") == "#2b8a3e"                     # the filled circle
             assert page.cardp["gyro"]["frame"].calls[-1][0] == "pack_forget"                                     # the bar went away, the date stays
-            # the level horizon: hold level and still, the small tilt that is left is trimmed and stored
-            page._sim_place((0, 90, 0)); time.sleep(0.1)
-            page._start_level(); assert page._cal is not None
-            assert _drain(app, 2.0, lambda: "level" in page.cardp["level"]["msg"].opts["text"].lower())
-            page._sim_place((0, 0, 0))
-            assert _drain(app, 6.0, lambda: page.records.get("serial:100425", {}).get("level")), page.cardp["level"]["msg"].opts["text"]
+            # zero attitude: hold still in any pose, that pose then reads 0 / 0 / 0 (a tare: the attitude folded into the reference frame)
+            page._sim_place((10, -20, 30)); time.sleep(0.15)
+            r = page.cur.read(); assert abs(r["rpy"][2] - 30) < 1.0 and abs(r["rpy"][0] - 10) < 1.0                # calibrated: the pose reads as set
+            page._start_zero(); assert page._cal is not None and page.cal_buttons["zero"].opts["text"] == "Cancel"
+            assert _drain(app, 6.0, lambda: page.records.get("serial:100426", {}).get("zero")), page.cardp["zero"]["msg"].opts["text"]
             assert _drain(app, 2.0, lambda: page._cal is None)
-            page._show(page.cur.read()); assert page.badges["level"].opts["text"] == "Calibrated"
+            time.sleep(0.15); r = page.cur.read(); assert all(abs(v) < 0.5 for v in r["rpy"]), r["rpy"]           # this pose is the zero now
+            page._show(r); assert page.badges["zero"].opts["text"] == "Calibrated" and page.lbl_action.opts["text"].startswith("\u2713 Zero attitude")
+            assert page.cal_buttons["zero"].opts["text"] == "Set zero"
+            # the simulated motors selected: the board's IMU is a second tab, chosen by its tab, with its own serial and calibration
+            app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
+            page._tick()                                                                                         # the tick sees the new motors and rescans
+            assert len(page.imus) == 2 and page.cur is page.sim_imu and page.imus[1].kind == "vn100"
+            assert [c for c in page.tabs.calls if c[0] == "add"][-1][2]["text"] == "VectorNav VN100  -  EtherCAT, node 1 (UART)"
+            assert _drain(app, 4.0, lambda: not page._busy)                                                   # (the stub never fires after(): the queued read must not be needed)
+            page._pick(index=1); assert page.cur is page.imus[1] and page.badges["gyro"].opts["text"] == "Unknown"
+            assert _drain(app, 6.0, lambda: getattr(page.cur, "serial_no", None) == 100425 and page._stored == (0, 0, 0))
+            page._tick(); assert "serial 100425" in page.lbl_status.opts["text"]
+            page._pick(index=0); assert page.cur is page.sim_imu
+            page._show(page.cur.read()); assert page.badges["gyro"].opts["text"] == "Calibrated"                # its own record
             # the simulator window draws the IMU under the motors (the same box), from the same simulated IMU
             app.sim_views = []; app.sim_win = None
             app._open_sim_window(); app._sim_sync_views()
@@ -1282,8 +1305,9 @@ def test_sensors_page_lists_the_simulated_vn100():
             except RuntimeError:
                 pass
             m.disable()
-            app.motors = []; page.refresh(); assert page.imus == [] and page.cur is None and "No IMU" in page.lbl_none.opts["text"]
-            assert page.badges["gyro"].opts["text"] == "No IMU"
+            app.motors = []; page.refresh(); assert page.imus == [page.sim_imu] and page.cur is page.sim_imu     # the board's tab goes, the simulated IMU stays
+            app.simulate = False; page.refresh(); assert page.imus == [] and page.cur is None and "No IMU" in page.lbl_none.opts["text"]
+            assert page.badges["gyro"].opts["text"] == "No IMU" and page.lbl_status.opts["text"] == ""
             # a serial VN-100 (a fake one speaking the protocol) joins the list through the page's row
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             from test_vn100_serial import FakeVN100
@@ -1291,7 +1315,7 @@ def test_sensors_page_lists_the_simulated_vn100():
             ser = V.SerialVN100("/dev/fake0", 115200, transport=FakeVN100()); time.sleep(0.3)
             page.serial_imus.append(ser); page.refresh()
             assert len(page.imus) == 1 and page.cur is ser and page.imus[0].kind == "vn100_serial"
-            assert page.tree.items["0"]["values"][:2] == ("VectorNav VN-100", "USB /dev/fake0 @ 115200")
+            assert [c for c in page.tabs.calls if c[0] == "add"][-1][2]["text"] == "VectorNav VN-100  -  USB /dev/fake0 @ 115200"
             r = page.cur.read(); page._show(r); assert "streaming" in page.lbl_health.opts["text"]
             assert "VN-100 on fake0" == ser.host
             page._serial_disconnect(); assert page.serial_imus == [] and page.imus == []
