@@ -91,29 +91,42 @@ class FloatingWindow(tk.Frame):
         self.place(x=x, y=y, width=w, height=h)
 
     def default_rect(self):
+        """How a window opens (0.8.60): filling the frame above the status strip, up and to the left, so the Test page's Progress list
+        and the status panel's E-STOP are both in view. The centered three-quarter size is the alternative the Fit button toggles to."""
+        return W.clamp_rect(W.fit_rect(self._fit_bounds()), self._bounds(), MIN_W, MIN_H)
+
+    def compact_rect(self):
         b = self._fit_bounds()
         return W.clamp_rect(W.centered_rect(b, 0.75), self._bounds(), MIN_W, MIN_H)
 
     def apply_default(self):
-        """Three quarters of the frame, centered (how a window opens)."""
+        """Fill the frame above the status strip (how a window opens)."""
         self.mode = "default"
         self.apply(self.default_rect())
 
     def fit(self):
-        """Fill the frame."""
+        """Fill the frame (the same rectangle as the default since 0.8.60; kept for the callers that ask for it by name)."""
         self.mode = "fit"
         self.apply(W.clamp_rect(W.fit_rect(self._fit_bounds()), self._bounds(), MIN_W, MIN_H))
 
+    def compact(self):
+        """Three quarters of the frame, centered."""
+        self.mode = "compact"
+        self.apply(self.compact_rect())
+
     def toggle_fit(self):
-        """The Fit button and a double-click on the title bar: fill the frame, or go back to the default size."""
-        self.apply_default() if self.mode == "fit" else self.fit()
+        """The Fit button and a double-click on the title bar: the centered three-quarter size, or back to filling the frame."""
+        self.compact() if self.mode in ("default", "fit") else self.fit()
 
     def refit(self):
-        """The frame changed size: a default window stays 3/4 and centered, a fitted one fills it, a moved or resized one stays inside."""
+        """The frame changed size: a default or fitted window keeps filling it, a compact one stays 3/4 and centered, a moved or resized
+        one stays inside."""
         if self.mode == "default":
             self.apply_default()
         elif self.mode == "fit":
             self.fit()
+        elif self.mode == "compact":
+            self.compact()
         else:
             self.apply(W.clamp_rect(self.rect, self._bounds(), MIN_W, MIN_H))
 

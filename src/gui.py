@@ -343,12 +343,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.split.add(logf, minsize=160, stretch="always")
         bar = ttk.Frame(logf); bar.pack(fill="x")
         self.log_bar = bar
-        ttk.Button(bar, text="Copy all", command=self._copy_log).pack(side="left")
-        ttk.Button(bar, text="Save ...", command=self._save_log).pack(side="left", padx=4)
-        self.row_logbar = bar
-        ttk.Button(bar, text="Clear", command=self._clear_log).pack(side="left", padx=4)
-        self.btn_log_collapse = ttk.Button(bar, text="Hide log", width=11, command=self._toggle_log_collapse); self.btn_log_collapse.pack(side="left", padx=(10, 2))
-        self.btn_log_size = ttk.Button(bar, text="\u25b2 Expand log", width=14, command=self._toggle_log_size); self.btn_log_size.pack(side="left", padx=2)
+        self.btn_log_collapse = ttk.Button(bar, text="Hide log", width=11, command=self._toggle_log_collapse); self.btn_log_collapse.pack(side="left", padx=(0, 2))
+        self.log_tools = ttk.Frame(bar); self.log_tools.pack(side="left")        # the rest of the bar: hidden with the log (0.8.60), so a collapsed log is one slim row
+        ttk.Button(self.log_tools, text="Copy all", command=self._copy_log).pack(side="left", padx=(10, 0))
+        ttk.Button(self.log_tools, text="Save ...", command=self._save_log).pack(side="left", padx=4)
+        self.row_logbar = self.log_tools
+        ttk.Button(self.log_tools, text="Clear", command=self._clear_log).pack(side="left", padx=4)
+        self.btn_log_size = ttk.Button(self.log_tools, text="\u25b2 Expand log", width=14, command=self._toggle_log_size); self.btn_log_size.pack(side="left", padx=2)
         self.log_collapsed = False
         self.log_expanded = False
         ttk.Label(bar, text="select with the mouse, Ctrl+C copies; Ctrl+A selects all", foreground=MUTED).pack(side="left", padx=10)
@@ -441,6 +442,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.app_mode != "developer" and i not in CP.USER_PAGES:
             i = CP.USER_PAGES[0]
         i = max(0, min(len(self.frames) - 1, i))
+        if i == CP.PAGE["monitor"] and self.app_mode != "developer":
+            self.open_monitor_window(); return             # in the Test window the Monitor is its own window: it never touches the running test (0.8.61)
         if i != 5 and hasattr(self, "_hide_result_screen"):
             self._hide_result_screen()
         for k, f in enumerate(self.frames):
@@ -808,13 +811,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
         h = self.host.winfo_height()
         if self.log_collapsed:
             self._log_sash_before = self.split.sash_coord(0)[1]
-            self.txt_log.pack_forget(); self.log_sb.pack_forget()
+            self.txt_log.pack_forget(); self.log_sb.pack_forget(); self.log_tools.pack_forget()
             self.update_idletasks()
-            bar_h = self.log_bar.winfo_reqheight() + 36      # button row + LabelFrame title and padding
-            self._set_split(120, bar_h, h - bar_h - 10)
+            bar_h = self.btn_log_collapse.winfo_reqheight() + 30      # one button plus the LabelFrame title and padding: a slim row
+            self._set_split(120, bar_h, h - bar_h - 6)
             self.btn_log_collapse.configure(text="Show log")
             self.btn_log_size.state(["disabled"])
         else:
+            self.log_tools.pack(side="left")
             self.log_sb.pack(side="right", fill="y"); self.txt_log.pack(fill="both", expand=True)
             if self.log_expanded:
                 self._set_split(120, 160, h * 0.25)
@@ -943,6 +947,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except ImportError as e:
             ttk.Label(f, text="This page could not be built (%s)" % e, foreground=WARN).pack(anchor="w", pady=10)
         return f
+
+    def open_monitor_window(self):
+        """The Monitor in its own window (gui_monitor.MonitorWindow): one at a time, raised if it is already open."""
+        w = getattr(self, "monitor_window", None)
+        if w is not None and w.winfo_exists():
+            w.deiconify(); w.lift(); return w
+        from .gui_monitor import MonitorWindow
+        self.monitor_window = MonitorWindow(self)
+        return self.monitor_window
 
     def open_monitor(self):
         """Analyze in the launch menu: the Monitor page in the application window."""

@@ -1,8 +1,17 @@
-"""Sensors page: the IMUs on the selected boards, live and calibrated the way QGroundControl calibrates a vehicle's sensors.
+"""Sensors page: the robot's IMUs, live and calibrated the way QGroundControl's Sensors setup calibrates a flight controller's.
 
-Everything that blocks (the firmware's read/write/verify commands, the captures) runs on a worker thread and reports back through
-app.ui_call; the page itself opens no window: the calibration wizard is a panel inside the page."""
+Left, **Live orientation**: the IMU drawn as a box with its +X, +Y and +Z arrows, turning as the sensor turns; ROLL, PITCH and YAW tiles;
+the table of IMUs (name, interface, status); the USB row for a VN-100 on a serial adapter. Right, **Calibration**: the mount orientation
+composed from three drop-downs (roll, pitch, yaw in 90-degree steps, read back as QGroundControl names it), then the Gyroscope,
+Accelerometer and Level horizon cards with their state and a Calibrate button. A calibration runs in the panel under the cards:
+the accelerometer one shows the six sides as pictures, detects which side the IMU rests on, boxes that picture while the IMU is held
+still, ticks it when captured, and fills a six-segment bar above; the gyroscope and level ones ask to keep the robot IMU still.
+
+Everything that blocks (the firmware's commands, the sample loops) runs on a worker thread and reports back through app.ui_call; the
+page opens no window and never drains Tk's idle queue."""
+import json
 import math
+import os
 import threading
 import time
 import tkinter as tk
@@ -12,154 +21,316 @@ from . import sensors as S
 from . import theme as T
 
 OK, WARN, BAD, MUTED = "#2b8a3e", "#c87a1a", "#c92a2a", "#6c757d"
-SIDE_COLORS = ("#51cf66", "#ff6b6b", "#4dabf7", "#ffd43b", "#cc5de8", "#ff922b")
+AX_COLORS = {"X": "#ff6b6b", "Y": "#51cf66", "Z": "#4dabf7"}
+CANVAS_BG = "#14181c"
+HOLD_COLOR, DONE_COLOR, NEXT_COLOR = "#ffd43b", "#51cf66", "#4dabf7"
+ACTION_OK, ACTION_BAD = "#1e6b3a", "#8b1e1e"
+SIDE_ORDER = [n for n, _, _ in S.SIX_SIDES]
 
 
-def _quat_to_matrix(q):
-    x, y, z, w = q
-    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0; x, y, z, w = x / n, y / n, z / n, w / n
-    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+# ------------------------------------------------------------------ drawing
+def _project(v, az=-30.0, el=22.0):
+    """Orthographic projection of a world vector (x forward, y right, z down) seen from the front-right and a little above (+X goes
+    to the upper right, +Y to the lower right, +Z down):
+    screen x, screen y (down the screen), depth toward the viewer."""
+    ca, sa = math.cos(math.radians(az)), math.sin(math.radians(az)); ce, se = math.cos(math.radians(el)), math.sin(math.radians(el))
+    x = ca * v[0] - sa * v[1]; y = sa * v[0] + ca * v[1]; z = v[2]
+    y2 = ce * y - se * z; z2 = se * y + ce * z
+    return x, z2, y2
+
+
+def _shade(rgb, f):
+    r, g, b = rgb
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(c * f))) for c in (r, g, b))
+
+
+def draw_box(c, cx, cy, size, R, axes=True, label=None, dim=False):
+    """The IMU as a box (x long, y wide, z thin) with its +X end chamfered to a short nose, so which way it points reads from the shape;
+    rotated by R (world <- body), its visible faces shaded, the +X +Y +Z arrows from its center. size: pixels per body unit."""
+    hx, hy, hz, ch = 0.95, 0.6, 0.28, 0.32
+    outline = [(-hx, -hy), (hx - ch, -hy), (hx, -hy + ch), (hx, hy - ch), (hx - ch, hy), (-hx, hy)]      # counter-clockwise in x, y
+    corners = [(x, y, z) for z in (-hz, hz) for x, y in outline]                                          # 0-5 top (-z, up), 6-11 bottom
+    pts = [_project(S.apply(R, v)) for v in corners]
+    P = [(cx + x * size, cy + y * size, d) for x, y, d in pts]
+    faces = [(tuple(range(6)), (0, 0, -1)), (tuple(range(6, 12)), (0, 0, 1))]
+    for i in range(6):
+        j = (i + 1) % 6; dx, dy = outline[j][0] - outline[i][0], outline[j][1] - outline[i][1]; n = math.hypot(dx, dy) or 1.0
+        faces.append(((i, j, 6 + j, 6 + i), (dy / n, -dx / n, 0.0)))                                      # the outward normal of that edge
+    base = (92, 112, 134) if not dim else (60, 70, 82)
+    order = []
+    for idx, n in faces:
+        nx, ny, nd = _project(S.apply(R, n))
+        if nd > 0:
+            order.append((sum(P[i][2] for i in idx) / len(idx), idx, nd, n))
+    for _, idx, nd, n in sorted(order):
+        f = 0.55 + 0.5 * nd
+        col = _shade(base, f) if n != (0, 0, -1) else _shade((120, 150, 180), f)        # the top (-z) face a little lighter
+        c.create_polygon(*[v for i in idx for v in P[i][:2]], fill=col, outline="#dde3ea" if not dim else "#8a94a0", width=1)
+    if axes:
+        for v, name in (((1, 0, 0), "X"), ((0, 1, 0), "Y"), ((0, 0, 1), "Z")):
+            x, y, d = _project(S.apply(R, v)); L = size * 1.55
+            col = AX_COLORS[name] if not dim else "#6c7a89"
+            c.create_line(cx, cy, cx + x * L, cy + y * L, fill=col, width=3 if d >= 0 else 2, arrow="last", arrowshape=(10, 12, 4))
+            c.create_text(cx + x * L * 1.14, cy + y * L * 1.14, text="+" + name, fill=col, font=("TkDefaultFont", 9, "bold"))
+    if label:
+        c.create_text(cx, cy + size * 1.9, text=label, fill="#e9ecef" if not dim else "#8a94a0", font=("TkDefaultFont", 9))
 
 
 class ImuView(tk.Canvas):
-    """The IMU as the simulator window draws it under the motors: a horizon with the attitude, gravity and rate as bars, the quaternion."""
+    """The IMU as the simulator window draws it under the motors: the box with its axes turning with the attitude, acceleration and rate
+    as bars, the roll / pitch / yaw and the health line."""
 
     def __init__(self, parent, height=170):
-        super().__init__(parent, height=height, bg="#14181c", highlightthickness=0)
+        super().__init__(parent, height=height, bg=CANVAS_BG, highlightthickness=0)
 
     def draw(self, r, title=None):
         self.delete("all"); w = int(self.winfo_width() or 520); h = int(self.winfo_height() or 170)
         if w < 80:
             w = 520
-        rpy = r.get("rpy", (0, 0, 0)); roll, pitch = rpy[0], rpy[1]
-        # left: a horizon
-        hw, hh = int(h * 1.3), h - 8; hx, hy = 8, 4; cx, cy = hx + hw / 2, hy + hh / 2
-        ph = cy + pitch * (hh / 90.0)
-        a = math.radians(roll); dx, dy = math.cos(a) * hw, math.sin(a) * hw
-        self.create_polygon(cx - dx, ph - dy, cx + dx, ph + dy, cx + dx, ph + dy + 3 * hh, cx - dx, ph - dy + 3 * hh, fill="#6b4f2a", outline="")
-        self.create_polygon(cx - dx, ph - dy, cx + dx, ph + dy, cx + dx, ph + dy - 3 * hh, cx - dx, ph - dy - 3 * hh, fill="#2f6fb0", outline="")
-        self.create_rectangle(0, 0, hx, h, fill="#14181c", outline=""); self.create_rectangle(hx + hw, 0, w, h, fill="#14181c", outline="")
-        self.create_rectangle(0, 0, w, hy, fill="#14181c", outline=""); self.create_rectangle(0, hy + hh, w, h, fill="#14181c", outline="")
-        self.create_line(cx - 30, cy, cx - 8, cy, fill="#ffd43b", width=3); self.create_line(cx + 8, cy, cx + 30, cy, fill="#ffd43b", width=3)
-        self.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#ffd43b", outline="")
+        rpy = r.get("rpy", (0, 0, 0))
+        bw0 = int(h * 1.3)                                                   # left: the box
+        draw_box(self, bw0 / 2 + 4, h / 2 + 4, h * 0.22, S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0), dim=not r.get("ok"))
         if title:
-            self.create_text(hx + 6, hy + 4, anchor="nw", text="%s - IMU" % title, fill="#e9ecef", font=("TkDefaultFont", 9, "bold"))
-        self.create_text(hx + 6, hy + hh - 4, anchor="sw", text="roll %+.1f  pitch %+.1f  yaw %+.1f" % tuple(rpy), fill="#e9ecef", font=("TkFixedFont", 9))
+            self.create_text(8, 4, anchor="nw", text="%s - IMU" % title, fill="#e9ecef", font=("TkDefaultFont", 9, "bold"))
+        self.create_text(8, h - 4, anchor="sw", text="roll %+.1f  pitch %+.1f  yaw %+.1f" % tuple(rpy), fill="#e9ecef", font=("TkFixedFont", 9))
         # right: acceleration and rate as bars, the health line
-        x0 = hx + hw + 14; bw = w - x0 - 12
+        x0 = bw0 + 14; bw = w - x0 - 12
         if bw > 60:
             acc = r.get("accel", [0, 0, 0]); gy = r.get("gyro", [0, 0, 0])
-            for k, (lab, vals, full, unit, cols) in enumerate((("accel", acc, 12.0, "m/s\u00b2", ("#ff6b6b", "#51cf66", "#4dabf7")), ("gyro", gy, 0.05, "rad/s", ("#ff8787", "#69db7c", "#74c0fc")))):
-                top = hy + 6 + k * (hh / 2)
+            for k, (lab, vals, full, unit) in enumerate((("accel", acc, 12.0, "m/s\u00b2"), ("gyro", gy, 0.05, "rad/s"))):
+                top = 6 + k * ((h - 8) / 2)
                 self.create_text(x0, top, anchor="nw", text="%s (%s)" % (lab, unit), fill="#adb5bd", font=("TkFixedFont", 8))
                 for i, v in enumerate(vals):
-                    yy = top + 16 + i * 14; mid = x0 + 14 + (bw - 14) / 2
-                    self.create_text(x0, yy, anchor="w", text="XYZ"[i], fill=cols[i], font=("TkDefaultFont", 8, "bold"))
+                    yy = top + 16 + i * 14; mid = x0 + 14 + (bw - 14) / 2; col = AX_COLORS["XYZ"[i]]
+                    self.create_text(x0, yy, anchor="w", text="XYZ"[i], fill=col, font=("TkDefaultFont", 8, "bold"))
                     self.create_line(x0 + 14, yy, x0 + bw, yy, fill="#2b3640"); self.create_line(mid, yy - 5, mid, yy + 5, fill="#3a4a5a")
-                    f = max(-1.0, min(1.0, v / full)); self.create_rectangle(mid, yy - 4, mid + f * (bw - 14) / 2, yy + 4, fill=cols[i], outline="")
+                    f = max(-1.0, min(1.0, v / full)); self.create_rectangle(mid, yy - 4, mid + f * (bw - 14) / 2, yy + 4, fill=col, outline="")
                     self.create_text(x0 + bw, yy - 9, anchor="e", text="%+.3f" % v, fill="#e9ecef", font=("TkFixedFont", 8))
-            q = r.get("quat")
             st = "streaming" if r.get("ok") else "no data"
             if r.get("faults"):
                 st += "  " + ", ".join(r["faults"])
-            self.create_text(x0, hy + hh - 4, anchor="sw", text=st + (("   q %+.3f %+.3f %+.3f %+.3f" % tuple(q)) if q else ""), fill="#51cf66" if r.get("ok") else "#ff6b6b", font=("TkFixedFont", 8))
+            self.create_text(x0, h - 4, anchor="sw", text=st, fill="#51cf66" if r.get("ok") else "#ff6b6b", font=("TkFixedFont", 8))
+
+
+CARDS = (("gyro", "GYROSCOPE", "Measures the gyroscope offset while the robot IMU is still."),
+         ("accel", "ACCELEROMETER", "Hold the robot IMU on each of its six sides."),
+         ("level", "LEVEL HORIZON", "Sets the attitude the robot IMU reads as level. Needs the gyroscope and accelerometer done first."))
+SIDE_LABELS = {"level": "Lying flat", "nose up": "Nose up", "left side": "Left side", "right side": "Right side", "nose down": "Nose down", "upside down": "On its back"}
+
+
+def records_path():
+    from . import motion as _motion
+    return os.path.join(_motion.project_dir(), "axddata", "imu_calibrations.json")
+
+
+def load_records():
+    try:
+        with open(records_path()) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def save_records(rec):
+    try:
+        os.makedirs(os.path.dirname(records_path()), exist_ok=True)
+        with open(records_path(), "w") as fh:
+            json.dump(rec, fh, indent=1, sort_keys=True)
+    except Exception:
+        pass
 
 
 class SensorsPage(ttk.Frame):
+    """QGroundControl's Sensors setup for the robot IMU: the sensor cards (a filled circle when calibrated, Calibrate beside it, the
+    calibration's date under it) to the left of the live view; the accelerometer calibration turns the live view into the six
+    positions with a six-bar progress above it; the gyroscope and level ones run in their card with a bar and "keep still"."""
+
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
         self.imus = []
         self.cur = None
         self._busy = False
-        self._wizard = None
+        self._cal = None                                # the running calibration: {"stop": Event, "machine": ..., "kind": ...}
+        self._stored = None                             # the mount orientation the IMU stores, as (roll, pitch, yaw), once read
+        self.cal_state = {"gyro": None, "accel": None, "level": None}   # from what the IMU stores: None unknown, True, False
+        self.records = load_records()                   # when each IMU was calibrated here, by serial number
+        self._wiz_view = {}                             # the accelerometer calibration's state for the live view
         self._build()
         self._tick()
 
     # ------------------------------------------------------------------ layout
     def _build(self):
-        ttk.Label(self, text="The IMUs the selected boards publish. Status, live attitude, and the calibrations the firmware stores in the IMU: "
-                             "mount orientation, six-side orientation fit, gyro bias, level horizon.", wraplength=980, justify="left").pack(anchor="w", pady=(0, 6))
-        top = ttk.Frame(self); top.pack(fill="x")
-        cols = ("host", "kind", "status", "config", "packets", "serial", "firmware")
-        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=4)
-        for c, w in zip(cols, (140, 200, 220, 70, 150, 100, 90)):
-            self.tree.heading(c, text=c.upper()); self.tree.column(c, width=w, anchor="w")
-        self.tree.pack(side="left", fill="x", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._pick())
-        bt = ttk.Frame(top); bt.pack(side="left", padx=8)
-        ttk.Button(bt, text="Rescan", command=self.refresh).pack(fill="x")
-        ttk.Button(bt, text="Read from IMU", command=lambda: self._run(self._do_read, "reading the IMU's stored calibration")).pack(fill="x", pady=2)
-        ttk.Button(bt, text="Verify", command=lambda: self._run(self._do_verify, "verifying the IMU against the board")).pack(fill="x")
-        self.lbl_none = ttk.Label(self, text="", foreground=MUTED); self.lbl_none.pack(anchor="w")
-        # a VN-100 on a serial port (its USB adapter): the sensor's own protocol, no board in between
-        ser = ttk.Frame(self); ser.pack(fill="x", pady=(4, 0))
-        ttk.Label(ser, text="USB / serial IMU:").pack(side="left")
+        # ---- the USB row and the table of IMUs
+        ser = ttk.Frame(self); ser.pack(fill="x")
+        ttk.Button(ser, text="Rescan", command=self._rescan).pack(side="left")
+        ttk.Label(ser, text="   USB:").pack(side="left")
         self.v_port = tk.StringVar(value=""); self.v_baud = tk.StringVar(value="auto")
-        self.cmb_port = ttk.Combobox(ser, textvariable=self.v_port, width=22, postcommand=self._list_ports); self.cmb_port.pack(side="left", padx=4)
+        self.cmb_port = ttk.Combobox(ser, textvariable=self.v_port, width=14, postcommand=self._list_ports); self.cmb_port.pack(side="left", padx=4)
         ttk.Label(ser, text="baud").pack(side="left")
-        ttk.Entry(ser, textvariable=self.v_baud, width=8).pack(side="left", padx=(2, 6))
+        ttk.Entry(ser, textvariable=self.v_baud, width=7).pack(side="left", padx=(2, 6))
         ttk.Label(ser, text="rate").pack(side="left")
         self.v_rate = tk.StringVar(value="40")
-        ttk.Combobox(ser, textvariable=self.v_rate, values=("20", "40", "50", "100", "200"), width=5, state="readonly").pack(side="left", padx=(2, 6))
+        ttk.Combobox(ser, textvariable=self.v_rate, values=("20", "40", "50", "100", "200"), width=4, state="readonly").pack(side="left", padx=(2, 6))
         self.btn_ser = ttk.Button(ser, text="Connect", command=self._serial_connect); self.btn_ser.pack(side="left")
-        ttk.Button(ser, text="Auto connect", command=self._serial_auto).pack(side="left", padx=4)
-        self.btn_ser_off = ttk.Button(ser, text="Disconnect", command=self._serial_disconnect); self.btn_ser_off.pack(side="left")
-        ttk.Button(ser, text="Set rate", command=lambda: self._run(self._do_stream, "setting the stream rate")).pack(side="left", padx=(8, 0))
+        self.btn_ser_off = ttk.Button(ser, text="Disconnect", command=self._serial_disconnect); self.btn_ser_off.pack(side="left", padx=4)
+        ttk.Button(ser, text="Set rate", command=lambda: self._run(self._do_stream, "Set rate")).pack(side="left")
+        self.lbl_busy = ttk.Label(ser, text="", foreground=WARN); self.lbl_busy.pack(side="left", padx=(12, 0))
         self.serial_imus = []
         self._auto_tried = False
+        cols = ("imu", "interface", "status", "serial", "firmware")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings", height=2)
+        for c, w in zip(cols, (170, 260, 220, 110, 90)):
+            self.tree.heading(c, text=c.upper()); self.tree.column(c, width=w, anchor="w")
+        self.tree.pack(fill="x", pady=(4, 0))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._pick())
+        self.lbl_none = ttk.Label(self, text="", foreground=MUTED, wraplength=900, justify="left"); self.lbl_none.pack(anchor="w")
 
-        body = ttk.Frame(self); body.pack(fill="both", expand=True, pady=(8, 0))
-        # left: QGC-style status badges and the calibration buttons
-        left = ttk.LabelFrame(body, text="Calibration", padding=8); left.pack(side="left", fill="y", padx=(0, 8))
-        self.badges = {}
-        for key, text in (("orientation", "Orientation"), ("gyro", "Gyroscope"), ("level", "Level horizon")):
-            row = tk.Frame(left, bg=T.BG); row.pack(fill="x", pady=2)
-            b = tk.Label(row, text="  ", bg=MUTED, width=2); b.pack(side="left", padx=(0, 6))
-            tk.Label(row, text=text, bg=T.BG, fg=T.TEXT, width=14, anchor="w").pack(side="left")
-            self.badges[key] = b
-        ttk.Separator(left).pack(fill="x", pady=6)
-        ttk.Label(left, text="Mount orientation").pack(anchor="w")
+        main = ttk.Frame(self); main.pack(fill="both", expand=True, pady=(6, 0))
+        # ---- left: the sensor cards, then the orientation
+        left = ttk.Frame(main); left.pack(side="left", fill="y", padx=(0, 8))
+        self.badges = {}; self.radios = {}; self.cal_buttons = {}; self.cardp = {}; self.lbl_when = {}
+        for key, name, desc in CARDS:
+            card = tk.Frame(left, bg=T.PANEL2, padx=10, pady=6, highlightthickness=1, highlightbackground=T.EDGE); card.pack(fill="x", pady=(0, 4))
+            tk.Label(card, text=name, bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+            row = tk.Frame(card, bg=T.PANEL2); row.pack(fill="x", pady=(2, 0))
+            st = tk.Frame(row, bg=T.PANEL2); st.pack(side="left")
+            rb = tk.Canvas(st, width=18, height=18, bg=T.PANEL2, highlightthickness=0); rb.pack(anchor="w")
+            lab = tk.Label(st, text="Unknown", bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)); lab.pack(anchor="w")
+            self.radios[key] = rb; self.badges[key] = lab
+            start = {"gyro": self._start_gyro, "accel": self._start_accel, "level": self._start_level}[key]
+            self.cal_buttons[key] = ttk.Button(row, text="Calibrate", command=start); self.cal_buttons[key].pack(side="left", padx=(16, 0), anchor="n")
+            tk.Label(card, text=desc, bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w", pady=(2, 0))
+            # the card's own progress (gyroscope and level horizon run here): a bar, the instruction, Cancel
+            pf = tk.Frame(card, bg=T.PANEL2)
+            pb = ttk.Progressbar(pf, length=200, mode="determinate", maximum=1.0); pb.pack(side="left")
+            ttk.Button(pf, text="Cancel", width=7, command=self._wizard_close).pack(side="left", padx=(6, 0))
+            msg = tk.Label(card, text="", bg=T.PANEL2, fg=HOLD_COLOR, wraplength=300, justify="left", font=("TkDefaultFont", 9, "bold"))
+            self.cardp[key] = {"frame": pf, "bar": pb, "msg": msg}
+            self.lbl_when[key] = tk.Label(card, text="", bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)); self.lbl_when[key].pack(anchor="w")
+        for key, _, _ in CARDS:
+            self._draw_radio(key, None)
+        # orientation: three drop-downs compiled into QGroundControl's name
+        ori = tk.Frame(left, bg=T.PANEL2, padx=10, pady=6, highlightthickness=1, highlightbackground=T.EDGE); ori.pack(fill="x", pady=(2, 0))
+        tk.Label(ori, text="ORIENTATION", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        mnt = tk.Frame(ori, bg=T.PANEL2); mnt.pack(fill="x", pady=(2, 0))
+        self.v_roll = tk.StringVar(value="0"); self.v_pitch = tk.StringVar(value="0"); self.v_yaw = tk.StringVar(value="0")
         self.v_mount = tk.StringVar(value="ROTATION_NONE")
-        ttk.Combobox(left, textvariable=self.v_mount, values=list(S.MOUNT_ORIENTATIONS), state="readonly", width=26).pack(anchor="w")
-        ttk.Button(left, text="Apply mount orientation", command=lambda: self._run(self._do_mount, "writing the mount orientation")).pack(fill="x", pady=(2, 8))
-        ttk.Button(left, text="Calibrate orientation (6 sides)", command=self._start_six_sides).pack(fill="x", pady=1)
-        ttk.Button(left, text="Calibrate gyroscope (hold still)", command=self._start_gyro).pack(fill="x", pady=1)
-        ttk.Button(left, text="Level horizon", command=lambda: self._run(self._do_level, "trimming the horizon")).pack(fill="x", pady=1)
-        self.lbl_busy = ttk.Label(left, text="", foreground=WARN, wraplength=220); self.lbl_busy.pack(anchor="w", pady=(6, 0))
+        for lab, var in (("Roll", self.v_roll), ("Pitch", self.v_pitch), ("Yaw", self.v_yaw)):
+            tk.Label(mnt, text=lab, bg=T.PANEL2, fg=T.TEXT).pack(side="left", padx=(0, 2))
+            cb = ttk.Combobox(mnt, textvariable=var, values=[str(a) for a in S.MOUNT_ANGLES], width=4, state="readonly"); cb.pack(side="left", padx=(0, 8))
+            cb.bind("<<ComboboxSelected>>", lambda e: self._compile_mount())
+        self.lbl_mount = tk.Label(ori, text="No rotation", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")); self.lbl_mount.pack(anchor="w", pady=(2, 0))
+        self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
+        tk.Label(ori, text="How the robot IMU is mounted compared to the robot. Set this before calibrating.", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w")
+        mb = tk.Frame(ori, bg=T.PANEL2); mb.pack(fill="x", pady=(4, 0))
+        ttk.Button(mb, text="Write to IMU", command=lambda: self._run(self._do_mount, "Write to IMU")).pack(side="left")
+        ttk.Button(mb, text="Read from IMU", command=lambda: self._run(self._do_read, "Read from IMU")).pack(side="left", padx=4)
+        ttk.Button(mb, text="Verify", command=lambda: self._run(self._do_verify, "Verify")).pack(side="left")
 
-        # middle: live values and a horizon
-        mid = ttk.LabelFrame(body, text="Live", padding=8); mid.pack(side="left", fill="both", expand=True)
-        grid = ttk.Frame(mid); grid.pack(anchor="w")
-        self.v = {}
-        for r, (key, label) in enumerate((("accel", "Acceleration (m/s²)"), ("gyro", "Gyro (rad/s)"), ("quat", "Quaternion x y z w"), ("rpy", "Roll / pitch / yaw (deg)"),
-                                          ("health", "Health"), ("faults", "Faults"))):
-            ttk.Label(grid, text=label, foreground=MUTED).grid(row=r, column=0, sticky="w", padx=(0, 10))
-            self.v[key] = ttk.Label(grid, text="-", font=("TkFixedFont", 10)); self.v[key].grid(row=r, column=1, sticky="w")
-        self.horizon = tk.Canvas(mid, width=220, height=140, bg="#14181c", highlightthickness=0); self.horizon.pack(anchor="w", pady=(8, 0))
-        # right: the wizard panel (six sides / gyro) and the matrices
-        self.right = ttk.LabelFrame(body, text="Calibration data", padding=8); self.right.pack(side="left", fill="both", expand=True, padx=(8, 0))
-        self.view = tk.Canvas(self.right, width=420, height=300, bg="#14181c", highlightthickness=0); self.view.pack(fill="x")
-        self.wiz = ttk.Frame(self.right); self.wiz.pack(fill="x", pady=(6, 0))                          # the wizard's buttons, right under the drawing
-        self.txt = tk.Text(self.right, height=9, width=48, font=("TkFixedFont", 9), bg=T.FIELD, fg=T.TEXT, relief="flat"); self.txt.pack(fill="both", expand=True, pady=(6, 0))
-        self._view_mode = "attitude"                 # attitude | sphere | gyro | level
-        self._view_data = {}
-        self._spin = 0.0
-        # simulator only: place and tilt the simulated body (the IMU in the simulator is mounted yawed 90 deg with a 1.5 deg roll error, and
-        # its gyro has a bias, so the calibrations have something to find)
-        self.simrow = ttk.Frame(mid)
-        pl = ttk.Frame(self.simrow); pl.pack(anchor="w")
-        ttk.Label(pl, text="Simulated body:").pack(side="left")
-        for name, pose in (("Level", (0, 0, 0)), ("Upside down", (180, 0, 0)), ("Nose up", (0, 90, 0)), ("Nose down", (0, -90, 0)), ("Left side", (-90, 0, 0)), ("Right side", (90, 0, 0))):
-            ttk.Button(pl, text=name, width=11, command=lambda p=pose: self._sim_place(p)).pack(side="left", padx=2)
-        tl = ttk.Frame(self.simrow); tl.pack(anchor="w", pady=(2, 0))
+        # ---- right: the live view; during the accelerometer calibration the six bars above it and the six positions in it
+        right = ttk.Frame(main); right.pack(side="left", fill="both", expand=True)
+        self.right = right
+        self.segbar = tk.Canvas(right, height=22, bg=T.BG, highlightthickness=0)                  # packed only during the accelerometer calibration
+        self.banner = ttk.Label(right, text="", font=("TkDefaultFont", 11, "bold"), wraplength=1000, justify="left")
+        self.banner2 = ttk.Label(right, text="", wraplength=1000, justify="left")
+        self.box = tk.Canvas(right, width=600, height=300, bg=CANVAS_BG, highlightthickness=0); self.box.pack(fill="both", expand=True)
+        tiles = ttk.Frame(right); tiles.pack(fill="x", pady=(4, 0))
+        self.tiles = {}
+        for k, name in (("roll", "ROLL"), ("pitch", "PITCH"), ("yaw", "YAW")):
+            t = tk.Frame(tiles, bg=T.PANEL2, padx=10, pady=3); t.pack(side="left", fill="x", expand=True, padx=2)
+            tk.Label(t, text=name, bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)).pack(anchor="w")
+            v = tk.Label(t, text="-", bg=T.PANEL2, fg=T.TEXT, font=("TkFixedFont", 14, "bold")); v.pack(anchor="w")
+            self.tiles[k] = v
+        self.lbl_health = ttk.Label(right, text="", foreground=MUTED); self.lbl_health.pack(anchor="w", pady=(2, 0))
+        # the result of the last action on the IMU (write, read, verify, a calibration's store): dark green when it succeeded, red when not
+        self.lbl_action = tk.Label(right, text="", anchor="w", padx=8, pady=4, bg=T.PANEL2, fg=T.TEXT, wraplength=1000, justify="left"); self.lbl_action.pack(fill="x", pady=(4, 0))
+        # simulator only: place and tilt the simulated body (it is mounted yawed 90 deg with a 1.5 deg roll error and its gyro has a
+        # bias, so the calibrations have something to find)
+        self.simrow = ttk.LabelFrame(right, text="Simulated IMU", padding=2)
+        pl = ttk.Frame(self.simrow); pl.pack(side="left")
+        for name, pose in S.SIDE_POSES.items():
+            ttk.Button(pl, text=SIDE_LABELS[name], width=10, command=lambda p=pose: self._sim_place(p)).pack(side="left", padx=1)
+        tl = ttk.Frame(self.simrow); tl.pack(side="left", padx=(10, 0))
         ttk.Label(tl, text="tilt  roll").pack(side="left")
         self.v_sim_roll = tk.DoubleVar(value=0.0); self.v_sim_pitch = tk.DoubleVar(value=0.0)
-        ttk.Scale(tl, from_=-90, to=90, variable=self.v_sim_roll, command=lambda e: self._sim_tilt()).pack(side="left", padx=4)
+        ttk.Scale(tl, from_=-90, to=90, variable=self.v_sim_roll, command=lambda e: self._sim_tilt(), length=90).pack(side="left", padx=4)
         ttk.Label(tl, text="pitch").pack(side="left")
-        ttk.Scale(tl, from_=-90, to=90, variable=self.v_sim_pitch, command=lambda e: self._sim_tilt()).pack(side="left", padx=4)
+        ttk.Scale(tl, from_=-90, to=90, variable=self.v_sim_pitch, command=lambda e: self._sim_tilt(), length=90).pack(side="left", padx=4)
+        self.txt = tk.Text(self, height=4, width=48, font=("TkFixedFont", 9), bg=T.FIELD, fg=T.TEXT, relief="flat"); self.txt.pack(fill="x", pady=(6, 0))
+
+    def _action(self, ok, text):
+        """The action box: what was just done to the IMU and whether it worked."""
+        self.lbl_action.configure(text="%s %s   (%s)" % ("\u2713" if ok else "\u2717", text, time.strftime("%H:%M:%S")), bg=ACTION_OK if ok else ACTION_BAD, fg="white")
+
+    # ------------------------------------------------------------------ the cards' state
+    def _rec_key(self, imu=None):
+        imu = imu or self.cur
+        if imu is None:
+            return None
+        sn = getattr(imu, "serial_no", None) or getattr(imu, "serial", None)
+        return ("serial:%s" % sn) if sn else ("host:%s" % getattr(imu, "host", "?"))
+
+    def _mark(self, key, extra=None):
+        """Record that this IMU's calibration was done here, now."""
+        rk = self._rec_key()
+        if rk is None:
+            return
+        rec = self.records.setdefault(rk, {})
+        rec[key] = dict(extra or {}, when=time.strftime("%Y-%m-%d %H:%M"))
+        save_records(self.records)
+        self.cal_state[key] = True
+        self._refresh_cards(self.cur.last if self.cur else {})
+
+    def _draw_radio(self, key, state):
+        c = self.radios[key]; c.delete("all")
+        col = OK if state is True else BAD if state == "bad" else MUTED
+        c.create_oval(2, 2, 16, 16, outline=col, width=2, fill=OK if state is True else "")
+
+    def _refresh_cards(self, r):
+        faults = set(r.get("faults", []))
+        rec = self.records.get(self._rec_key() or "", {}) if self.cur is not None else {}
+        for key, _, _ in CARDS:
+            when = rec.get(key, {}).get("when")
+            if key == "accel" and faults & {"IMU_REF_FRAME_MISSING", "IMU_REF_FRAME_INVALID", "IMU_REF_FRAME_UNKNOWN"}:
+                state, text = "bad", "Uncalibrated (reference frame fault)"
+            elif key == "accel" and "IMU_REF_FRAME_MISMATCH" in faults:
+                state, text = "bad", "Mismatch with the board"
+            elif self.cur is None:
+                state, text = None, "No IMU"
+            elif when or self.cal_state.get(key) is True:
+                state, text = True, "Calibrated"
+            elif self.cal_state.get(key) is False or (key == "level" and self.cal_state.get("accel") is not None):
+                state, text = False, "Uncalibrated"
+            else:
+                state, text = None, "Unknown"
+            self._draw_radio(key, state)
+            self.badges[key].configure(text=text, fg=OK if state is True else BAD if state == "bad" else T.MUTED)
+            self.lbl_when[key].configure(text=("Calibrated %s" % when) if when else "")
+
+    # ------------------------------------------------------------------ mount orientation from the drop-downs
+    def _mount_angles(self):
+        try:
+            return tuple(int(v.get() or 0) for v in (self.v_roll, self.v_pitch, self.v_yaw))
+        except ValueError:
+            return (0, 0, 0)
+
+    def _compile_mount(self):
+        r, p, y = self._mount_angles()
+        self.v_mount.set(S.mount_name(r, p, y))
+        self.lbl_mount.configure(text="%s   (%s)" % (S.mount_label(r, p, y), S.mount_name(r, p, y)))
+        return S.mount_rotation(r, p, y)
+
+    def _show_stored_mount(self, m):
+        (r, p, y), d = S.mount_from_matrix(m)
+        if d < 0.02:
+            text = "stored in the IMU: %s" % S.mount_label(r, p, y)
+        elif d < 0.3:
+            text = "stored in the IMU: near %s (fitted by the accelerometer calibration, %.1f° off)" % (S.mount_label(r, p, y), math.degrees(d / math.sqrt(2)))
+        else:
+            text = "stored in the IMU: a rotation that is not one of the 90° ones"
+        self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
+        self.lbl_mount_stored.configure(text=text); self._stored = (r, p, y)
 
     # ------------------------------------------------------------------ discovery and selection
     def _list_ports(self):
@@ -217,7 +388,7 @@ class SensorsPage(ttk.Frame):
                     self._busy = False; self.lbl_busy.configure(text="")
                     self.serial_imus.append(imu); self.refresh()
                     self.app.log("sensors: VN-100 on %s: model %s, serial %s, firmware %s, %s" % (port, imu.model, imu.serial, imu.firmware,
-                                 "streaming" if r["ok"] else "no VNYMR stream yet (press Start stream)"))
+                                 "streaming" if r["ok"] else "no VNYMR stream yet (press Set rate)"))
                 self.app.ui_call(done)
             except Exception as e:
                 self.app.ui_call(self._done, None, "open %s: %s" % (port, e))
@@ -241,6 +412,21 @@ class SensorsPage(ttk.Frame):
         imu.set_async(hz); time.sleep(1.5); r = imu.read()
         return "VNYMR at %d Hz requested; measured %.0f lines/s: %s" % (hz, r.get("rate_hz", 0.0), "streaming" if r["ok"] else "no data; check the port and the baud rate")
 
+    @staticmethod
+    def _interface(imu):
+        if getattr(imu, "kind", "") == "vn100_serial":
+            return "USB %s @ %s" % (getattr(imu, "port", "?"), getattr(imu, "baud", "?"))
+        return "EtherCAT, %s (%s)" % (imu.host, S.KINDS.get(imu.kind, {}).get("bus", ""))
+
+    @staticmethod
+    def _imu_name(imu):
+        return {"vn100": "VectorNav VN100", "vn100_serial": "VectorNav VN-100", "spi_imu": "SPI IMU"}.get(getattr(imu, "kind", ""), "IMU")
+
+    def _rescan(self):
+        """The Rescan button: the boards, and the USB ports again (the automatic scan runs once, when the page is first shown)."""
+        self._auto_tried = False
+        self.refresh()
+
     def refresh(self):
         if not self._auto_tried and not getattr(self, "serial_imus", []) and not self._busy:
             self._auto_tried = True
@@ -251,20 +437,29 @@ class SensorsPage(ttk.Frame):
         for i in self.tree.get_children():
             self.tree.delete(i)
         for k, imu in enumerate(self.imus):
-            self.tree.insert("", "end", iid=str(k), values=(imu.host, S.KINDS[imu.kind]["label"], "-", "-", "-", "-", "-"))
+            self.tree.insert("", "end", iid=str(k), values=(self._imu_name(imu), self._interface(imu), "-", "-", "-"))
+        self.cal_state = {"gyro": None, "accel": None, "level": None}
         if self.imus:
             self.lbl_none.configure(text="")
-            self.tree.selection_set("0"); self._pick()
-            self._run(self._do_identify, "reading serial number and firmware version", quiet=True)
+            self.tree.selection_set("0"); self._pick(auto_read=False)
+            self._run(self._do_identify, "reading serial number and firmware version", quiet=True)     # identity, then the stored calibration
         else:
-            self.lbl_none.configure(text="No IMU yet. A board that publishes imu__ fields appears here once its motors are selected (Robots page); a VN-100 on USB connects with the row below.")
+            self.lbl_none.configure(text="No IMU yet. A board that publishes imu__ fields appears here once its motors are selected (Robots page); a VN-100 on a USB "
+                                         "adapter is found by Rescan (the ports are scanned at every baud rate) or opened by Connect with the port and baud below.")
             self.cur = None
+            self.lbl_mount_stored.configure(text="stored in the IMU: not read yet"); self._stored = None
+            self._refresh_cards({"ok": False, "faults": [], "rpy": (0, 0, 0)})
         sim = any(getattr(getattr(getattr(imu, "m", None), "b", None), "imu", False) for imu in self.imus)
-        (self.simrow.pack(anchor="w", pady=(8, 0)) if sim else self.simrow.pack_forget())
+        (self.simrow.pack(fill="x", pady=(4, 0)) if sim else self.simrow.pack_forget())
 
-    def _pick(self):
+    def _pick(self, auto_read=True):
         sel = self.tree.selection()
-        self.cur = self.imus[int(sel[0])] if sel and self.imus else None
+        new = self.imus[int(sel[0])] if sel and self.imus else None
+        if new is not self.cur:
+            self.cur = new
+            self.cal_state = {"gyro": None, "accel": None, "level": None}
+            if auto_read and new is not None and not self._busy and self._cal is None:
+                self._run(self._do_read, "reading the IMU's stored calibration", quiet=True)
 
     def _sim_tilt(self):
         self._sim_place((float(self.v_sim_roll.get()), float(self.v_sim_pitch.get()), 0.0))
@@ -285,15 +480,15 @@ class SensorsPage(ttk.Frame):
                     self.refresh()
             if self.winfo_ismapped() and self.imus:
                 for k, imu in enumerate(self.imus):
-                    r = imu.read()
-                    st = "OK" if r["ok"] else ("NO DATA" if r.get("no_data") or not r["ok"] else "?")
+                    r = imu.last if (self._cal is not None and imu is self.cur and imu.last) else imu.read()   # a running calibration reads it on its worker
+                    st = "OK" if r["ok"] else "NO DATA"
                     if r.get("faults"):
                         st += ": " + ", ".join(f.replace("IMU_REF_FRAME_", "ref frame ").lower() for f in r["faults"])
                     if r.get("dropped"):
                         st += " (packets dropped)"
-                    p = r.get("packets", (0, 0, 0))
-                    vals = list(self.tree.item(str(k), "values"))
-                    vals[2], vals[3], vals[4] = st, r.get("config", "-"), ("%d sent, %d dropped, %d rx err" % p if imu.kind == "vn100" else "%.0f lines/s, %d lines, %d bad" % (r.get("rate_hz", 0.0), p[0], p[1]) if imu.kind == "vn100_serial" else "-")
+                    if imu.kind == "vn100_serial":
+                        st += ", %.0f Hz" % r.get("rate_hz", 0.0)
+                    vals = list(self.tree.item(str(k), "values")); vals[2] = st
                     self.tree.item(str(k), values=vals)
                 if self.cur is not None:
                     self._show(self.cur.last or self.cur.read())
@@ -303,124 +498,76 @@ class SensorsPage(ttk.Frame):
             self.after(200, self._tick)
 
     def _show(self, r):
-        f3 = lambda v: " ".join("%+8.3f" % x for x in v)
-        self.v["accel"].configure(text=f3(r.get("accel", [0, 0, 0])))
-        self.v["gyro"].configure(text=f3(r.get("gyro", [0, 0, 0])))
-        self.v["quat"].configure(text=" ".join("%+6.3f" % x for x in r["quat"]) if r.get("quat") else "-")
-        rpy = r.get("rpy", (0, 0, 0)); self.v["rpy"].configure(text="%+7.1f %+7.1f %+7.1f" % tuple(rpy))
-        self.v["health"].configure(text="streaming" if r.get("ok") else "no data", foreground=OK if r.get("ok") else BAD)
-        self.v["faults"].configure(text=", ".join(r.get("faults", [])) or "none", foreground=BAD if r.get("faults") else OK)
-        faults = set(r.get("faults", []))
-        self.badges["orientation"].configure(bg=BAD if faults & {"IMU_REF_FRAME_MISSING", "IMU_REF_FRAME_INVALID", "IMU_REF_FRAME_UNKNOWN"} else
-                                             WARN if "IMU_REF_FRAME_MISMATCH" in faults else OK if r.get("ok") else MUTED)
-        self.badges["gyro"].configure(bg=OK if r.get("ok") else MUTED)
-        self.badges["level"].configure(bg=OK if r.get("ok") and abs(rpy[0]) < 1.0 and abs(rpy[1]) < 1.0 else WARN if r.get("ok") else MUTED)
-        self._draw_horizon(rpy[0], rpy[1])
-        self._draw_view(r)
-
-    # ------------------------------------------------------------------ the right pane's drawings
-    def _project(self, v, az, el=22.0):
-        """Orthographic projection of a body-frame vector after a view rotation (azimuth about z, then a tilt), to canvas units."""
-        ca, sa = math.cos(math.radians(az)), math.sin(math.radians(az)); ce, se = math.cos(math.radians(el)), math.sin(math.radians(el))
-        x = ca * v[0] - sa * v[1]; y = sa * v[0] + ca * v[1]; z = v[2]
-        y2 = ce * y + se * z; z2 = -se * y + ce * z                     # tilt: look slightly from above
-        return x, -z2, y2                                               # screen x, screen y (z up), depth
-
-    def _draw_view(self, r):
-        c = self.view; c.delete("all"); w = int(c.winfo_width() or 420); h = int(c.winfo_height() or 300)
-        if w < 50 or h < 50:
-            w, h = 420, 300
-        cx, cy = w / 2, h / 2
-        mode = self._view_mode
-        if mode == "level":
-            self._draw_level(r, cx, cy, min(w, h) * 0.40); return
-        if mode == "gyro":
-            self._draw_gyro(w, h); return
-        self._spin = (self._spin + 0.6) % 360
-        az = self._spin if mode == "sphere" else 30.0
-        rad = min(w, h) * 0.36
-        if mode == "sphere":
-            c.create_text(8, 6, anchor="nw", text="captured gravity directions on the body sphere", fill="#adb5bd", font=("TkFixedFont", 9))
-            for k in range(-60, 61, 30):                                 # latitude rings
-                pts = []
-                for a in range(0, 361, 10):
-                    v = (math.cos(math.radians(k)) * math.cos(math.radians(a)), math.cos(math.radians(k)) * math.sin(math.radians(a)), math.sin(math.radians(k)))
-                    x, y, d = self._project(v, az); pts.append((cx + x * rad, cy + y * rad, d))
-                for i in range(len(pts) - 1):
-                    col = "#3a4a5a" if pts[i][2] + pts[i + 1][2] >= 0 else "#25303a"
-                    c.create_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill=col)
-        for v, name, col in (((1, 0, 0), "X", "#ff6b6b"), ((0, 1, 0), "Y", "#51cf66"), ((0, 0, 1), "Z", "#4dabf7")):
-            q = r.get("quat") if mode == "attitude" else None
-            if q and any(q):
-                v = S.apply(_quat_to_matrix(q), v)
-            x, y, d = self._project(v, az)
-            c.create_line(cx, cy, cx + x * rad, cy + y * rad, fill=col, width=3 if d >= 0 else 2, arrow="last")
-            c.create_text(cx + x * rad * 1.12, cy + y * rad * 1.12, text=name, fill=col, font=("TkDefaultFont", 10, "bold"))
-        if mode == "sphere":
-            g = r.get("accel") or [0, 0, 0]; n = math.sqrt(sum(v * v for v in g)) or 1.0
-            x, y, d = self._project([v / n for v in g], az)
-            c.create_line(cx, cy, cx + x * rad, cy + y * rad, fill="#ffd43b", width=3, arrow="last", dash=(4, 3))
-            c.create_text(cx + x * rad * 1.15, cy + y * rad * 1.15, text="g", fill="#ffd43b", font=("TkDefaultFont", 10, "bold"))
-            for k, (pt, name) in enumerate(self._view_data.get("points", [])):
-                n = math.sqrt(sum(v * v for v in pt)) or 1.0
-                x, y, d = self._project([v / n for v in pt], az)
-                col = SIDE_COLORS[k % len(SIDE_COLORS)]; rr = 7 if d >= 0 else 5
-                c.create_oval(cx + x * rad - rr, cy + y * rad - rr, cx + x * rad + rr, cy + y * rad + rr, fill=col, outline="white" if d >= 0 else "")
-                c.create_text(cx + x * rad + 10, cy + y * rad - 10, text=name, fill=col, anchor="w", font=("TkFixedFont", 8))
-            c.create_text(8, h - 8, anchor="sw", text="%d of 6 captured" % len(self._view_data.get("points", [])), fill="#adb5bd", font=("TkFixedFont", 9))
+        rpy = r.get("rpy", (0, 0, 0))
+        for k, v in zip(("roll", "pitch", "yaw"), rpy):
+            self.tiles[k].configure(text="%+7.1f°" % v if r.get("ok") else "-")
+        acc = r.get("accel", [0, 0, 0]); gy = r.get("gyro", [0, 0, 0])
+        self.lbl_health.configure(text=("streaming   accel %+6.2f %+6.2f %+6.2f m/s²   gyro %+6.3f %+6.3f %+6.3f rad/s" % (tuple(acc) + tuple(gy))) if r.get("ok") else "no data",
+                                  foreground=OK if r.get("ok") else BAD)
+        self._refresh_cards(r)
+        if self._cal is not None and self._cal.get("kind") == "accel":
+            self._draw_sides(self._wiz_view, r)
         else:
-            rpy = r.get("rpy", (0, 0, 0))
-            c.create_text(8, 6, anchor="nw", text="attitude  roll %+.1f  pitch %+.1f  yaw %+.1f" % tuple(rpy), fill="#adb5bd", font=("TkFixedFont", 9))
+            self._draw_live(r)
 
-    def _draw_level(self, r, cx, cy, R):
-        c = self.view
-        for k, f in enumerate((1.0, 0.66, 0.33)):
-            c.create_oval(cx - R * f, cy - R * f, cx + R * f, cy + R * f, outline="#3a4a5a" if k else "#6c7a89", width=1)
-        c.create_line(cx - R, cy, cx + R, cy, fill="#3a4a5a"); c.create_line(cx, cy - R, cx, cy + R, fill="#3a4a5a")
-        for deg, f in ((1, 0.33), (3, 0.66), (5, 1.0)):
-            c.create_text(cx + R * f + 2, cy - 8, text="%d\u00b0" % deg, fill="#6c7a89", anchor="w", font=("TkFixedFont", 8))
-        rpy = r.get("rpy", (0, 0, 0)); roll, pitch = rpy[0], rpy[1]
-        scale = R / 5.0                                                  # 5 degrees to the outer ring
-        bx = cx + max(-R, min(R, roll * scale)); by = cy - max(-R, min(R, pitch * scale))
-        within = abs(roll) < 1.0 and abs(pitch) < 1.0
-        c.create_oval(bx - 14, by - 14, bx + 14, by + 14, fill="#51cf66" if within else "#ffd43b", outline="white", width=2)
-        c.create_text(cx, cy + R + 16, text="bubble level   roll %+.2f\u00b0  pitch %+.2f\u00b0   %s" % (roll, pitch, "level" if within else "tilted"), fill="#e9ecef", font=("TkFixedFont", 9))
-        tag = self._view_data.get("label")
-        if tag:
-            c.create_text(8, 6, anchor="nw", text=tag, fill="#adb5bd", font=("TkFixedFont", 9))
+    def _draw_live(self, r):
+        c = self.box; c.delete("all"); w = int(c.winfo_width() or 600); h = int(c.winfo_height() or 300)
+        if w < 50 or h < 50:
+            w, h = 600, 300
+        rpy = r.get("rpy", (0, 0, 0))
+        R = S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0)
+        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, R, dim=not r.get("ok"))
+        c.create_text(8, 6, anchor="nw", text=self._imu_name(self.cur) if self.cur else "IMU", fill="#adb5bd", font=("TkFixedFont", 9))
+        c.create_text(w - 8, 6, anchor="ne", text="+X forward  +Y right  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
+        if not r.get("ok"):
+            c.create_text(w / 2, h - 10, text="no data", fill="#ff6b6b", font=("TkDefaultFont", 9))
 
-    def _draw_gyro(self, w, h):
-        c = self.view
-        traces = self._view_data.get("traces", [[], [], []]); bias = self._view_data.get("bias")
-        rows = 3; rh = (h - 24) / rows
-        c.create_text(8, 6, anchor="nw", text=self._view_data.get("label", "gyro rate while holding still (rad/s)"), fill="#adb5bd", font=("TkFixedFont", 9))
-        for i, (name, col) in enumerate((("X", "#ff6b6b"), ("Y", "#51cf66"), ("Z", "#4dabf7"))):
-            top = 24 + i * rh; mid = top + rh / 2
-            c.create_line(40, mid, w - 8, mid, fill="#3a4a5a")
-            c.create_text(8, mid, anchor="w", text=name, fill=col, font=("TkDefaultFont", 10, "bold"))
-            tr = traces[i] if i < len(traces) else []
-            if len(tr) > 1:
-                amp = max(0.02, max(abs(v) for v in tr) * 1.2)
-                pts = []
-                for k, v in enumerate(tr):
-                    pts += [40 + (w - 48) * k / max(1, len(tr) - 1), mid - (v / amp) * (rh / 2 - 4)]
-                c.create_line(*pts, fill=col, width=1)
-                if bias:
-                    yb = mid - (bias[i] / amp) * (rh / 2 - 4)
-                    c.create_line(40, yb, w - 8, yb, fill="white", dash=(3, 3))
-                    c.create_text(w - 10, yb - 8, anchor="e", text="bias %+.4f" % bias[i], fill="white", font=("TkFixedFont", 8))
-                c.create_text(w - 10, top + 8, anchor="ne", text="\u00b1%.3f" % amp, fill="#6c7a89", font=("TkFixedFont", 8))
+    def _draw_sides(self, view, r=None):
+        """The accelerometer calibration's live view: the robot IMU as it lies, large, with the side it is on named under it; to the
+        right the six positions, each with its picture, name and state (Suggested / Waiting / Hold still / Done, a circle that fills green)."""
+        c = self.box; c.delete("all"); w = int(c.winfo_width() or 600); h = int(c.winfo_height() or 300)
+        if w < 50 or h < 50:
+            w, h = 600, 300
+        r = r or (self.cur.last if self.cur else {}) or {}
+        rpy = r.get("rpy", (0, 0, 0))
+        lw = w * 0.5
+        draw_box(c, lw / 2, h / 2 - 6, min(lw, h) * 0.3, S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0), dim=not r.get("ok"))
+        captured = set(view.get("captured", [])); det = view.get("detected"); nxt = view.get("next"); hold = view.get("hold", 0.0); still = view.get("still")
+        caption = SIDE_LABELS.get(det, "") if det else ("Start here" if not captured else "")
+        c.create_text(lw / 2, h - 14, text=caption, fill="#e9ecef", font=("TkDefaultFont", 12, "bold"))
+        rh = h / 6.0; x0 = lw + 6
+        for i, (name, instr, _) in enumerate(S.SIX_SIDES):
+            y0 = i * rh; cy = y0 + rh / 2
+            if name in captured:
+                col, text, fill = DONE_COLOR, "Done", DONE_COLOR
+            elif det == name:
+                col, text, fill = HOLD_COLOR, ("Hold still ... %d%%" % int(hold * 100)) if still else "Keep it still", ""
+            elif nxt == name:
+                col, text, fill = NEXT_COLOR, "Suggested", ""
+            else:
+                col, text, fill = "#3a4a5a", "Waiting", ""
+            c.create_rectangle(x0, y0 + 2, w - 4, y0 + rh - 2, outline=col, width=2 if (name in captured or det == name or nxt == name) else 1)
+            draw_box(c, x0 + 36, cy, rh * 0.3, S.rpy_to_matrix(*S.SIDE_POSES[name]), axes=False, dim=name in captured)
+            c.create_text(x0 + 72, cy, anchor="w", text=SIDE_LABELS[name], fill="#e9ecef", font=("TkDefaultFont", 10, "bold"))
+            c.create_text(w - 36, cy, anchor="e", text=text, fill=col if col != "#3a4a5a" else "#8a94a0", font=("TkDefaultFont", 8))
+            rr = min(9, rh * 0.22)
+            c.create_oval(w - 30, cy - rr, w - 30 + 2 * rr, cy + rr, outline=col, width=2, fill=fill)
+            if det == name and name not in captured and hold > 0:
+                c.create_arc(w - 30, cy - rr, w - 30 + 2 * rr, cy + rr, start=90, extent=-360 * hold, fill=HOLD_COLOR, outline="")
 
-    def _draw_horizon(self, roll, pitch):
-        c = self.horizon; c.delete("all"); w, h = 220, 140; cx, cy = w / 2, h / 2
-        ph = cy + pitch * 1.5
-        a = math.radians(roll); dx, dy = math.cos(a) * 200, math.sin(a) * 200
-        c.create_polygon(cx - dx, ph - dy, cx + dx, ph + dy, cx + dx, ph + dy + 300, cx - dx, ph - dy + 300, fill="#6b4f2a", outline="")
-        c.create_polygon(cx - dx, ph - dy, cx + dx, ph + dy, cx + dx, ph + dy - 300, cx - dx, ph - dy - 300, fill="#2f6fb0", outline="")
-        c.create_line(cx - dx, ph - dy, cx + dx, ph + dy, fill="white", width=2)
-        c.create_line(cx - 30, cy, cx - 8, cy, fill="#ffd43b", width=3); c.create_line(cx + 8, cy, cx + 30, cy, fill="#ffd43b", width=3)
-        c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#ffd43b", outline="")
-        c.create_text(6, 6, anchor="nw", text="roll %+.1f  pitch %+.1f" % (roll, pitch), fill="#e9ecef", font=("TkFixedFont", 9))
+    def _draw_segments(self, n, fracs, colors):
+        """The six outlined bars above the live view: one per side, filled solid green when that side is done (yellow while it is held)."""
+        c = self.segbar; c.delete("all"); w = int(c.winfo_width() or 1000); h = int(c.winfo_height() or 22)
+        if w < 50:
+            w = 1000
+        gap = 6; sw = (w - gap * (n - 1)) / n
+        for i in range(n):
+            x0 = i * (sw + gap)
+            c.create_rectangle(x0 + 1, 2, x0 + sw - 1, h - 2, outline="#6c7a89", width=1, fill="")
+            if fracs[i] > 0:
+                c.create_rectangle(x0 + 1, 2, x0 + 1 + (sw - 2) * fracs[i], h - 2, fill=colors[i], outline="")
+            if n == len(S.SIX_SIDES):
+                c.create_text(x0 + sw / 2, h / 2, text=SIDE_LABELS[S.SIX_SIDES[i][0]], fill="#14181c" if fracs[i] >= 0.5 else "#adb5bd", font=("TkDefaultFont", 8))
 
     # ------------------------------------------------------------------ workers
     def _run(self, fn, what, quiet=False):
@@ -430,23 +577,27 @@ class SensorsPage(ttk.Frame):
                 self.app.log("sensors: no IMU selected")
             return
         if self._busy:
-            self.app.log("sensors: busy (%s)" % self._busy); return
+            if not quiet:
+                self.app.log("sensors: busy (%s)" % self._busy)
+            return
         self._busy = what; self.lbl_busy.configure(text=what + " ...")
         imu = self.cur
         def work():
             try:
                 text = fn(imu)
-                self.app.ui_call(self._done, text, None)
+                self.app.ui_call(self._done, text, None, what, quiet)
             except Exception as e:
-                self.app.ui_call(self._done, None, "%s: %s" % (what, e))
+                self.app.ui_call(self._done, None, "%s: %s" % (what, e), what, quiet)
         threading.Thread(target=work, daemon=True).start()
 
-    def _done(self, text, err):
+    def _done(self, text, err, what="", quiet=False):
         self._busy = False; self.lbl_busy.configure(text="")
         if err:
-            self.app.log("sensors: " + err); self._put("ERROR " + err)
+            self.app.log("sensors: " + err); self._put("ERROR " + err); self._action(False, err)
         elif text:
             self._put(text)
+            if not quiet:
+                self._action(True, "%s: %s" % (what, text.splitlines()[0] if text else "done"))
 
     def _put(self, text):
         self.txt.delete("1.0", "end"); self.txt.insert("1.0", text)
@@ -457,158 +608,283 @@ class SensorsPage(ttk.Frame):
 
     def _do_identify(self, imu):
         ident = imu.identity() if getattr(imu, "kind", "") != "vn100_serial" else {"serial": imu.serial, "firmware": imu.firmware}
+        if ident.get("serial"):
+            imu.serial_no = ident["serial"]                     # the key of this IMU's calibration record
         def put():
             for k, x in enumerate(self.imus):
                 if x is imu:
-                    vals = list(self.tree.item(str(k), "values")); vals[5] = str(ident.get("serial") or "-"); vals[6] = str(ident.get("firmware") or "-")
+                    vals = list(self.tree.item(str(k), "values")); vals[3] = str(ident.get("serial") or "-"); vals[4] = str(ident.get("firmware") or "-")
                     self.tree.item(str(k), values=vals)
         self.app.ui_call(put)
+        if imu is self.cur:
+            return self._do_read(imu)
         return None
 
     def _do_read(self, imu):
         rf = imu.read_ref_frame(); gain, bias = imu.read_gyro_cal()
+        def put():
+            if S.is_rotation(rf):
+                self._show_stored_mount(rf)
+                self.cal_state["accel"] = any(abs(rf[i][j] - (1.0 if i == j else 0.0)) > 1e-6 for i in range(3) for j in range(3)) or self.cal_state.get("accel") or False
+            else:
+                self.lbl_mount_stored.configure(text="stored in the IMU: not a rotation (invalid)")
+                self.cal_state["accel"] = False
+            self.cal_state["gyro"] = any(abs(v) > 1e-9 for v in bias)
+            self._refresh_cards(imu.last or {})
+        self.app.ui_call(put)
         self.app.log("sensors: read the IMU's stored calibration (%s)" % imu.host)
-        return self._fmt_matrix(rf, "Mount orientation (reference frame) stored in the IMU") + "\n\n" + self._fmt_matrix(gain, "Gyro gain") + \
+        (r, p, y), d = S.mount_from_matrix(rf) if S.is_rotation(rf) else ((0, 0, 0), 9.0)
+        head = "reference frame %s%s, gyro bias %s rad/s" % ("" if d < 0.02 else "near " if d < 0.3 else "not a 90\u00b0 rotation, nearest ", S.mount_label(r, p, y), " ".join("%+.5f" % v for v in bias))
+        return head + "\n" + self._fmt_matrix(rf, "Mount orientation (reference frame) stored in the IMU") + "\n\n" + self._fmt_matrix(gain, "Gyro gain") + \
             "\nGyro bias  " + " ".join("%+8.5f" % v for v in bias) + " rad/s"
 
     def _do_verify(self, imu):
         ok = imu.verify_ref_frame()
         self.app.log("sensors: verify %s" % ("done" if ok else "did not complete"))
-        return "Verify: the firmware compared the IMU's reference frame with the board's copy; see the faults line (mismatch / missing clear when they agree)."
+        if not ok:
+            raise RuntimeError("the firmware did not complete the verify (the command never went back to IDLE)")
+        faults = [f for f in (imu.read().get("faults") or []) if "REF_FRAME" in f]
+        if faults:
+            raise RuntimeError("the IMU's reference frame and the board's copy disagree: " + ", ".join(faults))
+        return "the IMU's reference frame agrees with the board's copy\n(the firmware compared them; no reference-frame fault is set)"
 
     def _do_mount(self, imu):
-        name = self.v_mount.get(); R = S.MOUNT_ORIENTATIONS[name]
+        r, p, y = self._mount_angles(); R = S.mount_rotation(r, p, y); name = S.mount_name(r, p, y); label = S.mount_label(r, p, y)
         ok = imu.write_ref_frame(R)
-        self.app.log("sensors: mount orientation %s written to %s (%s)" % (name, imu.host, "stored" if ok else "no confirmation from the firmware"))
-        return self._fmt_matrix(R, "Mount orientation %s written to the IMU" % name)
+        self.app.log("sensors: mount orientation %s (%s) written to %s (%s)" % (label, name, imu.host, "stored" if ok else "no confirmation from the firmware"))
+        if not ok:
+            raise RuntimeError("%s was sent but the firmware gave no confirmation" % label)
+        def put():
+            self.lbl_mount_stored.configure(text="stored in the IMU: %s" % label); self.cal_state["accel"] = True; self._stored = (r, p, y)
+            self._refresh_cards(imu.last or {})
+        self.app.ui_call(put)
+        return "%s (%s) stored in the IMU\n" % (label, name) + self._fmt_matrix(R, "reference frame")
 
-    def _do_level(self, imu):
-        self.app.ui_call(self._set_view, "level", {"label": "level horizon: the bubble is the tilt the IMU reads on a level surface"})
-        samples = self._capture(imu, 1.5)
-        g = [sum(s["accel"][i] for s in samples) / len(samples) for i in range(3)]
-        before = S._rpy_from_gravity(g)
-        trim = S.level_trim(g)
-        cur = imu.read_ref_frame()
-        new = S._mul(trim, cur)
-        ok = imu.write_ref_frame(new)
-        time.sleep(0.3)
-        aft = self._capture(imu, 0.5)
-        after = S._rpy_from_gravity([sum(s["accel"][i] for s in aft) / max(1, len(aft)) for i in range(3)])
-        self.app.log("sensors: level horizon trim written (%s)" % ("stored" if ok else "no confirmation"))
-        self.app.ui_call(self._set_view, "level", {"label": "level horizon: before roll %+.2f pitch %+.2f, after roll %+.2f pitch %+.2f" % (before[0], before[1], after[0], after[1])})
-        return self._fmt_matrix(trim, "Level trim") + "\n\n" + self._fmt_matrix(new, "New reference frame written to the IMU")
+    # ------------------------------------------------------------------ the calibrations (QGroundControl's three)
+    def _gravity_sign(self, imu, r):
+        """+1 when the IMU reports gravity, -1 when it reports the specific force; the table's convention, checked against the
+        attitude the sensor reports when it is near level (z must then read down)."""
+        sign = S.GRAVITY_SIGN.get(getattr(imu, "kind", ""), 1)
+        rpy = r.get("rpy", (0, 0, 0)); acc = r.get("accel", [0, 0, 0])
+        if r.get("ok") and abs(rpy[0]) < 15 and abs(rpy[1]) < 15 and abs(acc[2]) > 0.5 * S.G:
+            seen = 1 if acc[2] > 0 else -1
+            if seen != sign:
+                self.app.log("sensors: the IMU reports %s at rest (z %+.1f while level); using that" % ("gravity" if seen > 0 else "the specific force", acc[2]))
+                sign = seen
+        return sign
 
-    @staticmethod
-    def _capture(imu, seconds, progress=None, on_sample=None):
-        out = []; t0 = time.monotonic()
-        while time.monotonic() - t0 < seconds:
-            s = imu.read(); out.append(s); time.sleep(0.02)
-            if on_sample:
-                on_sample(s)
-            if progress:
-                progress(min(1.0, (time.monotonic() - t0) / seconds))
-        return out
+    def _wizard_open(self, kind):
+        """A calibration starts: the other Calibrate buttons wait; the card shows its bar (gyro, level) or the live view turns into
+        the six positions with the bars above it (accel)."""
+        self._wiz_view = {"kind": kind}
+        for b in self.cal_buttons.values():
+            b.state(["disabled"])
+        if kind == "accel":
+            self.segbar.pack(fill="x", before=self.box); self.banner.pack(anchor="w", before=self.box); self.banner2.pack(anchor="w", before=self.box)
+            self.banner.configure(text="Ready to calibrate", foreground=T.TEXT)
+            self.banner2.configure(text="Put the robot IMU on each of its sides, in any order, and hold it still on each. Cancel in the Accelerometer card stops it.")
+        else:
+            cp = self.cardp[kind]
+            cp["bar"].configure(value=0.0); cp["frame"].pack(fill="x", pady=(4, 0), before=self.lbl_when[kind]); cp["msg"].pack(anchor="w", before=self.lbl_when[kind])
+        self.cal_buttons[kind].configure(text="Cancel", command=self._wizard_close); self.cal_buttons[kind].state(["!disabled"])
 
-    def _gyro_point(self, g):
-        tr = self._view_data.setdefault("traces", [[], [], []])
-        for i in range(3):
-            tr[i].append(g[i])
-            if len(tr[i]) > 400:
-                del tr[i][0]
+    def _wizard_close(self):
+        if self._cal is not None:
+            self._cal["stop"].set(); self._cal = None
+        self._busy = False; self.lbl_busy.configure(text="")
+        self.segbar.pack_forget(); self.banner.pack_forget(); self.banner2.pack_forget()
+        for key, cp in self.cardp.items():
+            cp["frame"].pack_forget(); cp["msg"].pack_forget(); cp["msg"].configure(text="")
+            self.cal_buttons[key].configure(text="Calibrate", command={"gyro": self._start_gyro, "accel": self._start_accel, "level": self._start_level}[key])
+            self.cal_buttons[key].state(["!disabled"])
+        self._wiz_view = {}
+        if self.cur is not None:
+            self._draw_live(self.cur.last or {})
 
-    def _set_view(self, mode, data=None):
-        self._view_mode = mode; self._view_data = dict(data or {})
-
-    # ------------------------------------------------------------------ the two wizards (panels, not windows)
-    def _wizard_clear(self):
-        for w in self.wiz.winfo_children():
-            w.destroy()
-        self._view_mode = "attitude"; self._view_data = {}
-
-    def _start_six_sides(self):
-        if self.cur is None or self._busy:
-            return
-        self._wizard_clear()
-        state = {"i": 0, "measured": []}
-        self._view_mode = "sphere"; self._view_data = {"points": []}
-        ttk.Label(self.wiz, text="Orientation calibration: place the robot as asked, keep it still, press Capture. Six placements.", wraplength=420, justify="left").pack(anchor="w")
-        lbl = ttk.Label(self.wiz, text="", font=("TkDefaultFont", 11, "bold")); lbl.pack(anchor="w", pady=(4, 0))
-        pb = ttk.Progressbar(self.wiz, length=300, mode="determinate", maximum=1.0); pb.pack(anchor="w", pady=2)
-        sides = ttk.Label(self.wiz, text="", foreground=MUTED); sides.pack(anchor="w")
-        btns = ttk.Frame(self.wiz); btns.pack(anchor="w", pady=4)
-        def show():
-            if state["i"] < len(S.SIX_SIDES):
-                name, instr, _ = S.SIX_SIDES[state["i"]]
-                lbl.configure(text="%d of 6: %s" % (state["i"] + 1, instr))
-            sides.configure(text="done: " + ", ".join(n for n, _, _ in S.SIX_SIDES[:state["i"]]))
-        def capture():
-            if self._busy:
-                return
-            imu = self.cur; self._busy = "capturing"; self.lbl_busy.configure(text="hold still ...")
-            def work():
-                try:
-                    samples = self._capture(imu, 2.0, lambda f: self.app.ui_call(pb.configure, {"value": f}))
-                    still = S.stillness([s["gyro"] for s in samples])
-                    g = [sum(s["accel"][i] for s in samples) / len(samples) for i in range(3)]
-                    def after():
-                        self._busy = False; self.lbl_busy.configure(text="")
-                        if still > 0.05:
-                            self.app.log("sensors: moved during the capture (%.3f rad/s), try again" % still); return
-                        state["measured"].append(g); state["i"] += 1; pb.configure(value=0)
-                        self._view_data.setdefault("points", []).append((g, S.SIX_SIDES[state["i"] - 1][0]))
-                        if state["i"] >= len(S.SIX_SIDES):
-                            finish()
-                        else:
-                            show()
-                    self.app.ui_call(after)
-                except Exception as e:
-                    self.app.ui_call(self._done, None, "capture: %s" % e)
-            threading.Thread(target=work, daemon=True).start()
-        def finish():
-            expected = [e for _, _, e in S.SIX_SIDES]
+    def _cal_loop(self, imu, machine, on_state, on_done, rate_hz=50.0, feed=None, kind=None):
+        """The worker of a calibration: reads the IMU at rate_hz, feeds the state machine, reports its state to the page about ten
+        times a second and the result when it is done or stopped."""
+        stop = threading.Event(); self._cal = {"stop": stop, "machine": machine, "kind": kind}
+        def work():
+            t0 = time.monotonic(); last = 0.0
             try:
-                R = S.fit_rotation(state["measured"], expected)
+                while not stop.is_set():
+                    r = imu.read(); t = time.monotonic() - t0
+                    st = feed(machine, t, r) if feed else machine.feed(t, r.get("accel", [0, 0, 0]), r.get("gyro", [0, 0, 0]))
+                    if st.get("done") or st.get("just") or st.get("moved") or t - last > 0.1:
+                        last = t; self.app.ui_call(on_state, dict(st), r)
+                    if st.get("done"):
+                        self.app.ui_call(on_done, machine); return
+                    time.sleep(1.0 / rate_hz)
             except Exception as e:
-                self._put("fit failed: %s" % e); return
-            resid = max(math.sqrt(sum((a - b) ** 2 for a, b in zip(S.apply(R, m), e))) for m, e in zip(state["measured"], expected))
-            self._put(self._fmt_matrix(R, "Fitted mount orientation (residual %.3f m/s², rotation %s)" % (resid, "ok" if S.is_rotation(R) else "NOT a rotation")))
-            lbl.configure(text="Done. Write it to the IMU?")
-            for w in btns.winfo_children():
-                w.destroy()
-            ttk.Button(btns, text="Write to IMU", command=lambda: self._run(lambda imu: (imu.write_ref_frame(R), self._fmt_matrix(R, "Written to the IMU"))[1], "writing the fitted orientation")).pack(side="left")
-            ttk.Button(btns, text="Discard", command=self._wizard_clear).pack(side="left", padx=4)
-        ttk.Button(btns, text="Capture", command=capture).pack(side="left")
-        ttk.Button(btns, text="Cancel", command=self._wizard_clear).pack(side="left", padx=4)
-        show()
+                self.app.ui_call(self._cal_error, "%s" % e)
+        threading.Thread(target=work, daemon=True).start()
 
-    def _start_gyro(self):
-        if self.cur is None or self._busy:
+    def _cal_error(self, msg):
+        self.app.log("sensors: calibration stopped: " + msg)
+        kind = (self._cal or {}).get("kind")
+        self._cal = None
+        if kind in self.cardp:
+            self.cardp[kind]["msg"].configure(text="Stopped: " + msg, fg=BAD)
+        else:
+            self.banner.configure(text="Calibration stopped: " + msg, foreground=BAD)
+
+    def _can_start(self):
+        if self.cur is None:
+            self.app.log("sensors: no IMU selected"); return False
+        if self._busy or self._cal is not None:
+            self.app.log("sensors: busy (%s)" % (self._busy or "a calibration is running")); return False
+        r = self.cur.last or self.cur.read()
+        if not r.get("ok"):
+            self.app.log("sensors: the IMU sends no data; nothing to calibrate"); return False
+        return True
+
+    # ---- accelerometer: the six sides, detected, held still, captured; the fit stored
+    def _start_accel(self):
+        if not self._can_start():
             return
-        self._wizard_clear()
-        self._view_mode = "gyro"; self._view_data = {"traces": [[], [], []]}
-        ttk.Label(self.wiz, text="Gyroscope calibration: leave the robot completely still for 5 seconds.", wraplength=420, justify="left").pack(anchor="w")
-        pb = ttk.Progressbar(self.wiz, length=300, mode="determinate", maximum=1.0); pb.pack(anchor="w", pady=4)
-        btns = ttk.Frame(self.wiz); btns.pack(anchor="w")
-        def start():
-            imu = self.cur; self._busy = "gyro capture"; self.lbl_busy.configure(text="hold still ...")
-            def work():
-                try:
-                    samples = self._capture(imu, 5.0, lambda f: self.app.ui_call(pb.configure, {"value": f}), on_sample=lambda s: self.app.ui_call(self._gyro_point, s["gyro"]))
-                    gy = [s["gyro"] for s in samples]; still = S.stillness(gy); bias = S.gyro_bias(gy)
-                    def after():
-                        self._busy = False; self.lbl_busy.configure(text="")
-                        self._view_data["bias"] = list(bias); self._view_data["label"] = "gyro rate held still: the dashed lines are the bias to store"
-                        if still > 0.05:
-                            self._put("moved during the capture (%.3f rad/s peak to peak); try again" % still); return
-                        self._put("Gyro bias  %s rad/s  (stillness %.4f)" % (" ".join("%+8.5f" % v for v in bias), still))
-                        for w in btns.winfo_children():
-                            w.destroy()
-                        gain = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
-                        ttk.Button(btns, text="Write to IMU", command=lambda: self._run(lambda imu: (imu.write_gyro_cal(gain, bias), "Gyro bias written to the IMU: %s" % (" ".join("%+8.5f" % v for v in bias)))[1], "writing the gyro bias")).pack(side="left")
-                        ttk.Button(btns, text="Discard", command=self._wizard_clear).pack(side="left", padx=4)
-                    self.app.ui_call(after)
-                except Exception as e:
-                    self.app.ui_call(self._done, None, "gyro capture: %s" % e)
-            threading.Thread(target=work, daemon=True).start()
-        ttk.Button(btns, text="Start", command=start).pack(side="left")
-        ttk.Button(btns, text="Cancel", command=self._wizard_clear).pack(side="left", padx=4)
+        if self._stored is not None and self._stored != self._mount_angles():
+            r, p, y = self._mount_angles()
+            self.app.log("sensors: the orientation drop-downs say %s but the IMU stores %s: Write to IMU first (the sides are detected in the stored orientation)"
+                         % (S.mount_label(r, p, y), S.mount_label(*self._stored)))
+            self._put("The IMU reports in the mount orientation it stores (%s); the drop-downs say %s.\nWrite to IMU first, so the six sides are "
+                      "detected the right way round, then calibrate the accelerometer." % (S.mount_label(*self._stored), S.mount_label(r, p, y)))
+            self.bell(); return
+        imu = self.cur; r = imu.last or imu.read(); sign = self._gravity_sign(imu, r)
+        self._wizard_open("accel")
+        self._busy = "accelerometer calibration"; self.lbl_busy.configure(text="")
+        machine = S.SixSideCalibration(sign=sign)
+        self._wiz_view.update({"captured": [], "detected": None, "next": SIDE_ORDER[0], "hold": 0.0})
+        self._draw_segments(6, [0.0] * 6, [DONE_COLOR] * 6); self._draw_sides(self._wiz_view, r)
+        self._cal_loop(imu, machine, self._accel_state, self._accel_done, kind="accel")
+
+    def _accel_state(self, st, r):
+        if self._cal is None:
+            return
+        self._wiz_view.update(st)
+        captured = st.get("captured", []); det = st.get("detected"); hold = st.get("hold", 0.0)
+        fr = [1.0 if n in captured else (hold if det == n else 0.0) for n in SIDE_ORDER]
+        cols = [DONE_COLOR if n in captured else HOLD_COLOR for n in SIDE_ORDER]
+        self._draw_segments(6, fr, cols); self._draw_sides(self._wiz_view, r)
+        if det and det not in captured:
+            self.banner.configure(text="%s - hold the robot IMU still" % SIDE_LABELS[det], foreground=HOLD_COLOR)
+        elif det in captured and st.get("next"):
+            self.banner.configure(text="%s done. Next: %s" % (SIDE_LABELS[det], SIDE_LABELS[st["next"]]), foreground=T.TEXT)
+        else:
+            self.banner.configure(text="Put the robot IMU on a side: %s" % SIDE_LABELS.get(st.get("next"), ""), foreground=T.TEXT)
+        self.banner2.configure(text="%d of 6 sides done, in any order; the suggested next side is outlined blue, a side being held fills yellow, a done side is green." % len(captured))
+        if st.get("just"):
+            self.app.log("sensors: side captured: %s" % st["just"])
+        if st.get("moved"):
+            self.app.log("sensors: moved while holding %s; that side starts over" % det)
+
+    def _accel_done(self, machine):
+        if self._cal is None:
+            return
+        self._cal = None
+        try:
+            R, resid = machine.fit()
+        except Exception as e:
+            self.banner.configure(text="The fit failed: %s" % e, foreground=BAD); self._busy = False; return
+        self._draw_segments(6, [1.0] * 6, [DONE_COLOR] * 6)
+        good = S.is_rotation(R) and resid < 1.0
+        err = math.degrees(math.acos(max(-1.0, min(1.0, (R[0][0] + R[1][1] + R[2][2] - 1.0) / 2.0))))      # the angle of the correction
+        self._put(self._fmt_matrix(R, "Fitted correction to the stored mount orientation (%.2f deg, residual %.3f m/s², rotation %s)" % (err, resid, "ok" if S.is_rotation(R) else "NOT a rotation")))
+        if not good:
+            self.banner.configure(text="All six sides captured, but the fit is poor (residual %.2f m/s²): press Calibrate again." % resid, foreground=BAD)
+            self._busy = False; self.cal_buttons["accel"].configure(text="Calibrate", command=self._start_accel); return
+        self.banner.configure(text="All six sides captured: the mounting is %.2f° off the stored orientation (residual %.2f m/s²); storing it in the IMU ..." % (err, resid), foreground=OK)
+        def fn(imu):
+            cur = imu.read_ref_frame(); new = S._mul(R, cur)                    # the IMU reports through cur: the fit corrects it
+            ok = imu.write_ref_frame(new)
+            if not ok:
+                self.app.ui_call(self._wizard_close)
+                raise RuntimeError("the corrected mount orientation was sent but the firmware gave no confirmation")
+            def put():
+                self._show_stored_mount(new); self._mark("accel", {"residual": round(resid, 4), "correction_deg": round(err, 3)})
+                self.app.log("sensors: accelerometer calibrated, mounting stored in the IMU")
+                self._wizard_close()
+            self.app.ui_call(put)
+            return "accelerometer calibrated: mounting %.2f\u00b0 off the stored orientation corrected, residual %.2f m/s\u00b2\n" % (err, resid) + self._fmt_matrix(new, "Mount orientation written to the IMU")
+        self._busy = False; self._run(fn, "Accelerometer calibration")
+
+    # ---- gyroscope: keep still, then the bias is stored
+    def _start_gyro(self):
+        if not self._can_start():
+            return
+        imu = self.cur
+        self._wizard_open("gyro")
+        self._busy = "gyroscope calibration"
+        self.cardp["gyro"]["msg"].configure(text="Keep the robot IMU still", fg=T.TEXT)
+        machine = S.StillCapture(5.0)
+        self._cal_loop(imu, machine, self._still_state, self._gyro_done, feed=lambda m, t, r: m.feed(t, r.get("accel", [0, 0, 0]), r.get("gyro", [0, 0, 0]), r.get("rpy", (0, 0, 0))), kind="gyro")
+
+    def _still_state(self, st, r):
+        if self._cal is None:
+            return
+        cp = self.cardp[self._cal["kind"]]; level = self._cal["kind"] == "level"
+        cp["bar"].configure(value=st.get("frac", 0.0))
+        if st.get("moved"):
+            cp["msg"].configure(text="It moved - keep the robot IMU still; starting over", fg=HOLD_COLOR)
+        elif st.get("tilted"):
+            cp["msg"].configure(text="Hold the robot IMU level (roll %+.1f, pitch %+.1f)" % tuple(r.get("rpy", (0, 0, 0))[:2]), fg=HOLD_COLOR)
+        elif st.get("still"):
+            cp["msg"].configure(text="Hold the robot IMU level and still ..." if level else "Keep the robot IMU still ...", fg=T.TEXT)
+        else:
+            cp["msg"].configure(text="Hold the robot IMU level" if level else "Keep the robot IMU still", fg=HOLD_COLOR)
+
+    def _gyro_done(self, machine):
+        if self._cal is None:
+            return
+        self._cal = None
+        _, bias, samples = machine.result(); still = S.stillness(samples)
+        self._put("Gyro bias  %s rad/s  (stillness %.4f rad/s peak to peak over 5 s)" % (" ".join("%+8.5f" % v for v in bias), still))
+        self.cardp["gyro"]["msg"].configure(text="Storing the bias in the IMU ...", fg=T.TEXT)
+        gain = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
+        def fn(imu):
+            ok = imu.write_gyro_cal(gain, list(bias))
+            if not ok:
+                self.app.ui_call(self._wizard_close)
+                raise RuntimeError("the gyro bias was sent but the firmware gave no confirmation")
+            def put():
+                self._mark("gyro", {"bias": [round(v, 6) for v in bias]})
+                self.app.log("sensors: gyroscope calibrated, bias %s stored in the IMU" % " ".join("%+.5f" % v for v in bias))
+                self._wizard_close()
+            self.app.ui_call(put)
+            return "gyroscope calibrated: bias %s rad/s stored in the IMU" % " ".join("%+.5f" % v for v in bias)
+        self._busy = False; self._run(fn, "Gyroscope calibration")
+
+    # ---- level horizon: hold level, then the trim is stored
+    def _start_level(self):
+        if not self._can_start():
+            return
+        imu = self.cur; r = imu.last or imu.read(); sign = self._gravity_sign(imu, r)
+        self._wizard_open("level")
+        self._busy = "level horizon calibration"
+        self.cardp["level"]["msg"].configure(text="Hold the robot IMU level", fg=T.TEXT)
+        machine = S.StillCapture(1.5, level=True, sign=sign)
+        self._cal_loop(imu, machine, self._still_state, self._level_done, feed=lambda m, t, r: m.feed(t, r.get("accel", [0, 0, 0]), r.get("gyro", [0, 0, 0]), r.get("rpy", (0, 0, 0))), kind="level")
+
+    def _level_done(self, machine):
+        if self._cal is None:
+            return
+        self._cal = None
+        g, _, _ = machine.result(); before = S._rpy_from_gravity(g)
+        self.cardp["level"]["msg"].configure(text="Storing the level trim in the IMU ...", fg=T.TEXT)
+        def fn(imu):
+            trim = S.level_trim(g); cur = imu.read_ref_frame(); new = S._mul(trim, cur)
+            ok = imu.write_ref_frame(new); time.sleep(0.3)
+            if not ok:
+                self.app.ui_call(self._wizard_close)
+                raise RuntimeError("the level trim was sent but the firmware gave no confirmation")
+            aft = [imu.read() for _ in range(10)]
+            after = S._rpy_from_gravity([machine.sign * sum(s["accel"][i] for s in aft) / max(1, len(aft)) for i in range(3)])
+            self.app.log("sensors: level horizon calibrated: roll %+.2f pitch %+.2f before, %+.2f %+.2f after; stored in the IMU%s" % (
+                before[0], before[1], after[0], after[1], "" if ok else " (no confirmation)"))
+            def put():
+                self._mark("level", {"before": [round(before[0], 3), round(before[1], 3)], "after": [round(after[0], 3), round(after[1], 3)]})
+                self._wizard_close()
+            self.app.ui_call(put)
+            return "level horizon calibrated: roll %+.2f pitch %+.2f before, %+.2f %+.2f after\n" % (before[0], before[1], after[0], after[1]) + \
+                self._fmt_matrix(trim, "Level trim") + "\n\n" + self._fmt_matrix(new, "New reference frame written to the IMU")
+        self._busy = False; self._run(fn, "Level horizon")

@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.59"
+__version__ = "0.8.63"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -707,6 +707,7 @@ class AxonMaster:
         self.HIST_S = 120.0                                   # seconds of full-rate history kept
         self.hist_n = int(self.HIST_S / D.CYCLE_PERIOD_S)
         self.hist_t = deque(maxlen=self.hist_n)               # monotonic time of each sample
+        self.hist_count = 0                                   # samples recorded since the start (the ring forgets, this does not)
         # repeated-frame watch: the slave's packet_counter should step every cycle; a repeat means our
         # frame did not reach the slave before it refreshed its data (frames arriving in bunches, a
         # USB adapter trait) and the slave counts the same event in ecat_miss_count
@@ -1669,6 +1670,7 @@ class AxonMaster:
         the columns stay aligned with hist_t however long the ring has been full."""
         now = time.monotonic()
         self.hist_t.append(now)
+        self.hist_count += 1
         n = len(self.hist_t)
         seen = set()
         for k, v in tele.items():
@@ -1697,12 +1699,37 @@ class AxonMaster:
             if k not in seen:
                 d.append(float("nan"))
 
+    def history_tail(self, names, n):
+        """The last n samples of the time column and of each named column, copied under the lock. The copy is bounded by n (not the
+        ring's two minutes), so the cycle thread, which needs the same lock for every exchange, is held off for microseconds: copying
+        the whole ring here let the drives miss process-data deadlines and fault on the rig (0.8.61)."""
+        from itertools import islice
+        with self.lock:
+            total = len(self.hist_t)
+            n = max(0, min(int(n), total))
+            start = total - n
+            ts = list(islice(self.hist_t, start, total))
+            cols = {}
+            for nme in names:
+                d = self.hist.get(nme)
+                if d is None:
+                    cols[nme] = []
+                else:
+                    ln = len(d); s0 = max(0, ln - n)
+                    cols[nme] = list(islice(d, s0, ln))
+        return ts, cols
+
     def history_window(self, names, t_end_offset_s, window_s, max_points=1200):
         """Return (t_rel list, {name: values}) for the window ending t_end_offset_s before the newest sample.
-        Decimated to about max_points by min/max pairs so spikes survive."""
-        with self.lock:
-            ts = list(self.hist_t)
-            cols = {n: list(self.hist.get(n, [])) for n in names}
+        Decimated to about max_points by min/max pairs so spikes survive. Only the samples the window needs are copied (see history_tail)."""
+        rate = 400.0
+        try:
+            if len(self.hist_t) > 10:
+                rate = max(50.0, (len(self.hist_t) - 1) / max(1e-3, self.hist_t[-1] - self.hist_t[0]))
+        except Exception:
+            pass
+        need = int((window_s + max(0.0, t_end_offset_s)) * rate) + 40
+        ts, cols = self.history_tail(names, need)
         if not ts:
             return [], {n: [] for n in names}
         t_end = ts[-1] - t_end_offset_s

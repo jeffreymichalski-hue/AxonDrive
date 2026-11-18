@@ -347,29 +347,39 @@ class SessionRecorder:
                 last_t = m.hist_t[-1] if m.hist_t else None
             fh = open(path, "w", encoding="utf-8")
             fh.write("t_s," + ",".join(keys) + "\n")
-            self._state[lab] = {"m": m, "keys": keys, "last_t": last_t, "fh": fh, "t0": None, "rows": 0}
+            self._state[lab] = {"m": m, "keys": keys, "last_t": last_t, "fh": fh, "t0": None, "rows": 0, "last_count": getattr(m, "hist_count", 0)}
             self.paths[lab] = path
         self._thread = threading.Thread(target=self._loop, daemon=True); self._thread.start()
 
     def _drain(self):
-        """0.8.31's drain, kept on purpose: the whole ring is copied under the master's lock and the new tail written. Two cheaper
-        drains (0.8.32: read the new tail in place; 0.8.39: a per-sample tap) both froze the window on the cold-start test; this one never has."""
+        """Copy only the samples recorded since the last pass (by the master's running count), under the lock for microseconds, and
+        write them. Copying the whole two-minute ring under the lock (0.8.31 to 0.8.60) held the cycle thread off and let the drives
+        miss process-data deadlines on the rig (0.8.61). The 0.8.32/0.8.39 freezes once blamed on the recorder were the Tk layout storm."""
         for lab, st in self._state.items():
             m = st["m"]
-            with m.lock:
-                ts = list(m.hist_t)
-                cols = {k: list(m.hist[k]) for k in st["keys"] if k in m.hist}
-            start = 0
-            if st["last_t"] is not None:
-                while start < len(ts) and ts[start] <= st["last_t"]:
-                    start += 1
-            if start >= len(ts):
+            count = getattr(m, "hist_count", None)
+            if count is None:                                     # a master without the counter (tests' fakes): the whole ring, as before
+                with m.lock:
+                    ts = list(m.hist_t); cols = {k: list(m.hist[k]) for k in st["keys"] if k in m.hist}
+                start = 0
+                if st["last_t"] is not None:
+                    while start < len(ts) and ts[start] <= st["last_t"]:
+                        start += 1
+                keep = len(ts) - start
+                ts = ts[start:]; cols = {k: v[len(v) - keep:] if keep <= len(v) else v for k, v in cols.items()}
+            else:
+                new = count - st.get("last_count", 0)
+                if new <= 0:
+                    continue
+                ts, cols = m.history_tail(st["keys"], new)
+                st["last_count"] = count
+            if not ts:
                 continue
             if st["t0"] is None:
-                st["t0"] = ts[start]
+                st["t0"] = ts[0]
             n = len(ts)
             lines = []
-            for i in range(start, n):
+            for i in range(n):
                 lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"]))
             st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
 

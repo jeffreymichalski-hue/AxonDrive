@@ -32,6 +32,7 @@ class W:
         W._count += 1
         self._w = ((master._w + ".") if isinstance(master, W) else ".") + "w%d" % W._count       # as in Tk: the widget's path; a child's path is built from the master's,
         self.master, self.opts, self.calls, self.binds, self.kids = master, dict(k), [], {}, []   # so a subclass that overwrites _w breaks its own children
+        self._name = "w%d" % W._count                      # as in Tk: a widget's own name is a string, so a method called _name is shadowed (0.8.63's crash)
         if isinstance(master, W):
             master.kids.append(self)
         if isinstance(k.get("textvariable"), Var):
@@ -347,7 +348,9 @@ def test_floating_window_default_move_resize_fit():
     homes = []
     w = LS.FloatingWindow(app, bounds, lambda: homes.append(1))
     w.apply_default()
-    assert w.mode == "default" and w.rect == WF.clamp_rect(WF.centered_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)
+    assert w.mode == "default" and w.rect == WF.clamp_rect(WF.fit_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)    # opens filling the frame (0.8.60)
+    w.compact()                                                       # the centered 3/4 size: room to move it around
+    assert w.mode == "compact" and w.rect == WF.clamp_rect(WF.centered_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)
     x, y, ww, hh = w.rect
     w._start("move", Ev(x_root=500, y_root=500))
     w._motion(Ev(x_root=540, y_root=520))
@@ -366,10 +369,10 @@ def test_floating_window_default_move_resize_fit():
     w._start("nw", Ev(x_root=0, y_root=0))
     w._motion(Ev(x_root=-10000, y_root=-10000))                       # the top left edge stops at the frame
     assert w.rect[0] == 0 and w.rect[1] == 66
-    w.toggle_fit()
+    w.toggle_fit()                                                    # from a custom size: fill the frame
     assert w.mode == "fit" and w.rect == WF.clamp_rect(WF.fit_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)
-    w.toggle_fit()
-    assert w.mode == "default"
+    w.toggle_fit()                                                    # and back to the centered 3/4
+    assert w.mode == "compact" and w.rect == WF.clamp_rect(WF.centered_rect(bounds()), bounds(), LS.MIN_W, LS.MIN_H)
     w.apply((100, 100, 1000, 700)); w.mode = "custom"
     bounds = lambda: (0, 66, 800, 600)                                # the frame shrank: a hand-placed window stays inside
     w._bounds = bounds
@@ -1139,8 +1142,8 @@ def test_rescan_keeps_the_loaded_configuration():
         M.settings_path = old
 
 
-# ------------------------------------------------------------------ the Sensors page
-def test_sensors_page_lists_the_simulated_vn100():
+# ------------------------------------------------------------------ the Monitor window
+def test_monitor_window_reads_bounded_history_on_its_own():
     G = _gui()
     tmp = tempfile.mkdtemp(); old = M.settings_path
     M.settings_path = lambda: os.path.join(tmp, "s.json")
@@ -1149,28 +1152,130 @@ def test_sensors_page_lists_the_simulated_vn100():
         from src.master import AxonMaster, SimBackend
         m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
         try:
+            time.sleep(0.4)
+            app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
+            w = app.open_monitor_window()
+            assert app.monitor_window is w and w.v_motor.get() == "node 1" and len(w.vars) > 20
+            w._preset("Physical"); assert "actuator__position__fxp_rad" in w.selected
+            w._tick()                                                                             # draws from a bounded window copy
+            assert "samples in view" in w.lbl.opts["text"]
+            assert app.open_monitor_window() is w                                                 # one window, raised
+            w.close(); assert app.monitor_window is None
+            # the result panel's modality is a blocker frame, not a grab
+            src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui_test.py")).read()
+            body = src[src.index("    def _show_result_screen(self):"):src.index("    def _next_dut(self):")]
+            assert "grab_set()" not in body and "blocker" not in body                         # neither a grab nor a cover: the page stays visible
+            app.result_screen = W(); app.step = 5
+            assert app.result_up(nudge=False) and app._run_test() is None
+            app.goto(0); assert app.step == 5                                                   # the sidebar refuses while the result waits
+            app._hide_result_screen(); assert not app.result_up()
+        finally:
+            m.stop()
+    finally:
+        M.settings_path = old
+
+
+# ------------------------------------------------------------------ the Sensors page
+def _drain(app, seconds, until=None):
+    """Run the Tk side of the page by hand: drain ui_call for up to seconds, or until until() says so."""
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        app._drain_ui_calls()
+        if until and until():
+            return True
+        time.sleep(0.02)
+    app._drain_ui_calls()
+    return bool(until and until())
+
+
+def test_sensors_page_lists_the_simulated_vn100():
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    from src import gui_sensors as GSn
+    old_rec = GSn.records_path; GSn.records_path = lambda: os.path.join(tmp, "imu_calibrations.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        from src.master import AxonMaster, SimBackend
+        from src import sensors as S
+        m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
+        try:
             time.sleep(0.2)
             app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
             page = app.page_widgets[CP.PAGE["sensors"]]
             page.refresh()
             assert len(page.imus) == 1 and page.cur is page.imus[0] and page.cur.kind == "vn100"
+            assert page.tree.items["0"]["values"][:2] == ("VectorNav VN100", "EtherCAT, node 1 (UART)")        # the table: name and interface
+            assert _drain(app, 3.0, lambda: page._stored is not None)                                            # identity read, then the stored calibration
+            assert page._stored == (0, 0, 0) and "No rotation" in page.lbl_mount.opts["text"] and page.tree.items["0"]["values"][3] == "100425"
+            assert page._rec_key() == "serial:100425"
             r = page.cur.read(); page._show(r)
-            assert "streaming" in page.v["health"].opts["text"] and page.badges["orientation"].opts["bg"] == "#2b8a3e"
-            assert page.simrow.calls and page.simrow.calls[-1][0] == "pack"                         # the simulated tilt row shows for a simulated IMU
+            assert "streaming" in page.lbl_health.opts["text"] and page.tiles["roll"].opts["text"].endswith("\u00b0")     # the ROLL / PITCH / YAW tiles
+            assert page.badges["accel"].opts["text"] == "Uncalibrated" and page.badges["gyro"].opts["text"] == "Uncalibrated"   # identity frame, zero bias
+            assert page.radios["gyro"].called("create_oval")[-1][2].get("fill") == ""                           # the empty circle
+            assert page.box.called("create_polygon") and page.box.called("create_line")                          # the box with its arrows
+            assert page.simrow.calls and page.simrow.calls[-1][0] == "pack"                                      # the simulated placement row shows for a simulated IMU
             page.v_sim_roll.set(15.0); page._sim_tilt(); assert m.b.imu_pose == [15.0, 0.0, 0.0]
-            page._sim_place((0, 90, 0)); assert m.b.imu_pose == [0, 90, 0]
-            for mode, data in (("attitude", {}), ("sphere", {"points": [([0, 0, 9.8], "level"), ([9.8, 0, 0], "nose down")]}),
-                               ("gyro", {"traces": [[0.01, 0.012], [-0.008, -0.007], [0.004, 0.004]], "bias": [0.011, -0.0075, 0.004]}), ("level", {"label": "x"})):
-                page._set_view(mode, data); page._draw_view(page.cur.read())                        # every drawing draws without error
-            page._wizard_clear(); assert page._view_mode == "attitude"
-            # the simulator window draws the IMU under the motors, from the same simulated IMU
+            page._sim_place((0, 90, 0)); assert m.b.imu_pose == [0, 90, 0]; page._sim_place((0, 0, 0))
+            # the mount orientation from the three drop-downs, compiled as QGroundControl names it
+            page.v_roll.set("180"); page.v_yaw.set("90"); page._compile_mount()
+            assert page.v_mount.get() == "ROTATION_ROLL_180_YAW_90" and page.lbl_mount.opts["text"].startswith("Roll 180\u00b0, Yaw 90\u00b0")
+            # the accelerometer calibration refuses while the drop-downs differ from what the IMU stores
+            page._start_accel(); assert page._cal is None and "Write to IMU first" in page.txt.get()
+            # write the mount the simulated IMU really has (yaw 90), then calibrate: the six sides are detected as the body is placed
+            page.v_roll.set("0"); page._compile_mount(); page._run(page._do_mount, "Write to IMU")
+            assert _drain(app, 3.0, lambda: page._stored == (0, 0, 90)); page._show(page.cur.read()); assert page.badges["accel"].opts["text"] == "Calibrated"
+            assert page.lbl_action.opts["text"].startswith("\u2713 Write to IMU: Yaw 90\u00b0") and page.lbl_action.opts["bg"] == GSn.ACTION_OK      # the action box
+            page._run(page._do_verify, "Verify"); assert _drain(app, 3.0, lambda: page.lbl_action.opts["text"].startswith("\u2713 Verify"))
+            page.v_mount.set("x"); failing = lambda imu: (_ for _ in ()).throw(RuntimeError("no answer"))
+            page._run(failing, "Write to IMU"); assert _drain(app, 3.0, lambda: page.lbl_action.opts["bg"] == GSn.ACTION_BAD)
+            assert page.lbl_action.opts["text"].startswith("\u2717 Write to IMU: no answer")
+            page._start_accel(); assert page._cal is not None and page._cal["kind"] == "accel"
+            assert page.segbar.called("pack") and page.banner.opts["text"] == "Ready to calibrate"            # the six bars above the live view
+            assert page.cal_buttons["accel"].opts["text"] == "Cancel"
+            for name in ("level", "upside down", "nose down", "right side", "left side", "nose up"):                # any order
+                page._sim_place(S.SIDE_POSES[name])
+                assert _drain(app, 6.0, lambda: name in page._wiz_view.get("captured", [])), (name, page._wiz_view)
+            texts = [c[2].get("text") for c in page.box.called("create_text")]
+            assert "Done" in texts and ("Suggested" in texts or "Waiting" in texts)                               # the six positions in the live view
+            assert _drain(app, 6.0, lambda: page._cal is None and page.records.get("serial:100425", {}).get("accel"))   # stored by itself, dated
+            R = S.unflat([m.b.imu_nvm[n] for n in S.REF_FRAME])
+            assert max(abs(R[i][j] - m.b.imu_true_mount[i][j]) for i in range(3) for j in range(3)) < 0.02        # the true mounting (yaw 90, 1.5 deg roll) is stored
+            assert page.lbl_when["accel"].opts["text"].startswith("Calibrated 20") and page.cal_buttons["accel"].opts["text"] == "Calibrate"
+            assert os.path.exists(GSn.records_path())
+            # the gyroscope calibration runs in its card: keep still five seconds, then the bias is stored and dated
+            page._start_gyro(); assert page._cal is not None and page.cardp["gyro"]["msg"].opts["text"].startswith("Keep the robot IMU still")
+            assert page.cardp["gyro"]["frame"].calls[-1][0] == "pack" and page.cal_buttons["gyro"].opts["text"] == "Cancel"
+            assert _drain(app, 9.0, lambda: page.records.get("serial:100425", {}).get("gyro")), page.cardp["gyro"]["msg"].opts["text"]
+            assert _drain(app, 2.0, lambda: page._cal is None and page.cal_buttons["gyro"].opts["text"] == "Calibrate")
+            assert abs(m.b.imu_nvm["imu__gyro_cal__bias_x"] - 0.012) < 0.003
+            page._show(page.cur.read()); assert page.badges["gyro"].opts["text"] == "Calibrated" and page.lbl_when["gyro"].opts["text"].startswith("Calibrated 20")
+            assert page.radios["gyro"].called("create_oval")[-1][2].get("fill") == "#2b8a3e"                     # the filled circle
+            assert page.cardp["gyro"]["frame"].calls[-1][0] == "pack_forget"                                     # the bar went away, the date stays
+            # the level horizon: hold level and still, the small tilt that is left is trimmed and stored
+            page._sim_place((0, 90, 0)); time.sleep(0.1)
+            page._start_level(); assert page._cal is not None
+            assert _drain(app, 2.0, lambda: "level" in page.cardp["level"]["msg"].opts["text"].lower())
+            page._sim_place((0, 0, 0))
+            assert _drain(app, 6.0, lambda: page.records.get("serial:100425", {}).get("level")), page.cardp["level"]["msg"].opts["text"]
+            assert _drain(app, 2.0, lambda: page._cal is None)
+            page._show(page.cur.read()); assert page.badges["level"].opts["text"] == "Calibrated"
+            # the simulator window draws the IMU under the motors (the same box), from the same simulated IMU
             app.sim_views = []; app.sim_win = None
             app._open_sim_window(); app._sim_sync_views()
             kinds = [("imu" if v.get("imu") is not None else "motor") for v in app.sim_views]
             assert kinds == ["motor", "imu"], kinds
             app._draw_sim_views()                                                                    # draws without error
+            assert [v for v in app.sim_views if v.get("imu")][0]["view"].called("create_polygon")
             # the IMU's parameters may be written while the drive is enabled (the guard is for gains and limits)
-            m.enable(); time.sleep(0.2)
+            from src import axon_defs as D
+            m.kick(); m.enable()                                                                              # the deadman wants a kick: the page ran for a while
+            for _ in range(60):
+                m.kick()
+                if m.status_word & D.SW_OPERATION_ENABLED:
+                    break
+                time.sleep(0.1)
+            assert m.status_word & D.SW_OPERATION_ENABLED, "the simulated drive did not enable"
             m.write_param("imu__ref_frame__r00", 1.0, commit=False)
             try:
                 m.write_param("Actuator__Speed_ratio", 80.0, commit=False); raise AssertionError("a gain-type parameter was written while enabled")
@@ -1178,6 +1283,7 @@ def test_sensors_page_lists_the_simulated_vn100():
                 pass
             m.disable()
             app.motors = []; page.refresh(); assert page.imus == [] and page.cur is None and "No IMU" in page.lbl_none.opts["text"]
+            assert page.badges["gyro"].opts["text"] == "No IMU"
             # a serial VN-100 (a fake one speaking the protocol) joins the list through the page's row
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             from test_vn100_serial import FakeVN100
@@ -1185,13 +1291,14 @@ def test_sensors_page_lists_the_simulated_vn100():
             ser = V.SerialVN100("/dev/fake0", 115200, transport=FakeVN100()); time.sleep(0.3)
             page.serial_imus.append(ser); page.refresh()
             assert len(page.imus) == 1 and page.cur is ser and page.imus[0].kind == "vn100_serial"
-            r = page.cur.read(); page._show(r); assert "streaming" in page.v["health"].opts["text"]
+            assert page.tree.items["0"]["values"][:2] == ("VectorNav VN-100", "USB /dev/fake0 @ 115200")
+            r = page.cur.read(); page._show(r); assert "streaming" in page.lbl_health.opts["text"]
             assert "VN-100 on fake0" == ser.host
             page._serial_disconnect(); assert page.serial_imus == [] and page.imus == []
         finally:
             m.stop()
     finally:
-        M.settings_path = old
+        M.settings_path = old; GSn.records_path = old_rec
 
 
 # ------------------------------------------------------------------ the select's slow part runs off the Tk thread
@@ -1650,7 +1757,10 @@ def test_whole_application_builds_and_navigates():
         assert [i.id for i in CP.search(app.sidebar.query(), app.sidebar.dev)] == ["test", "monitor"]
         for p in (0, 2, 7, 8, 9, 15):
             app.goto(p); assert app.step == 5                          # nothing else can be opened
-        app.goto(6); assert app.step == 6                              # Monitor can
+        opened = []
+        app.open_monitor_window = lambda: opened.append(1)
+        app.goto(6); assert app.step == 5 and opened == [1]              # Monitor in user mode: its own window, the Test page stays (0.8.61)
+        del app.open_monitor_window
         app.app_mode = "developer"; app._apply_mode(); app.goto(8); assert app.step == 8 and app.sidebar.dev is True
         # the launch frame follows the mode
         app.launch.window_open = True; app.launch.page = "configure"

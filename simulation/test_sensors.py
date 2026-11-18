@@ -39,6 +39,86 @@ def test_math():
         pass
 
 
+def test_mount_orientation_from_three_dropdowns():
+    """Roll, pitch and yaw in 90-degree steps compile to QGroundControl's name and label, and a stored matrix reads back."""
+    assert S.mount_name(0, 0, 0) == "ROTATION_NONE" and S.mount_label(0, 0, 0) == "No rotation"
+    assert S.mount_name(180, 0, 90) == "ROTATION_ROLL_180_YAW_90" and S.mount_label(180, 0, 90) == "Roll 180\u00b0, Yaw 90\u00b0"
+    assert S.mount_name(0, 90, 0) == "ROTATION_PITCH_90" and S.mount_label(90, 90, 270) == "Roll 90\u00b0, Pitch 90\u00b0, Yaw 270\u00b0"
+    for name, R in S.MOUNT_ORIENTATIONS.items():                                   # the composed matrices are QGroundControl's
+        parts = name.replace("ROTATION_", "").split("_"); ang = {"ROLL": 0, "PITCH": 0, "YAW": 0}
+        for k in range(0, len(parts) - 1, 2):
+            ang[parts[k]] = int(parts[k + 1])
+        if name != "ROTATION_NONE":
+            M = S.mount_rotation(ang["ROLL"], ang["PITCH"], ang["YAW"])
+            assert max(abs(M[i][j] - R[i][j]) for i in range(3) for j in range(3)) < 1e-9, name
+    for r in S.MOUNT_ANGLES:
+        for p in S.MOUNT_ANGLES:
+            for y in S.MOUNT_ANGLES:
+                assert S.is_rotation(S.mount_rotation(r, p, y))
+    (r, p, y), d = S.mount_from_matrix(S.mount_rotation(180, 0, 90)); assert (r, p, y) == (180, 0, 90) and d < 1e-9      # not Pitch 180, Yaw 270
+    (r, p, y), d = S.mount_from_matrix(S.mount_rotation(0, 180, 0)); assert (r, p, y) == (0, 180, 0) and d < 1e-9
+    (r, p, y), d = S.mount_from_matrix(S.MOUNT_ORIENTATIONS["ROTATION_NONE"]); assert (r, p, y) == (0, 0, 0)
+    near = S._mul(S.mount_rotation(0, 0, 90), S._rot("x", 1.5))                        # the simulator's true mounting: yaw 90 with a 1.5 deg error
+    (r, p, y), d = S.mount_from_matrix(near); assert (r, p, y) == (0, 0, 90) and 0.02 < d < 0.05
+
+
+def test_six_side_calibration_detects_sides_in_any_order():
+    """The accelerometer calibration: it detects the side the IMU rests on, waits for it to be held still, captures it after the
+    hold time, restarts a side that moves, takes the sides in any order and fits the mounting."""
+    # the IMU reports in its stored mount orientation (set from the drop-downs first, as QGroundControl has it); what is left to find is the
+    # small error of the mounting, here 1.5 degrees of roll
+    R = S._rot("x", 1.5)
+    cal = S.SixSideCalibration(hold_s=1.0, window_s=0.2)
+    assert cal.next_side() == "level" and not cal.done
+    order = ["nose down", "level", "right side", "upside down", "left side", "nose up"]
+    t = 0.0
+    for name in order:
+        e = dict((n, g) for n, _, g in S.SIX_SIDES)[name]
+        felt = S.apply(S.transpose(R), e)
+        # it arrives moving: no capture while the gyro is loud
+        for _ in range(10):
+            t += 0.02; st = cal.feed(t, felt, (0.5, 0.0, 0.0))
+        assert st["detected"] == name and not st["still"] and st["hold"] == 0.0
+        # held still for half the hold time, then a jolt: the segment starts over
+        for _ in range(32):                                                            # the 0.2 s window must clear first
+            t += 0.02; st = cal.feed(t, felt, (0.001, 0.0, 0.0))
+        assert 0.3 < st["hold"] < 0.7 and st["still"]
+        t += 0.02; st = cal.feed(t, felt, (0.3, 0.0, 0.0)); assert st["moved"] and st["hold"] == 0.0
+        # held still for the hold time: captured
+        just = None
+        for _ in range(70):
+            t += 0.02; st = cal.feed(t, [v + 0.01 for v in felt], (0.001, 0.0, 0.0))
+            just = just or st["just"]
+            if just:
+                break
+        assert just == name and name in st["captured"], (name, st)
+    assert cal.done and st["next"] is None
+    F, resid = cal.fit()
+    assert resid < 0.05 and max(abs(F[i][j] - R[i][j]) for i in range(3) for j in range(3)) < 0.01
+    # a tilted pose between two sides is no side
+    cal2 = S.SixSideCalibration(); st = cal2.feed(0.0, [S.G * 0.7, 0.0, S.G * 0.7], (0, 0, 0)); assert st["detected"] is None
+    # an IMU that reports the specific force (-g on z at rest) is read with sign -1
+    cal3 = S.SixSideCalibration(sign=-1); st = cal3.feed(0.0, [0.0, 0.0, -S.G], (0, 0, 0)); assert st["detected"] == "level"
+
+
+def test_still_capture_restarts_when_moved_and_can_demand_level():
+    sc = S.StillCapture(1.0, window_s=0.2)
+    t = 0.0; st = None
+    for _ in range(20):
+        t += 0.05; st = sc.feed(t, [0, 0, S.G], (0.01, 0.0, 0.0))
+    assert st["still"] and 0.6 < st["frac"] < 1.0 and not st["done"]
+    t += 0.05; st = sc.feed(t, [0, 0, S.G], (0.5, 0.0, 0.0)); assert st["moved"] and st["frac"] == 0.0 and sc.restarts == 1
+    for _ in range(30):
+        t += 0.05; st = sc.feed(t, [0, 0, S.G], (0.01, 0.0, 0.0))
+        if st["done"]:
+            break
+    assert st["done"]
+    acc, gy, samples = sc.result(); assert abs(acc[2] - S.G) < 1e-9 and abs(gy[0] - 0.01) < 1e-9 and len(samples) > 15
+    lv = S.StillCapture(0.5, level=True, sign=-1)
+    st = lv.feed(0.1, [0, 0, -S.G], (0, 0, 0), rpy=(20.0, 0.0, 0.0)); assert st["tilted"] and st["frac"] == 0.0
+    st = lv.feed(0.2, [0, 0, -S.G], (0, 0, 0), rpy=(0.5, -0.3, 0.0)); assert not st["tilted"] and lv.result()[0][2] > 0    # the sign makes it gravity
+
+
 def _avg(imu, n=15):
     acc = [0.0, 0.0, 0.0]; gy = [0.0, 0.0, 0.0]; r = None
     for _ in range(n):

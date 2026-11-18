@@ -77,11 +77,143 @@ MOUNT_ORIENTATIONS = {
     "ROTATION_PITCH_90": _rot("y", 90), "ROTATION_PITCH_270": _rot("y", 270), "ROTATION_PITCH_180": _rot("y", 180),
 }
 
-# the six placements of the accelerometer calibration, as QGroundControl names them, with the gravity each should read in the body frame
-# (z down: level reads +g on z)
-SIX_SIDES = [("level", "Place the robot level, as it stands", (0.0, 0.0, G)), ("upside down", "Turn it upside down", (0.0, 0.0, -G)),
-             ("nose up", "Stand it on its back, nose up", (-G, 0.0, 0.0)), ("nose down", "Nose down", (G, 0.0, 0.0)),
-             ("left side", "On its left side", (0.0, -G, 0.0)), ("right side", "On its right side", (0.0, G, 0.0))]
+# the mount orientation the page composes from three drop-downs (roll, pitch, yaw in 90-degree steps), named and labelled as
+# QGroundControl names its list: ROTATION_ROLL_180_YAW_90 reads "Roll 180°, Yaw 90°"; the matrix is yaw after pitch after roll, as PX4's
+MOUNT_ANGLES = (0, 90, 180, 270)
+
+
+def mount_rotation(roll, pitch, yaw):
+    return _mul(_mul(_rot("z", yaw), _rot("y", pitch)), _rot("x", roll))
+
+
+def mount_name(roll, pitch, yaw) -> str:
+    parts = [("%s_%d" % (ax, int(v))) for ax, v in (("ROLL", roll), ("PITCH", pitch), ("YAW", yaw)) if int(v) % 360]
+    return "ROTATION_" + ("_".join(parts) if parts else "NONE")
+
+
+def mount_label(roll, pitch, yaw) -> str:
+    parts = [("%s %d°" % (ax, int(v))) for ax, v in (("Roll", roll), ("Pitch", pitch), ("Yaw", yaw)) if int(v) % 360]
+    return ", ".join(parts) if parts else "No rotation"
+
+
+def mount_from_matrix(m):
+    """The (roll, pitch, yaw) in 90-degree steps nearest to a stored matrix, and how far it is (0 for an exact standard rotation; a
+    six-side fit lands near one with a small residual). The 64 combinations name only 24 rotations: among equal ones the fewest terms
+    win, then a roll-and-yaw form over a pitch one (Roll 180°, Yaw 90° rather than Pitch 180°, Yaw 270°), as QGroundControl's list names them."""
+    best = None
+    for r in MOUNT_ANGLES:
+        for p in MOUNT_ANGLES:
+            for y in MOUNT_ANGLES:
+                R = mount_rotation(r, p, y)
+                d = math.sqrt(sum((R[i][j] - m[i][j]) ** 2 for i in range(3) for j in range(3)))
+                key = (round(d, 6), sum(1 for v in (r, p, y) if v), 1 if p else 0, r, p, y)
+                if best is None or key < best[0]:
+                    best = (key, (r, p, y), d)
+    return best[1], best[2]
+
+
+# the six placements of the accelerometer calibration, with the gravity each should read in the body frame (x forward, y right, z down:
+# level reads +g on z), in the order the page lists them; any order is accepted
+SIX_SIDES = [("level", "Lay the robot IMU flat, top up", (0.0, 0.0, G)), ("nose up", "Stand it on its tail, +X up", (-G, 0.0, 0.0)),
+             ("left side", "Lay it on its left side, +Y up", (0.0, -G, 0.0)), ("right side", "Lay it on its right side, +Y down", (0.0, G, 0.0)),
+             ("nose down", "Stand it on its nose, +X down", (G, 0.0, 0.0)), ("upside down", "Turn it onto its back, top down", (0.0, 0.0, -G))]
+SIDE_POSES = {"level": (0, 0, 0), "nose down": (0, -90, 0), "upside down": (180, 0, 0), "nose up": (0, 90, 0), "left side": (-90, 0, 0), "right side": (90, 0, 0)}
+# what the accelerometer reports at rest: +1 when it reports gravity (the simulator), -1 when it reports the specific force (a VN-100 at
+# rest reads -g on z: the reaction holding it up); the page checks this against the attitude the sensor reports and corrects itself
+GRAVITY_SIGN = {"vn100": 1, "spi_imu": 1, "vn100_serial": -1}
+
+
+class SixSideCalibration:
+    """The accelerometer calibration as QGroundControl runs it: feed it samples and it tells which side the IMU rests on, waits for
+    it to be held still there, captures that side after hold_s seconds, in any order, and fits the mounting once all six are in.
+    No Tk, no threads: the page's worker feeds it and shows what it says."""
+
+    def __init__(self, sides=None, hold_s=2.0, window_s=0.4, angle_deg=20.0, still_gyro=0.10, still_accel=0.6, sign=1):
+        self.sides = list(sides or SIX_SIDES); self.hold_s = hold_s; self.window_s = window_s
+        self.cos_min = math.cos(math.radians(angle_deg)); self.still_gyro = still_gyro; self.still_accel = still_accel; self.sign = sign
+        self.captured = {}                                     # side name -> mean gravity (body frame)
+        self.window = []                                       # (t, gravity, gyro) over the last window_s
+        self.hold = []                                         # (t, gravity) while the detected side is held still
+        self.detected = None; self.state = {}
+
+    def next_side(self):
+        for name, _, _ in self.sides:
+            if name not in self.captured:
+                return name
+        return None
+
+    @property
+    def done(self):
+        return len(self.captured) >= len(self.sides)
+
+    def feed(self, t, accel, gyro):
+        g = [self.sign * v for v in accel]
+        self.window.append((t, g, list(gyro)))
+        while self.window and t - self.window[0][0] > self.window_s:
+            del self.window[0]
+        mean = [sum(w[1][i] for w in self.window) / len(self.window) for i in range(3)]
+        n = math.sqrt(sum(v * v for v in mean)) or 1.0
+        still = is_still([w[2] for w in self.window], self.still_gyro) and \
+            (max(math.sqrt(sum(v * v for v in w[1])) for w in self.window) - min(math.sqrt(sum(v * v for v in w[1])) for w in self.window)) < self.still_accel
+        det = None
+        for name, _, e in self.sides:
+            if sum(mean[i] * e[i] for i in range(3)) / (n * G) > self.cos_min:
+                det = name; break
+        moved = False
+        if det != self.detected or not still:
+            if self.hold and det == self.detected:
+                moved = True                                   # the hold broke: the segment starts over
+            self.hold = []
+        self.detected = det
+        frac = 0.0; just = None
+        if det and det not in self.captured and still:
+            self.hold.append((t, g))
+            frac = min(1.0, (t - self.hold[0][0]) / self.hold_s)
+            if frac >= 1.0:
+                self.captured[det] = [sum(h[1][i] for h in self.hold) / len(self.hold) for i in range(3)]
+                just = det; self.hold = []; frac = 0.0
+        self.state = {"detected": det, "still": still, "hold": frac, "captured": list(self.captured), "just": just, "moved": moved,
+                      "next": self.next_side(), "done": self.done}
+        return self.state
+
+    def fit(self):
+        """The fitted mounting (sensor -> body) and the worst residual (m/s²)."""
+        names = [n for n, _, _ in self.sides if n in self.captured]
+        expected = [e for n, _, e in self.sides if n in self.captured]
+        measured = [self.captured[n] for n in names]
+        R = fit_rotation(measured, expected)
+        resid = max(math.sqrt(sum((a - b) ** 2 for a, b in zip(apply(R, m), e))) for m, e in zip(measured, expected))
+        return R, resid
+
+
+class StillCapture:
+    """Hold still for seconds (the gyroscope calibration), optionally level too (the level horizon): the timer starts over on a move,
+    and the result is the mean of what was held."""
+
+    def __init__(self, seconds, window_s=0.5, still_gyro=0.10, level=False, max_tilt_deg=10.0, sign=1):
+        self.seconds = seconds; self.window_s = window_s; self.still_gyro = still_gyro; self.level = level; self.max_tilt = max_tilt_deg; self.sign = sign
+        self.window = []; self.held = []; self.state = {}; self.restarts = 0
+
+    def feed(self, t, accel, gyro, rpy=(0.0, 0.0, 0.0)):
+        self.window.append((t, list(gyro)))
+        while self.window and t - self.window[0][0] > self.window_s:
+            del self.window[0]
+        still = is_still([w[1] for w in self.window], self.still_gyro)
+        tilted = self.level and (abs(rpy[0]) > self.max_tilt or abs(rpy[1]) > self.max_tilt)
+        moved = False
+        if not still or tilted:
+            if self.held:
+                moved = True; self.restarts += 1
+            self.held = []
+        else:
+            self.held.append((t, [self.sign * v for v in accel], list(gyro)))
+        frac = min(1.0, (t - self.held[0][0]) / self.seconds) if self.held else 0.0
+        self.state = {"frac": frac, "moved": moved, "still": still, "tilted": tilted, "done": frac >= 1.0}
+        return self.state
+
+    def result(self):
+        n = max(1, len(self.held))
+        return ([sum(h[1][i] for h in self.held) / n for i in range(3)], [sum(h[2][i] for h in self.held) / n for i in range(3)], [h[2] for h in self.held])
 
 
 # ----------------------------------------------------------------------------------------------------------------------- math
@@ -231,6 +363,14 @@ def stillness(samples) -> float:
         return 0.0
     mags = [math.sqrt(s[0] ** 2 + s[1] ** 2 + s[2] ** 2) for s in samples]
     return max(mags) - min(mags)
+
+
+def is_still(samples, pkpk=0.10, turning=0.30) -> bool:
+    """Held still: the rate neither varies (peak to peak under pkpk) nor runs (a steady turn reads a steady magnitude; an uncalibrated
+    bias is far under turning)."""
+    if not samples:
+        return False
+    return stillness(samples) < pkpk and max(math.sqrt(s[0] ** 2 + s[1] ** 2 + s[2] ** 2) for s in samples) < turning
 
 
 # ----------------------------------------------------------------------------------------------------------------------- the IMU on a board

@@ -14,6 +14,7 @@ from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
 
 from .theme import OK, BAD, WARN, ACCENT, MUTED, FIELD
+from . import theme as T
 
 
 class TestPagesMixin:
@@ -258,6 +259,12 @@ class TestPagesMixin:
         bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
         # drawn INSIDE the application window, not as a new toplevel: mapping a toplevel while the engine's threads wind down hung Tk
         # on the /usr/local build (gdb: MapFrame), exactly as the simulator window did on the connect (0.8.44)
+        blocker = tk.Frame(self, bg=T.BG)                        # under the panel: swallows clicks on the rest of the application window
+        blocker.place(relx=0, rely=0, relwidth=1, relheight=1)
+        for ev in ("<Button-1>", "<Button-2>", "<Button-3>", "<Key>"):
+            blocker.bind(ev, lambda e: "break")
+        blocker.lift()
+        self.result_blocker = blocker
         w = tk.Frame(self, bg=bg, bd=2, relief="ridge")
         w.place(relx=0.5, rely=0.5, anchor="center", width=1100, height=640)
         w.lift()
@@ -310,11 +317,7 @@ class TestPagesMixin:
         from . import __version__
         tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
         f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
-        try:
-            w.grab_set()                                          # modal: the result must be acknowledged before anything else is clicked (0.8.59)
-        except Exception:
-            pass
-        w.focus_set()
+        w.focus_set()                                             # modal through the blocker underneath (0.8.61): no Tk grab, so a Monitor window keeps working
 
     def _next_dut(self):
         """Close the result and return to the Test page ready to Run. The motors stay exactly as the test
@@ -341,12 +344,12 @@ class TestPagesMixin:
     def _hide_result_screen(self):
         rs = getattr(self, "result_screen", None)
         if rs is not None and rs.winfo_exists():
-            try:
-                rs.grab_release()
-            except Exception:
-                pass
             rs.destroy()
         self.result_screen = None
+        bl = getattr(self, "result_blocker", None)
+        if bl is not None and bl.winfo_exists():
+            bl.destroy()
+        self.result_blocker = None
 
     def _show_results(self):
         """AESCANS-style results viewer: title bar, monospace body, button row. The same text
@@ -408,10 +411,7 @@ class TestPagesMixin:
                 pass
             w.destroy()
             if rs is not None and rs.winfo_exists():
-                try:
-                    rs.grab_set()                     # the Result window gets its grab back
-                except Exception:
-                    pass
+                rs.lift()                             # the result panel comes back on top (its blocker keeps it modal; no grab)
         ttk.Button(btns, text="Close", width=10, command=close).pack(side="left", padx=12)
         w.protocol("WM_DELETE_WINDOW", close)
         # the Result window holds a modal grab; while the report is open the report must own it, or its buttons are dead

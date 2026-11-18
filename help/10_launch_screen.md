@@ -35,8 +35,8 @@ The bar stays in view whichever page or window is showing.
 | **Analyze** | opens the application window on the **Monitor** page: the motors' signals plotted live |
 | **Configure** | opens the application in **developer mode**, on the **Robots** page (the robot first): the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
 | **Settings** | opens the **Settings** window: the default mode, the units and the color theme (how AxonDrive starts and looks on this computer; not robot parameters) |
-| **Help** | this help |
 | **Close** | shuts AxonDrive down in order: every motor is brought to a stop and de-energized first |
+| **Help** | this help (the last tile, under Settings and Close) |
 
 The footer of the menu shows the AxonDrive version (and, when AxonDrive is running from a git checkout, the commit it is at).
 
@@ -50,13 +50,13 @@ The bottom right of the launch frame holds a small panel, in a strip of its own 
 
 Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Analyze, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
 
-**Configure** and **Test** open the application in a window inside the frame. It opens at three quarters of the frame, centered.
+**Configure** and **Test** open the application in a window inside the frame. It opens filling the frame above the status strip, so the page and the status panel (cycle counts, E-STOP) are both in view.
 
 ### Move, resize and fit
 
 - **Move** the window by dragging its title bar.
 - **Resize** it by dragging any edge or corner. The window always stays inside the frame and never gets smaller than its minimum size.
-- The **square icon** in the title bar (or a double-click on the title bar) makes the window fill the frame; click it again to go back to three quarters and centered. When you resize the main window, a window that you have not moved follows it.
+- The **square icon** in the title bar (or a double-click on the title bar) shrinks the window to three quarters of the frame, centered; click it again to fill the frame once more. When you resize the main window, a window that you have not moved follows it.
 - The **house icon** returns to the launch screen. The application keeps running behind it: an open bus stays open, a running test keeps running, and the connection banner stays live.
 - Pause the mouse over an icon and its name appears in the title bar.
 

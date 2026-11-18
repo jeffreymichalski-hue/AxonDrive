@@ -16,7 +16,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 BAR_H = 66
 STATUS_PAGES = ("home", "work", "configure", "test", "analyze", "help", "settings")     # every launch page keeps the status panel at the bottom right
 MENU_ITEMS = [("work", "Work"), ("test", "Test"), ("analyze", "Analyze"), ("configure", "Configure"),
-              ("settings", "Settings"), ("help", "Help"), ("close", "Close")]
+              ("settings", "Settings"), ("close", "Close"), ("help", "Help")]
 COMING_SOON_PAGES = ()                                        # plain pages (none now); "work" has the Apollo picture, "help", "settings" and "analyze" open windows
 
 _PALETTES = {

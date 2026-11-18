@@ -66,10 +66,29 @@ def test_drive_kind_comes_from_the_configuration_and_is_stated():
     assert rec.stop()["ML_001"]["drive"] == "linear"
 
 
-def test_recorder_is_the_0_8_31_one():
-    """The recorder copies the ring under the lock and writes the new tail (0.8.31). Other drains froze the window; this one must stay."""
+def test_history_tail_and_window_are_bounded_and_the_recorder_sees_every_sample_once():
+    from src.master import AxonMaster, SimBackend
+    m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
+    try:
+        time.sleep(1.2)
+        ts, cols = m.history_tail(["actuator__position__fxp_rad"], 50)
+        assert len(ts) == 50 and len(cols["actuator__position__fxp_rad"]) == 50 and ts == sorted(ts)
+        tr, ser = m.history_window(["actuator__position__fxp_rad"], 0.0, 0.1)
+        assert 20 <= len(tr) <= 60 and tr[-1] == 0.0                                       # a 0.1 s window: about 40 samples, not the ring
+        rec = FL.SessionRecorder([m], os.path.join(tempfile.mkdtemp(), "x")); m.label = "MR_003"; rec.start()
+        c0 = m.hist_count; time.sleep(1.1); rec._drain(); r1 = rec._state["MR_003"]["rows"]
+        assert 300 <= r1 <= 600 and abs(r1 - (m.hist_count - c0)) <= 60                   # one second of samples, counted, none twice
+        time.sleep(0.6); files = rec.stop(); assert files["MR_003"]["rows"] > r1
+        t, c = AN.read_csv(files["MR_003"]["path"]); assert len(t) == files["MR_003"]["rows"] and all(b > a for a, b in zip(t, t[1:]))
+    finally:
+        m.stop()
+
+
+def test_recorder_copies_only_the_new_tail_under_the_lock():
+    """The recorder takes the samples since its last pass through master.history_tail (a copy bounded by their count): the whole-ring
+    copy under the lock held the cycle thread off and let real drives fault (0.8.61)."""
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "fleetlink.py")).read()
-    assert "ts = list(m.hist_t)" in src and "add_tap" not in src and "islice" not in src
+    assert "m.history_tail(st[\"keys\"], new)" in src and "add_tap" not in src
     m = M("ML_001", n=400 * 120)                                                  # a full ring
     rec = FL.SessionRecorder([m], os.path.join(tempfile.mkdtemp(), "x")); rec.start()
     m.feed(400); rec._drain()

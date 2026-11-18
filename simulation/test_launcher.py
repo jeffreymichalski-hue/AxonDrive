@@ -8,8 +8,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def test_menu_items_and_order():
-    assert [k for k, _ in L.MENU_ITEMS] == ["work", "test", "analyze", "configure", "settings", "help", "close"]
-    assert [n for _, n in L.MENU_ITEMS] == ["Work", "Test", "Analyze", "Configure", "Settings", "Help", "Close"]
+    assert [k for k, _ in L.MENU_ITEMS] == ["work", "test", "analyze", "configure", "settings", "close", "help"]
+    assert [n for _, n in L.MENU_ITEMS] == ["Work", "Test", "Analyze", "Configure", "Settings", "Close", "Help"]
 
 
 def test_layout_tiles_inside_panel_and_apart():
