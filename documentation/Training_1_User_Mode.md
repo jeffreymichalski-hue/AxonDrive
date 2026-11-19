@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 1 - Running Tests (User Mode)
 
-*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.68, November 2026.*
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.69, November 2026.*
 
 ## 1. What AxonDrive is
 
@@ -79,6 +79,8 @@ Three motors: ML_001 and ML_002 (two coupled linears) and MR_003 (a rotary). The
 ## 7. The Monitor page
 
 The Monitor page plots the active motor's signals at 400 Hz (one tab per motor, plus "All motors" to overlay them): position, velocity, effort, or any PDO field you choose with **Signals to plot**. Use it while a test runs to see the sine waves and the effort they take. In **Signals to plot**, type part of a signal name in the Search box to show only those signals; the ticks of the others are kept. **Save CSV ...** writes the last two minutes of every signal to `monitor_data/` for analysis. **Read** (parameter or service by name) reads one value from the drive over SDO.
+
+**IMU ...** on the Monitor window opens the IMU view: one IMU's attitude, g forces (per axis and the vector, gravity included and removed, with the minimum, maximum and average since Reset) and position track, with its own Save CSV.
 
 ## 8. If something goes wrong
 

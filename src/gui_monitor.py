@@ -19,6 +19,7 @@ class MonitorWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.vars = {}                          # signal name -> BooleanVar
         self.selected = []
+        self.imu_window = None
         self._closed = False
         self._build()
         self._tick()
@@ -36,6 +37,7 @@ class MonitorWindow(tk.Toplevel):
         for name in ("Physical", "Mechanical", "Electrical", "Temperature", "IMU", "Faults"):
             ttk.Button(top, text=name, width=11, command=lambda n=name: self._preset(n)).pack(side="left", padx=2)
         ttk.Button(top, text="Clear", width=7, command=lambda: self._set([])).pack(side="left", padx=(8, 2))
+        ttk.Button(top, text="IMU ...", width=7, command=self.open_imu).pack(side="left", padx=(8, 2))
         ttk.Button(top, text="Close", width=7, command=self.close).pack(side="right")
         self.lbl = ttk.Label(top, text="", foreground=T.MUTED); self.lbl.pack(side="right", padx=8)
         body = ttk.Frame(self); body.pack(fill="both", expand=True)
@@ -133,6 +135,19 @@ class MonitorWindow(tk.Toplevel):
             self.lbl.configure(text="monitor: %s" % e)
         finally:
             self.after(100, self._tick)
+
+    def open_imu(self):
+        """The IMU view (gui_imu_analysis) in its own window, for the IMUs the Sensors page knows (a board's in user mode)."""
+        w = self.imu_window
+        if w is not None and w.winfo_exists():
+            w.deiconify(); w.lift(); return w
+        from .gui_imu_analysis import ImuAnalysisPanel
+        w = tk.Toplevel(self); w.title("AxonDrive Monitor - IMU"); w.geometry("1280x720"); w.minsize(900, 500)
+        panel = ImuAnalysisPanel(w, self.app); panel.pack(fill="both", expand=True, padx=6, pady=6); panel.refresh()
+        def close():
+            panel.close(); w.destroy()
+        w.protocol("WM_DELETE_WINDOW", close); self.imu_window = w
+        return w
 
     def close(self):
         self._closed = True

@@ -1830,6 +1830,16 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _p_monitor(self):
         f = self._panel("7  Monitor")
+        # the Analyze window shows either the motors (the strip chart below) or an IMU (gui_imu_analysis, built on first use): 0.8.69
+        sw = ttk.Frame(f); sw.pack(anchor="w", fill="x", pady=(0, 4))
+        ttk.Label(sw, text="Show:").pack(side="left", padx=(0, 6))
+        self.var_mon_view = tk.StringVar(value="motors")
+        for text, val in (("Motors", "motors"), ("IMU", "imu")):
+            ttk.Radiobutton(sw, text=text, value=val, variable=self.var_mon_view, command=self._mon_view_changed).pack(side="left", padx=(0, 10))
+        ttk.Label(sw, text="IMU: the attitude as reported, calibrated and raw, the g forces and the velocity / position estimates of the IMU chosen on the Sensors page", foreground=MUTED).pack(side="left")
+        self.mon_motor_frame = ttk.Frame(f); self.mon_motor_frame.pack(fill="both", expand=True)
+        self.mon_imu_panel = None
+        f = self.mon_motor_frame
         self.mon_strip = self._motor_strip(f); self.mon_strip.pack(anchor="w", fill="x", pady=(0, 4))
         row = ttk.Frame(f); row.pack(anchor="w", fill="x")
         self.mb_signals = ttk.Button(row, text="Signals to plot  \u25be", width=20, command=self._toggle_signal_panel)
@@ -2031,6 +2041,23 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception:
             self.var_win.set(10.0)
         self._redraw_chart()
+
+    def _mon_view_changed(self):
+        """Motors or IMU on the Monitor (Analyze) page."""
+        if self.var_mon_view.get() == "imu":
+            if self.mon_imu_panel is None:
+                try:
+                    from .gui_imu_analysis import ImuAnalysisPanel
+                    self.mon_imu_panel = ImuAnalysisPanel(self.mon_motor_frame.master, self)
+                except Exception as e:
+                    self.log("analyze: the IMU view could not be built: %s" % e); self.var_mon_view.set("motors"); return
+            self.mon_motor_frame.pack_forget()
+            self.mon_imu_panel.pack(fill="both", expand=True)
+            self.mon_imu_panel.refresh()
+        else:
+            if self.mon_imu_panel is not None:
+                self.mon_imu_panel.pack_forget()
+            self.mon_motor_frame.pack(fill="both", expand=True)
 
     def _toggle_plot(self):
         """Stop freezes the display (recording continues at 400 Hz); the scrollbar then pans

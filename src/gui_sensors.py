@@ -976,7 +976,7 @@ class SensorsPage(ttk.Frame):
                 self.app.ui_call(self._wizard_close)
                 raise RuntimeError("the corrected mount orientation was sent but the firmware gave no confirmation")
             def put():
-                self._show_stored_mount(new); self._mark("accel", {"residual": round(resid, 4), "correction_deg": round(err, 3)})
+                self._show_stored_mount(new); self._mark("accel", {"residual": round(resid, 4), "correction_deg": round(err, 3), "ref_frame": [[round(v, 8) for v in row] for row in new]})
                 self.app.log("sensors: accelerometer calibrated, mounting stored in the IMU")
                 self._wizard_close()
             self.app.ui_call(put)

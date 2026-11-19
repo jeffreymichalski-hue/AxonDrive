@@ -195,7 +195,7 @@ class SerialVN100:
         self.p = transport or open_port(port, baud)
         self.lock = threading.Lock()                 # one command at a time; the reader thread parses what is not a command answer
         self.last = {}
-        self._ymr = None; self._quat = None; self._t_ymr = 0.0; self._q_t = 0.0
+        self._ymr = None; self._quat = None; self._t_ymr = 0.0; self._q_t = 0.0; self.quat_period = 1.0
         self._replies = []                           # command answers the reader hands over
         self._stop = threading.Event()
         self.n_lines = 0; self.n_bad = 0; self.n_binary = 0     # binary async frames (0xFA sync), the output the Apptronik firmware configures
@@ -269,7 +269,7 @@ class SerialVN100:
     # ---- the Imu interface
     def read(self) -> Dict:
         now = time.monotonic()
-        if now - self._q_t > 1.0:
+        if now - self._q_t > self.quat_period:                          # a register read drops the stream's backlog: the Analyze recorder spaces them out
             try:
                 q = [float(x) for x in self.read_reg(9)[:4]]; self._quat = q
             except Exception:

@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 2 - Developing Tests (Developer Mode)
 
-*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.68, November 2026.*
+*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.69, November 2026.*
 
 ## 1. The Configure sidebar
 
@@ -148,3 +148,9 @@ The **Sensors** item is the robot IMU's page, laid out as QGroundControl's Senso
 6. **Check.** Turn the IMU in your hand: the box in the live view follows it and the tiles read the attitude from the zero. Put it back on the robot.
 
 Each write to the IMU resets a VN-100 for about a second (the status line shows *NO DATA* and comes back). The dates of the calibrations done here are kept per IMU serial number in `axddata/imu_calibrations.json`; the calibration itself is in the IMU. With the simulator (`--sim`) a simulated VN100 is on the page the moment it opens, a bench to practice on: it comes as a plain sensor with nothing stored (No rotation) and a 1.5 degree roll error and a gyro bias that it does not know (the simulated rotary board's own IMU, a second tab after a select, is mounted yawed 90 degrees with nothing stored). The **Simulated IMU** buttons under the live view put the sensor itself on each side by its shape (Lying flat, Nose up = the chamfered +Y end up ... On its back), so each position matches the box, and pitch, roll and yaw sliders turn it; the accelerometer calibration turns it onto the six sides by itself. Set the orientation, calibrate the accelerometer, calibrate the gyroscope, turn the body with the sliders and Set zero.
+
+## 15. The Analyze window's IMU view
+
+The Monitor page (the launch menu's **Analyze**) has a **Show: Motors / IMU** switch. **IMU** records one IMU - a board's, a VN-100 on USB or the simulated one, whichever the Sensors page knows (`Rescan` asks it again) - and plots its channels on the strip chart, ticked by group on the left: the **zero-corrected attitude** (pitch, roll, yaw as the IMU reports them, through its stored frame), the **calibrated-not-zeroed** attitude (the zero taken back out; the accelerometer calibration records its frame for this), the **raw** attitude in the sensor's own axes; the acceleration and rate as read; the **g force** per axis and of the vector, gravity included (the accelerometer's reading in g, 1 g on z at rest) and gravity removed (the linear part, 0 at rest); and the linear acceleration, **velocity** and **position** estimates in the world frame (x forward, y right, z down), a dead reckoning from the reported attitude that drifts - press **Reset track and statistics** with the IMU still right before a run (the bias is measured over the next half second). A **3-D track** beside the chart draws the position estimate as a path; the **table under the chart** is the shaker table's: X, Y, Z and the vector, instantaneous / minimum / maximum / average, gravity included and removed, since the last Reset. Presets, Stop plot, the X window, Zoom, Newest and the scrollbar work as for the motors; **Save CSV ...** writes every channel of the two minutes kept.
+
+For a shaker run: put the IMU on the table, open Analyze > IMU, pick it, press Reset while the table is still, start the table, read the gravity-removed table's maximum and minimum per axis and the vector's maximum, and Save CSV for the record.

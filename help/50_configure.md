@@ -103,3 +103,18 @@ The firmware on each actuator. Coming soon: show each Axon's firmware and hardwa
 ## Test and Monitor
 
 **Test** runs, builds and edits tests (user mode shows the same page without the editing buttons); **Monitor** plots the motors' signals live. Both have a **Search** box: on Test it filters the list of tests, and in Monitor's *Signals to plot* panel it filters the signals (the ticks of hidden signals are kept). They are also on the launch menu: **Test** opens user mode and **Analyze** opens the Monitor page.
+
+### The IMU view of the Analyze window
+
+The Monitor page (the launch menu's **Analyze**) has a **Show: Motors / IMU** switch at the top. **IMU** records one IMU - picked from those the Sensors page knows: a board's, a VN-100 on USB, the simulated one (`Rescan` asks the Sensors page again) - the moment the view is shown, and plots its channels on the same strip chart, ticked on the left by group:
+
+- **Attitude, zero corrected**: pitch, roll and yaw as the IMU reports them, through the reference frame it stores (the accelerometer calibration and the zero attitude).
+- **Attitude, calibrated, not zeroed**: the reported attitude with the zero taken back out - when the frame the accelerometer calibration wrote is on record (the Sensors page records it from 0.8.69 on); otherwise it equals the raw one.
+- **Attitude, raw**: in the sensor's own axes, nothing stored applied.
+- **Acceleration and rate** as read.
+- **G force, gravity included**: the accelerometer's reading in g, per axis and the vector (1 g on z at rest, with the sign the sensor uses: a VN-100 on USB reports the specific force, -1 g on z).
+- **G force, gravity removed**: the linear part, per axis and the vector - 0 at rest, the shaker table's figure.
+- **Linear acceleration, velocity estimate and position estimate** in the world frame (x forward, y right, z down): a strapdown dead reckoning from the reported attitude - the accelerometer's gravity taken out, integrated once and twice. It drifts, as any such estimate does: press **Reset track and statistics** with the IMU still (the bias is measured over the next half second) right before a run.
+
+The **3-D track** beside the chart (switch it off with its box) draws the position estimate as a path in the same drafting projection as the Sensors page's box, auto-scaled, the newest point marked. Under the chart the **g-force table** for the shaker table: **X, Y, Z and the vector**, **instantaneous / minimum / maximum / average**, gravity included and gravity removed, since the last Reset. Presets: Attitude, G force, G linear, Velocity, Track. Stop plot / Run plot, the X window, Zoom and the scrollbar work as for the motors; **Stop recording** pauses the sampling; **Save CSV ...** writes every channel of the two minutes kept (`monitor_data/axondrive_imu_<date>.csv`, t_s first). The IMU is sampled at up to 100 Hz (a VN-100 on USB at its stream rate; a repeated sample is not recorded twice), 120 s kept. In the user-mode Monitor window an **IMU ...** button opens the same view in its own window.
+

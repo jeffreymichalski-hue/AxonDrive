@@ -1173,6 +1173,10 @@ def test_monitor_window_reads_bounded_history_on_its_own():
             w._tick()                                                                             # draws from a bounded window copy
             assert "samples in view" in w.lbl.opts["text"]
             assert app.open_monitor_window() is w                                                 # one window, raised
+            iw = w.open_imu(); assert w.open_imu() is iw                                          # the IMU view in its own window (0.8.69): one, raised
+            ip = iw.kids[0]; assert ip.imu is not None and ip.track is not None and any(i.kind == "vn100" for i in ip.imus)   # the simulated rotary's board IMU is listed with the simulated VN100
+            ip.v_imu.set(ip._label(next(i for i in ip.imus if i.kind == "vn100"))); ip._pick(); assert ip.imu.kind == "vn100" and ip.track.running
+            ip.close()
             w.close(); assert app.monitor_window is None
             # the result panel's modality is a blocker frame, not a grab
             src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui_test.py")).read()
@@ -1850,6 +1854,66 @@ def test_whole_application_builds_and_navigates():
         app.estop()                                                   # the application's E-STOP with nothing connected
     finally:
         M.settings_path = old
+
+
+def _log_lines(app):
+    app._drain_log()
+    return app.txt_log.buf.splitlines()
+
+
+def test_analyze_imu_view_records_the_simulated_vn100():
+    """The Monitor (Analyze) page's IMU switch: the simulated VN100 is listed and recorded the moment the view is shown with --sim,
+    the channels are ticked and plotted, the g-force table fills (1 g on z at rest, 0 g linear), the 3-D track draws, Reset clears the
+    statistics, Save CSV writes every channel."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    from src import gui_sensors as GSn
+    old_rec = GSn.records_path; GSn.records_path = lambda: os.path.join(tmp, "imu_calibrations.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        try:
+            assert app.var_mon_view.get() == "motors" and app.mon_imu_panel is None
+            app.var_mon_view.set("imu"); app._mon_view_changed()
+            panel = app.mon_imu_panel; assert panel is not None and panel.calls[-1][0] == "pack"             # built on first use, the motor frame hidden
+            assert app.mon_motor_frame.calls[-1][0] == "pack_forget"
+            assert panel.imus and panel.imu is not None and panel.imu.kind == "vn100_sim" and panel.track is not None and panel.track.running
+            assert "Simulated VN100" in panel.v_imu.get() and "serial 100426" in panel.v_imu.get()
+            from src import imu_track as IT
+            assert panel.selected == list(IT.preset("G force")) and set(panel.vars) == set(IT.NAMES)        # every channel has its checkbox
+            assert _drain(app, 3.0, lambda: panel.track.samples > 20)
+            panel._tick()
+            g = panel.track.stat_table()
+            assert abs(g["g"]["z"]["now"] - 1.0) < 0.02 and abs(g["g"]["vec"]["mean"] - 1.0) < 0.02         # at rest: 1 g on z, as read
+            assert abs(g["gl"]["vec"]["max"]) < 0.05                                                         # the linear part: nothing
+            assert abs(float(panel.stat_labels[("g", "z", "now")].opts["text"]) - 1.0) < 0.02 and panel.stat_labels[("gl", "vec", "mean")].opts["text"] != "-"
+            assert panel.chart.called("create_line") and panel.track3d.called("create_oval")                 # the strip chart and the 3-D track drew
+            assert "recording, streaming" in panel.lbl_status.opts["text"]
+            last = panel.track.hist.last(["att_roll_deg", "raw_roll_deg", "cal_roll_deg", "att_yaw_deg"])
+            assert abs(last["att_roll_deg"] - 1.5) < 0.3 and abs(last["raw_roll_deg"] - 1.5) < 0.3           # nothing stored: reported = raw
+            panel._set(IT.preset("Attitude")); assert panel.chart.names == list(IT.preset("Attitude"))
+            panel._set(IT.preset("Track")); panel._zoom(0.5); assert panel.var_win.get() == 5.0; panel._go_live()
+            panel._toggle_plot(); assert not panel.plot_running and panel.chart.stopped; panel._toggle_plot(); assert panel.plot_running
+            n0 = panel.track.stats["g_vec"].n; panel._reset(); assert panel.track.stats["g_vec"].n == 0 and panel.track.pos == [0.0, 0.0, 0.0]
+            assert _drain(app, 2.0, lambda: panel.track.stats["g_vec"].n > 5) and panel.track.stats["g_vec"].n < n0
+            # Save CSV: every channel, readable by the analysis module
+            TK.filedialog.save_to = os.path.join(tmp, "imu.csv"); panel._save_csv()
+            assert _drain(app, 3.0, lambda: os.path.exists(TK.filedialog.save_to) and any("IMU samples" in l for l in _log_lines(app)))
+            from src import analysis as AN
+            t, cols = AN.read_csv(TK.filedialog.save_to)
+            assert len(t) > 20 and set(cols) == set(IT.NAMES) and abs(cols["g_z"][-1] - 1.0) < 0.02
+            # Stop recording / Start recording; back to the motors
+            panel._toggle_record(); assert not panel.track.running and panel.btn_rec.opts["text"] == "Start recording"
+            panel._toggle_record(); assert panel.track.running
+            app.var_mon_view.set("motors"); app._mon_view_changed(); assert panel.calls[-1][0] == "pack_forget" and app.mon_motor_frame.calls[-1][0] == "pack"
+            panel.close(); assert panel.track is None
+        finally:
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old; GSn.records_path = old_rec
 
 
 if __name__ == "__main__":
