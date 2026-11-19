@@ -389,7 +389,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
     BANNER_INFO_X = 128            # banner pixels: just right of the logo, under the title
 
     def _place_banner_info(self, scale):
-        self.banner_info.place(x=int(self.BANNER_INFO_X * scale), rely=1.0, y=-3, anchor="sw")
+        self.banner_info.place(x=int(self.BANNER_INFO_X * scale), rely=1.0, y=-2, anchor="sw")
 
     def _sync_banner_info(self):
         """Copy the cycle / WKC and position readouts onto the banner (the top row no longer shows them)."""
@@ -427,12 +427,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._apply_banner(max(200, self.host.winfo_width()))
 
     def _apply_banner(self, w):
+        """The compact banner (0.8.63): half the height the full-width banner had, so the page under it gets the room; the logo and the
+        running figure keep their proportions, the title between them is scaled to the height."""
         self._banner_w = w
-        self._place_banner_info(w / float(self.banner_src.width))
-        h = max(40, int(self.banner_src.height * w / self.banner_src.width))
+        from . import banner as _bn
+        h = _bn.compact_height(w)
+        self._place_banner_info(h / 105.0)                       # the readouts sit right of the logo, which scales with the height
         try:
             from PIL import ImageTk
-            self.banner_img = ImageTk.PhotoImage(self.banner_src.resize((w, h), self._pil_image.LANCZOS))
+            self.banner_img = ImageTk.PhotoImage(_bn.render_sized(self.banner_title, w, h))
             self.lbl_banner.configure(image=self.banner_img)
         except Exception:
             pass
@@ -444,8 +447,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         i = max(0, min(len(self.frames) - 1, i))
         if i == CP.PAGE["monitor"] and self.app_mode != "developer":
             self.open_monitor_window(); return             # in the Test window the Monitor is its own window: it never touches the running test (0.8.61)
-        if i != 5 and hasattr(self, "_hide_result_screen"):
-            self._hide_result_screen()
+        if i != 5 and hasattr(self, "result_up") and self.result_up():
+            return                                         # the result panel must be acknowledged first (0.8.62)
         for k, f in enumerate(self.frames):
             f.pack_forget()
         self.frames[i].pack(fill="both", expand=True)

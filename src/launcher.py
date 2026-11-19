@@ -203,6 +203,8 @@ def _icon(kind, size=34, color=None, weight=7):
         poly(42, 88, 42, 62, 58, 62, 58, 88)
     elif kind == "fit":                                 # a square: fill the frame
         rr(16, 16, 84, 84, 5)
+    elif kind == "minimize":                            # a bar along the bottom: down to an icon on the desktop
+        poly(18, 78, 82, 78)
     elif kind == "close":                               # an open door
         poly(22, 12, 60, 12, 60, 88, 22, 88, closed=True)
         poly(60, 12, 82, 22, 82, 78, 60, 88)

@@ -30,7 +30,7 @@ class FloatingWindow(tk.Frame):
     """A window inside its parent: title bar to move, edges and corners to resize, Fit and Home buttons.
     The application's widgets are built in .body."""
 
-    def __init__(self, parent, bounds, on_home, fit_bounds=None):
+    def __init__(self, parent, bounds, on_home, fit_bounds=None, on_minimize=None):
         super().__init__(parent, bg=T.EDGE, bd=0, highlightthickness=0)
         self._bounds = bounds                              # callable: (x0, y0, x1, y1) the window may be moved and resized within: the whole frame
         self._fit_bounds = fit_bounds or bounds            # callable: where the default size and Fit put it: the frame above the status panel's strip
@@ -46,6 +46,8 @@ class FloatingWindow(tk.Frame):
         self.lbl_hint = tk.Label(self.bar, text="", bg=T.TITLE_BG, fg=T.MUTED, font=("TkDefaultFont", 9))
         self._bar_button("home", on_home, "Home - back to the launch screen")
         self._bar_button("fit", self.toggle_fit, "Fit to the frame / restore")
+        if on_minimize is not None:
+            self._bar_button("minimize", on_minimize, "Minimize - down to an icon on the desktop")
         self.lbl_hint.pack(side="right", padx=(0, 8))
         self.body = tk.Frame(self, bg=T.BG, bd=0, highlightthickness=0)
         self.body.pack(fill="both", expand=True, padx=GRIP, pady=(0, GRIP))
@@ -172,8 +174,12 @@ class LaunchOverlay:
         self._pending = None
         self.backdrop = tk.Canvas(app, bg=T.BG, highlightthickness=0, bd=0)
         self._image_item = self.backdrop.create_image(0, 0, anchor="nw")
-        self.window = FloatingWindow(app, self._bounds, self.go_home, self._fit_bounds)
+        self.window = FloatingWindow(app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize("main"))
         self.body = self.window.body                 # the application's widgets are built in here
+        self.minimized = []                          # the windows minimized to icons on the desktop, in the order they went down: "main", "help", "settings"
+        self._min_labels = {}
+        self._min_icons = {}
+        self._min_page = None                        # the page the main window showed when it was minimized
         self.menu_lbl = tk.Label(app, bd=0, highlightthickness=0, padx=0, pady=0, bg=T.BG)
         self.status_lbl = tk.Label(app, bd=0, highlightthickness=0, padx=0, pady=0, bg=T.BG)
         self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
@@ -198,6 +204,8 @@ class LaunchOverlay:
     # ---------------------------------------------------------------- pages
     def show_window(self, page):
         """Configure or Test: the application window opens (3/4 of the frame, centered, unless the operator moved it)."""
+        if "main" in self.minimized:
+            self.minimized.remove("main")
         self.page = page
         self.window_open = True
         self.help_open = False
@@ -219,11 +227,75 @@ class LaunchOverlay:
         self.menu_open = True
         self._redraw()
 
+    # ---------------------------------------------------------------- minimized windows: icons on the desktop
+    def minimize(self, which):
+        """The title bar's minimize button: the window goes down to an icon at the bottom left of the frame (the desktop); a click on
+        the icon brings it back as it was. With nothing left open the menu is shown, as after Home."""
+        if which == "main":
+            if not self.window_open:
+                return
+            self._min_page = self.page; self.window_open = False; self.page = "home"
+        elif which == "help":
+            if not self.help_open:
+                return
+            self.help_open = False
+        elif which == "settings":
+            if not self.settings_open:
+                return
+            self.settings_open = False
+        else:
+            return
+        if which not in self.minimized:
+            self.minimized.append(which)
+        if not (self.window_open or self.help_open or self.settings_open):
+            self.menu_open = True
+        self._redraw()
+
+    def restore(self, which):
+        """The icon on the desktop clicked: the window comes back."""
+        if which in self.minimized:
+            self.minimized.remove(which)
+        if which == "main":
+            self.show_window(self._min_page or "configure")
+        elif which == "help":
+            self.show_help()
+        elif which == "settings":
+            self.show_settings()
+
+    def _draw_minimized(self):
+        """One icon per minimized window, along the bottom left of the frame (left of the status panel), named for the window."""
+        names = {"main": TITLES.get(self._min_page, "AxonDrive") if self._min_page else "AxonDrive", "help": "Help", "settings": "Settings"}
+        kinds = {"main": self._min_page or "configure", "help": "help", "settings": "settings"}
+        for which, lbl in list(self._min_labels.items()):
+            if which not in self.minimized:
+                lbl.place_forget()
+        w, h = self._size()
+        x = 16; y = h - L.BOTTOM_H + 14
+        for which in self.minimized:
+            lbl = self._min_labels.get(which)
+            if lbl is None:
+                lbl = tk.Label(self.app, bg=T.TITLE_BG, fg=T.TEXT, font=("TkDefaultFont", 10, "bold"), padx=10, pady=6, cursor="hand2", compound="left", bd=0, highlightthickness=1, highlightbackground=T.EDGE)
+                lbl.bind("<Button-1>", lambda e, which=which: self.restore(which))
+                lbl.bind("<Enter>", lambda e, lbl=lbl: lbl.configure(bg=T.BTN_HOVER))
+                lbl.bind("<Leave>", lambda e, lbl=lbl: lbl.configure(bg=T.TITLE_BG))
+                self._min_labels[which] = lbl
+            try:
+                icon = ImageTk.PhotoImage(L._icon(kinds[which] if kinds[which] in ("configure", "test", "analyze", "help", "settings", "work") else "work", 22, (255, 255, 255, 255), 8))
+                self._min_icons[which] = icon
+                lbl.configure(image=icon, text="  " + names[which])
+            except Exception:
+                lbl.configure(text=names[which])
+            lbl.place(x=x, y=y)
+            tk.Misc.lift(lbl)
+            x += lbl.winfo_reqwidth() + 10
+
     def show_settings(self):
         """The Settings window, like Help's: three quarters of the frame, centered, with the banner and the E-STOP row."""
+        if "settings" in self.minimized:
+            self.minimized.remove("settings")
         if self.settings_window is None:
             from .gui_settings import SettingsFrame
-            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)
+            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize("settings"))
             win.set_title("Settings")
             try:
                 from .gui_banner import BannerHeader
@@ -253,9 +325,11 @@ class LaunchOverlay:
     def show_help(self, topic=None, query=None):
         """The Help window: three quarters of the frame, centered, like the application window. topic: a topic id to open at;
         query: words to search for."""
+        if "help" in self.minimized:
+            self.minimized.remove("help")
         if self.help_window is None:
             from .gui_help import HelpFrame
-            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)
+            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize("help"))
             win.set_title("Help")
             try:
                 from .gui_banner import BannerHeader
@@ -370,6 +444,7 @@ class LaunchOverlay:
         self._draw_menu()
         self._draw_status()
         self._stack()
+        self._draw_minimized()
 
     def _draw_menu(self):
         if not self.menu_open or self._base is None:

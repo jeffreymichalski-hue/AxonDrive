@@ -50,6 +50,8 @@ The bottom right of the launch frame holds a small panel, in a strip of its own 
 
 Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Analyze, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
 
+Every window carries the banner (logo, "AxonDrive <window>", the running figure) at half the height it once had, so the page under it gets the room.
+
 **Configure** and **Test** open the application in a window inside the frame. It opens with the full height of the frame, up and to the left of the status panel (the column at the right stays clear), so the page has its height - the Test page's Progress list, the Sensors page's live view - and the status panel (cycle counts, E-STOP) is never covered.
 
 ### Move, resize and fit
@@ -57,6 +59,7 @@ Every window has the same top: the banner (the logo, **AxonDrive** followed by t
 - **Move** the window by dragging its title bar.
 - **Resize** it by dragging any edge or corner. The window always stays inside the frame and never gets smaller than its minimum size.
 - The **square icon** in the title bar (or a double-click on the title bar) shrinks the window to three quarters of the frame, centered; click it again to fill the frame once more. When you resize the main window, a window that you have not moved follows it.
+- The **bar icon** (minimize) takes the window down to an icon at the bottom left of the frame, named for the window - Configure, Test, Analyze, Help or Settings; click the icon to bring the window back as it was. With nothing left open the menu shows.
 - The **house icon** returns to the launch screen. The application keeps running behind it: an open bus stays open, a running test keeps running, and the connection banner stays live.
 - Pause the mouse over an icon and its name appears in the title bar.
 

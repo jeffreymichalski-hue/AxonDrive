@@ -295,7 +295,15 @@ class SerialVN100:
     def write_ref_frame(self, matrix) -> bool:
         if not S.is_rotation(matrix):
             raise ValueError("not a rotation matrix")
-        self.write_reg(26, ["%.6f" % v for v in S.flat(matrix)])
+        # the sensor checks that register 26 holds a rotation: write the nearest exact one (a fit times read-back frames is one only to
+        # the six digits the sensor printed), with enough digits that the rounding does not break it again
+        exact = S.nearest_rotation(matrix); vals = ["%.8f" % v for v in S.flat(exact)]
+        try:
+            self.write_reg(26, vals)
+        except RuntimeError as e:
+            if "error 7" in str(e):
+                raise RuntimeError("the sensor refused the reference frame (error 7, invalid parameter): %s" % ",".join(vals))
+            raise
         self._cmd("VNWNV", "VNWNV", timeout=4.0)
         self.log("vn100: reference frame written and saved; the sensor applies it after a reset ($VNRST)")
         try:

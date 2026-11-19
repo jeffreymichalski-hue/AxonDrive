@@ -298,7 +298,7 @@ def test_wiring_in_source():
         assert name in gui, name
     assert "except ImportError as e:" in gui and "traceback.print_exc()" in gui                 # a failed launch screen says why
     assert "self.launch.mode_changed(self.app_mode)" in gt
-    for need in ("def show_help(self, topic=None, query=None):", "win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)", "HelpFrame(win.body"):
+    for need in ("def show_help(self, topic=None, query=None):", "win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize(\"help\"))", "HelpFrame(win.body"):
         assert need in ls, need
     for need in ("def open_help(self, topic=None, query=None):", 'self.bind("<F1>", self._on_f1)', "def _on_f1(self, _e=None):"):
         assert need in gui, need

@@ -113,12 +113,30 @@ def mount_from_matrix(m):
     return best[1], best[2]
 
 
-# the six placements of the accelerometer calibration, with the gravity each should read in the body frame (x forward, y right, z down:
-# level reads +g on z), in the order the page lists them; any order is accepted
-SIX_SIDES = [("level", "Lay the robot IMU flat, top up", (0.0, 0.0, G)), ("nose up", "Stand it on its tail, +X up", (-G, 0.0, 0.0)),
-             ("left side", "Lay it on its left side, +Y up", (0.0, -G, 0.0)), ("right side", "Lay it on its right side, +Y down", (0.0, G, 0.0)),
-             ("nose down", "Stand it on its nose, +X down", (G, 0.0, 0.0)), ("upside down", "Turn it onto its back, top down", (0.0, 0.0, -G))]
-SIDE_POSES = {"level": (0, 0, 0), "nose down": (0, -90, 0), "upside down": (180, 0, 0), "nose up": (0, 90, 0), "left side": (-90, 0, 0), "right side": (90, 0, 0)}
+# the six placements of the accelerometer calibration, with the gravity each should read (x forward, y right, z down: level reads +g
+# on z), in the order the page lists them; any order is accepted. There are two tables, and the page keeps them apart:
+# - BODY_SIDES, for a REAL IMU: the sides are the body's, as the IMU reports them through the orientation it stores - the nose is
+#   the reported +X end (nose up = +X up), the left and right sides the -Y and +Y flanks. This is the model proven on the bench
+#   with the VN-100 (0.8.64); it is not changed for the simulator
+# - SENSOR_SIDES, for the SIMULATED IMU: the sides are the sensor's own shape, read in its own axes - the VN-100 is long in Y and
+#   short in X with its +Y end chamfered, that end is the nose (nose up = +Y up), left and right are its +X and -X flanks - so the
+#   simulator's placements match the box as the live view draws it
+BODY_SIDES = [("level", "Lay the robot IMU flat, top up", (0.0, 0.0, G)), ("nose up", "Stand it on its tail, +X up", (-G, 0.0, 0.0)),
+              ("left side", "Lay it on its left side, +Y up", (0.0, -G, 0.0)), ("right side", "Lay it on its right side, +Y down", (0.0, G, 0.0)),
+              ("nose down", "Stand it on its nose, +X down", (G, 0.0, 0.0)), ("upside down", "Turn it onto its back, top down", (0.0, 0.0, -G))]
+BODY_POSES = {"level": (0, 0, 0), "nose down": (0, -90, 0), "upside down": (180, 0, 0), "nose up": (0, 90, 0), "left side": (-90, 0, 0), "right side": (90, 0, 0)}
+SENSOR_SIDES = [("level", "Lay the robot IMU flat, top up", (0.0, 0.0, G)), ("nose up", "Stand it on its tail, the chamfered +Y end up", (0.0, -G, 0.0)),
+                ("left side", "Lay it on its left side, +X down", (G, 0.0, 0.0)), ("right side", "Lay it on its right side, +X up", (-G, 0.0, 0.0)),
+                ("nose down", "Stand it on its nose, the chamfered +Y end down", (0.0, G, 0.0)), ("upside down", "Turn it onto its back, top down", (0.0, 0.0, -G))]
+SENSOR_POSES = {"level": (0, 0, 0), "nose down": (90, 0, 0), "upside down": (180, 0, 0), "nose up": (-90, 0, 0), "left side": (0, -90, 0), "right side": (0, 90, 0)}
+SIX_SIDES = BODY_SIDES; SIDE_POSES = BODY_POSES          # the default is a real IMU's
+
+
+def side_tables(simulated):
+    """(sides, poses) for an IMU: the sensor's own sides for a simulated one, the body's for a real one."""
+    return (SENSOR_SIDES, SENSOR_POSES) if simulated else (BODY_SIDES, BODY_POSES)
+
+
 # what the accelerometer reports at rest: +1 when it reports gravity (the simulator), -1 when it reports the specific force (a VN-100 at
 # rest reads -g on z: the reaction holding it up); the page checks this against the attitude the sensor reports and corrects itself
 GRAVITY_SIGN = {"vn100": 1, "spi_imu": 1, "vn100_serial": -1}
@@ -129,9 +147,11 @@ class SixSideCalibration:
     it to be held still there, captures that side after hold_s seconds, in any order, and fits the mounting once all six are in.
     No Tk, no threads: the page's worker feeds it and shows what it says."""
 
-    def __init__(self, sides=None, hold_s=2.0, window_s=0.4, angle_deg=20.0, still_gyro=0.10, still_accel=0.6, sign=1):
+    def __init__(self, sides=None, hold_s=2.0, window_s=0.4, angle_deg=20.0, still_gyro=0.10, still_accel=0.6, sign=1, correct=None):
         self.sides = list(sides or SIX_SIDES); self.hold_s = hold_s; self.window_s = window_s
         self.cos_min = math.cos(math.radians(angle_deg)); self.still_gyro = still_gyro; self.still_accel = still_accel; self.sign = sign
+        self.correct = correct                                 # a rotation applied to every reading first: the IMU reports through the frame it stores,
+                                                               # and a zero-attitude tilt in it would put the sides off; R90 * stored^T takes it out
         self.captured = {}                                     # side name -> mean gravity (body frame)
         self.window = []                                       # (t, gravity, gyro) over the last window_s
         self.hold = []                                         # (t, gravity) while the detected side is held still
@@ -149,6 +169,8 @@ class SixSideCalibration:
 
     def feed(self, t, accel, gyro):
         g = [self.sign * v for v in accel]
+        if self.correct is not None:
+            g = apply(self.correct, g)
         self.window.append((t, g, list(gyro)))
         while self.window and t - self.window[0][0] > self.window_s:
             del self.window[0]
@@ -314,6 +336,16 @@ def fit_rotation(measured, expected):
     d = 1.0 if _det3(_mul(transpose(vt), transpose(u))) > 0 else -1.0
     dmat = [[1, 0, 0], [0, 1, 0], [0, 0, d]]
     return _mul(_mul(transpose(vt), dmat), transpose(u))                                  # R = V D U^T
+
+
+def nearest_rotation(m):
+    """The proper rotation nearest to m (polar decomposition, U V^T from the SVD; the determinant made +1): a product of read-back
+    frames and a fit is a rotation only to the digits the sensor printed, and a VN-100 rejects a reference frame that is not one."""
+    u, s, vt = _svd3(m)
+    r = _mul(u, vt)
+    if _det3(r) < 0:
+        u = [[u[i][0], u[i][1], -u[i][2]] for i in range(3)]; r = _mul(u, vt)
+    return [[0.0 if abs(v) < 5e-10 else v for v in row] for row in r]                      # no "-0.000000" in the command
 
 
 def _det3(m):
@@ -508,9 +540,9 @@ class Imu:
 
 
 class SimImu:
-    """A simulated VN100 with nothing behind it: the same model as the simulator's board-hosted one (really mounted yawed 90 degrees
-    with a 1.5 degree roll error, a gyro bias the stored calibration does not know, a little noise), so the Sensors page has an IMU to
-    show and calibrate the moment it opens with --sim, no robot selected. The page tilts it through imu_pose (roll, pitch, yaw in
+    """A simulated VN100 with nothing behind it: a plain sensor on the bench - straight, nothing stored, only a 1.5 degree roll error
+    and a gyro bias the stored calibration does not know, and a little noise - so it starts out reading pitch 0, roll 1.5, yaw 0 and
+    the Sensors page has an IMU to show and calibrate the moment it opens with --sim, no robot selected. The page tilts it through imu_pose (roll, pitch, yaw in
     degrees); the calibrations store into its own non-volatile copy (ref_frame, gyro gain and bias)."""
     kind = "vn100_sim"
     imu = True                                                   # as the simulator backend's flag: the page's placement buttons apply
@@ -521,7 +553,7 @@ class SimImu:
         self.host = "simulator"
         self.serial_no = 100426; self.firmware_no = "sim 1.0"
         self.imu_pose = [0.0, 0.0, 0.0]
-        self.imu_true_mount = _mul(MOUNT_ORIENTATIONS["ROTATION_YAW_90"], _rot("x", 1.5))
+        self.imu_true_mount = _rot("x", 1.5)                     # straight, with a 1.5 degree roll error
         self.imu_true_bias = (0.012, -0.008, 0.004)
         self.imu_noise = 0.02
         self.ref_frame = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]

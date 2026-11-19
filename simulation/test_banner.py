@@ -67,3 +67,22 @@ if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn(); print("ok", name)
+
+
+def test_the_compact_banner_is_half_the_height_with_the_logo_and_figure_in_proportion():
+    """0.8.63: every window's banner is half the height the full-width one had; the logo and the running figure are scaled to that
+    height, the title sits between them, and the figure keeps to the right edge whatever the width."""
+    for w in (1470, 1000, 700):
+        h = BN.compact_height(w)
+        assert h == max(36, int(105 * w / 1400 * 0.5))
+        im = BN.render_sized("Configure", w, h, False)
+        assert im.size == (w, h)
+        full = BN.render("Configure", False)
+        s = h / 105.0
+        logo = full.crop((0, 0, BN.LOGO_X1, 105)).resize((round(BN.LOGO_X1 * s), h), Image.LANCZOS)
+        assert ImageChops.difference(im.crop((0, 0, logo.width, h)), logo).getbbox() is None                     # the logo, scaled
+        runner_w = round((1400 - BN.RUNNER_X0) * s)
+        assert im.crop((w - runner_w, 0, w, h)).convert("L").getextrema()[0] < 200                                # the figure at the right edge
+        text = im.crop((logo.width, 0, w - runner_w - 10, h))
+        assert BN.TEXT_RGB[False] in {c for _, c in text.getcolors(1 << 20)}                                       # the title between them
+    assert BN.render_sized("Configure", 1470, 55, False) is BN.render_sized("Configure", 1470, 55, False)       # cached

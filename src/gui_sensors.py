@@ -30,15 +30,19 @@ SIDE_ORDER = [n for n, _, _ in S.SIX_SIDES]
 
 
 # ------------------------------------------------------------------ drawing
-def _project(v, az=25.0, el=20.0):
-    """Orthographic projection of a world vector (x forward, y right, z down) seen from the front-right and a little above, so the nose
-    end, the +Y side and the top of the box are all in view: at zero attitude +X points right, +Y comes out of the screen toward you
-    (down and to the left), +Z points down:
-    screen x, screen y (down the screen), depth toward the viewer."""
-    ca, sa = math.cos(math.radians(az)), math.sin(math.radians(az)); ce, se = math.cos(math.radians(el)), math.sin(math.radians(el))
-    x = ca * v[0] - sa * v[1]; y = sa * v[0] + ca * v[1]; z = v[2]
-    y2 = ce * y - se * z; z2 = se * y + ce * z
-    return x, z2, y2
+OBLIQUE_F, OBLIQUE_C, OBLIQUE_S = 0.5, math.cos(math.radians(45)), math.sin(math.radians(45))
+
+
+def _project(v, *_):
+    """Oblique (cabinet) projection of a world vector (x forward, y right, z down), as a drafting view: +X is drawn exactly horizontal
+    to the right and +Z exactly vertical down, so a box at zero attitude shows no turn at all; depth (+Y, toward you) is drawn as a
+    half-length line slanting down-left at 45 degrees. Returns screen x, screen y (down the screen) and a depth for face sorting and
+    visibility (the front, the top and the +X end of a box at rest are the visible faces, as in a cabinet drawing)."""
+    x, y, z = v
+    sx = x - OBLIQUE_F * OBLIQUE_C * y
+    sy = z + OBLIQUE_F * OBLIQUE_S * y
+    depth = y + 0.35 * x - 0.35 * z
+    return sx, sy, depth
 
 
 def _shade(rgb, f):
@@ -46,11 +50,32 @@ def _shade(rgb, f):
     return "#%02x%02x%02x" % tuple(max(0, min(255, int(c * f))) for c in (r, g, b))
 
 
-def draw_box(c, cx, cy, size, R, axes=True, label=None, dim=False):
-    """The IMU as a box (x long, y wide, z thin) with its +X end chamfered to a short nose, so which way it points reads from the shape;
-    rotated by R (world <- body), its visible faces shaded, the +X +Y +Z arrows from its center. size: pixels per body unit."""
-    hx, hy, hz, ch = 0.95, 0.6, 0.28, 0.32
-    outline = [(-hx, -hy), (hx - ch, -hy), (hx, -hy + ch), (hx, hy - ch), (hx - ch, hy), (-hx, hy)]      # counter-clockwise in x, y
+CHAMFER_RAW = (0.0, 1.0, 0.0)          # the VN-100's chamfered side, in the sensor's own axes: its +Y side
+
+
+def chamfer_axis(stored):
+    """Where the sensor's chamfered side lies in the body frame the IMU reports through: the stored orientation's nearest quarter turn
+    applied to the sensor's +Y side. "+y" with nothing stored; "+x" when the stored frame turns the sensor a quarter, as a sensor from a
+    robot does."""
+    try:
+        (r, p, y), _ = S.mount_from_matrix(stored)
+        v = S.apply(S.mount_rotation(r, p, y), CHAMFER_RAW)
+    except Exception:
+        v = CHAMFER_RAW
+    i = max(range(3), key=lambda k: abs(v[k]))
+    return ("+" if v[i] > 0 else "-") + "xyz"[i]
+
+
+def draw_box(c, cx, cy, size, R, axes=True, label=None, dim=False, chamfer="+y", wide=False):
+    """The IMU as a box, z thin, with one end chamfered to a nose; chamfer says where that end lies in the body frame ("+y", "+x",
+    "-x", "-y"). Two shapes: the simulated VN100's (wide=False) is long along its chamfered axis with that end chamfered, as the
+    VN-100 is along its +Y; a real IMU's (wide=True) is the block as it is held on the bench - long in X with the nose, the
+    chamfered edge, at +X, and nearly as wide in Y. Rotated by R (world <- body), its visible faces shaded, the
+    +X +Y +Z arrows from its center. size: pixels per body unit."""
+    hl, hw, hz, ch = (1.0, 0.8, 0.28, 0.32) if wide else (0.95, 0.6, 0.28, 0.32)
+    base = [(-hl, -hw), (hl - ch, -hw), (hl, -hw + ch), (hl, hw - ch), (hl - ch, hw), (-hl, hw)]        # the nose at +u; counter-clockwise
+    turn = {"+x": lambda u, v: (u, v), "-x": lambda u, v: (-u, -v), "+y": lambda u, v: (-v, u), "-y": lambda u, v: (v, -u)}[chamfer if chamfer in ("+x", "-x", "+y", "-y") else "+y"]
+    outline = [turn(u, v) for u, v in base]                                                              # a quarter turn keeps the winding
     corners = [(x, y, z) for z in (-hz, hz) for x, y in outline]                                          # 0-5 top (-z, up), 6-11 bottom
     pts = [_project(S.apply(R, v)) for v in corners]
     P = [(cx + x * size, cy + y * size, d) for x, y, d in pts]
@@ -155,6 +180,7 @@ class SensorsPage(ttk.Frame):
         self._busy = False
         self._cal = None                                # the running calibration: {"stop": Event, "machine": ..., "kind": ...}
         self._stored = None                             # the mount orientation the IMU stores, as (roll, pitch, yaw), once read
+        self._stored_m = None                           # and the matrix itself
         self.cal_state = {"gyro": None, "accel": None, "zero": None}    # from what the IMU stores: None unknown, True, False
         self.records = load_records()                   # when each IMU was calibrated here, by serial number
         self.sim_imu = None                             # the standalone simulated IMU (--sim), made on the first refresh
@@ -251,15 +277,17 @@ class SensorsPage(ttk.Frame):
         # simulator only: place and tilt the simulated body (it is mounted yawed 90 deg with a 1.5 deg roll error and its gyro has a
         # bias, so the calibrations have something to find)
         self.simrow = ttk.LabelFrame(right, text="Simulated IMU", padding=2)
-        pl = ttk.Frame(self.simrow); pl.pack(side="left")
-        for name, pose in S.SIDE_POSES.items():
-            ttk.Button(pl, text=SIDE_LABELS[name], width=10, command=lambda p=pose: self._sim_place(p)).pack(side="left", padx=1)
-        tl = ttk.Frame(self.simrow); tl.pack(side="left", padx=(10, 0))
-        ttk.Label(tl, text="tilt  roll").pack(side="left")
-        self.v_sim_roll = tk.DoubleVar(value=0.0); self.v_sim_pitch = tk.DoubleVar(value=0.0)
-        ttk.Scale(tl, from_=-90, to=90, variable=self.v_sim_roll, command=lambda e: self._sim_tilt(), length=90).pack(side="left", padx=4)
-        ttk.Label(tl, text="pitch").pack(side="left")
-        ttk.Scale(tl, from_=-90, to=90, variable=self.v_sim_pitch, command=lambda e: self._sim_tilt(), length=90).pack(side="left", padx=4)
+        pl = ttk.Frame(self.simrow); pl.pack(fill="x")
+        for name, _, _ in S.SIX_SIDES:
+            ttk.Button(pl, text=SIDE_LABELS[name], width=10, command=lambda n=name: self._sim_side(n)).pack(side="left", padx=1)
+        tl = ttk.Frame(self.simrow); tl.pack(fill="x", pady=(3, 0))                          # the three sliders on their own line, so they fit
+        self.v_sim_roll = tk.DoubleVar(value=0.0); self.v_sim_pitch = tk.DoubleVar(value=0.0); self.v_sim_yaw = tk.DoubleVar(value=0.0)
+        self.sim_sliders = {}
+        for lab, var, lim in (("pitch", self.v_sim_pitch, 90), ("roll", self.v_sim_roll, 180), ("yaw", self.v_sim_yaw, 180)):
+            ttk.Label(tl, text=lab, width=5, anchor="e").pack(side="left", padx=(6, 2))
+            sc = ttk.Scale(tl, from_=-lim, to=lim, variable=var, command=lambda e: self._sim_tilt()); sc.pack(side="left", fill="x", expand=True)
+            self.sim_sliders[lab] = sc
+        self.lbl_sim_pose = ttk.Label(tl, text="pitch 0  roll 0  yaw 0", width=24); self.lbl_sim_pose.pack(side="left", padx=(8, 0))
         self.txt = tk.Text(self, height=4, width=48, font=("TkFixedFont", 9), bg=T.FIELD, fg=T.TEXT, relief="flat"); self.txt.pack(fill="x", pady=(6, 0))
 
     def _action(self, ok, text):
@@ -311,6 +339,14 @@ class SensorsPage(ttk.Frame):
             self.badges[key].configure(text=text, fg=OK if state is True else BAD if state == "bad" else T.MUTED)
             self.lbl_when[key].configure(text=("Calibrated %s" % when) if when else "")
 
+    def _chamfer(self):
+        """Where the box's nose is drawn, and its shape, for the IMU shown - it follows the IMU's side model (see _simulated): the
+        simulated IMU is long in Y with the chamfered nose at the +Y end (its sides are the sensor's own: nose up = +Y up; proven in
+        --sim, not changed); a real IMU is the block as it is held - longer in Y than in X with the nose, the chamfered edge, at +X,
+        since its sides are the body's as it reports them (nose up = +X up, left side = +Y up), so Nose up lifts the chamfer and Left
+        side stands the long side up, as the bench showed."""
+        return ("+y", False) if self._simulated() else ("+x", True)
+
     # ------------------------------------------------------------------ mount orientation from the drop-downs
     def _mount_angles(self):
         try:
@@ -333,7 +369,7 @@ class SensorsPage(ttk.Frame):
         else:
             text = "stored in the IMU: a rotation that is not one of the 90° ones"
         self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
-        self.lbl_mount_stored.configure(text=text); self._stored = (r, p, y)
+        self.lbl_mount_stored.configure(text=text); self._stored = (r, p, y); self._stored_m = [row[:] for row in m]
 
     # ------------------------------------------------------------------ discovery and selection
     def _list_ports(self):
@@ -465,8 +501,18 @@ class SensorsPage(ttk.Frame):
             self.cur = None
             self.lbl_mount_stored.configure(text="stored in the IMU: not read yet"); self._stored = None
             self._refresh_cards({"ok": False, "faults": [], "rpy": (0, 0, 0)})
-        sim = any(self._sim_backend(imu) is not None for imu in self.imus)
-        (self.simrow.pack(fill="x", pady=(4, 0)) if sim else self.simrow.pack_forget())
+        self._show_simrow()
+
+    def _show_simrow(self):
+        """The Simulated IMU controls belong to a simulated IMU's tab only; a real sensor's tab hides them."""
+        b = self._sim_backend(self.cur) if self.cur is not None else None
+        if b is not None:
+            self.simrow.pack(fill="x", pady=(4, 0))
+            pose = list(getattr(b, "imu_pose", [0, 0, 0]))
+            self.v_sim_roll.set(float(pose[0])); self.v_sim_pitch.set(float(pose[1])); self.v_sim_yaw.set(float(pose[2]))
+            self.lbl_sim_pose.configure(text="pitch %.0f  roll %.0f  yaw %.0f" % (float(pose[1]), float(pose[0]), float(pose[2])))
+        else:
+            self.simrow.pack_forget()
 
     def _pick(self, auto_read=True, index=None):
         """The tab chosen names the IMU the page shows and calibrates."""
@@ -485,8 +531,9 @@ class SensorsPage(ttk.Frame):
                 self._wizard_close()                                   # a calibration belongs to the IMU it started on
             self.cur = new
             self.cal_state = {"gyro": None, "accel": None, "zero": None}
-            self._stored = None; self.lbl_mount_stored.configure(text="stored in the IMU: not read yet")
+            self._stored = None; self._stored_m = None; self.lbl_mount_stored.configure(text="stored in the IMU: not read yet")
             self._refresh_cards(new.last if new is not None else {})
+            self._show_simrow()
             if auto_read and new is not None:                              # queued behind whatever is running (a quiet read waits its turn)
                 if getattr(new, "serial_no", None) is None:                 # not identified yet: identity, then the stored calibration
                     self._run_on(new, self._do_identify, "reading serial number and firmware version", quiet=True)
@@ -505,14 +552,42 @@ class SensorsPage(ttk.Frame):
         return "%s   status %s   serial %s   firmware %s" % (SensorsPage._interface(imu), st, getattr(imu, "serial_no", None) or getattr(imu, "serial", None) or "-",
                                                            getattr(imu, "firmware_no", None) or getattr(imu, "firmware", None) or "-")
 
-    def _sim_tilt(self):
-        self._sim_place((float(self.v_sim_roll.get()), float(self.v_sim_pitch.get()), 0.0))
+    def _simulated(self, imu=None):
+        """True for a simulated IMU (the standalone simulated VN100, a simulated board's IMU): its six sides are the sensor's own
+        (S.SENSOR_SIDES), read in the sensor's own axes. A real IMU keeps the model proven on the bench: the body's sides
+        (S.BODY_SIDES), read in the frame it reports through. The two are kept apart so that neither can put the other off."""
+        return self._sim_backend(imu if imu is not None else self.cur) is not None
 
-    def _sim_place(self, pose):
-        for imu in self.imus:
-            b = self._sim_backend(imu)
-            if b is not None:
-                b.imu_pose = list(pose)
+    def _sides(self, imu=None):
+        return S.side_tables(self._simulated(imu))
+
+    @staticmethod
+    def _sim_side_pose(b, name):
+        """The body pose that puts the simulated SENSOR on that side (it is mounted on the body by b.imu_true_mount): the sides are the
+        sensor's own, as on the bench."""
+        want = S.rpy_to_matrix(*S.SENSOR_POSES[name])                    # world <- sensor for that side
+        true = getattr(b, "imu_true_mount", None) or [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        pose = S._mul(want, S.transpose(true))                             # world <- body = (world <- sensor) (sensor <- body)
+        return list(S.quat_to_rpy(*S.matrix_to_quat(pose)))
+
+    def _sim_side(self, name):
+        b = self._sim_backend(self.cur) if self.cur is not None else None
+        if b is not None:
+            self._sim_place(self._sim_side_pose(b, name))
+
+    def _sim_tilt(self):
+        """The three sliders: roll, pitch and yaw of the simulated body the page shows."""
+        self._sim_place((float(self.v_sim_roll.get()), float(self.v_sim_pitch.get()), float(self.v_sim_yaw.get())), from_sliders=True)
+
+    def _sim_place(self, pose, from_sliders=False):
+        """Place the simulated body the page shows (a button or the sliders); the sliders follow a button."""
+        b = self._sim_backend(self.cur) if self.cur is not None else None
+        if b is None:
+            return
+        b.imu_pose = list(pose)
+        if not from_sliders:
+            self.v_sim_roll.set(float(pose[0])); self.v_sim_pitch.set(float(pose[1])); self.v_sim_yaw.set(float(pose[2]))
+        self.lbl_sim_pose.configure(text="pitch %.0f  roll %.0f  yaw %.0f" % (float(pose[1]), float(pose[0]), float(pose[2])))
 
     # ------------------------------------------------------------------ the live tick
     def _tick(self):
@@ -551,9 +626,10 @@ class SensorsPage(ttk.Frame):
             w, h = 600, 300
         rpy = r.get("rpy", (0, 0, 0))
         R = S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0)
-        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, R, dim=not r.get("ok"))
+        ch, wide = self._chamfer()
+        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, R, dim=not r.get("ok"), chamfer=ch, wide=wide)
         c.create_text(8, 6, anchor="nw", text=self._imu_name(self.cur) if self.cur else "IMU", fill="#adb5bd", font=("TkFixedFont", 9))
-        c.create_text(w - 8, 6, anchor="ne", text="+X forward  +Y right  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
+        c.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
         if not r.get("ok"):
             c.create_text(w / 2, h - 10, text="no data", fill="#ff6b6b", font=("TkDefaultFont", 9))
 
@@ -566,12 +642,14 @@ class SensorsPage(ttk.Frame):
         r = r or (self.cur.last if self.cur else {}) or {}
         rpy = r.get("rpy", (0, 0, 0))
         lw = w * 0.5
-        draw_box(c, lw / 2, h / 2 - 6, min(lw, h) * 0.3, S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0), dim=not r.get("ok"))
+        ch, wide = self._chamfer()
+        draw_box(c, lw / 2, h / 2 - 6, min(lw, h) * 0.3, S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0), dim=not r.get("ok"), chamfer=ch, wide=wide)
         captured = set(view.get("captured", [])); det = view.get("detected"); nxt = view.get("next"); hold = view.get("hold", 0.0); still = view.get("still")
         caption = SIDE_LABELS.get(det, "") if det else ("Start here" if not captured else "")
         c.create_text(lw / 2, h - 14, text=caption, fill="#e9ecef", font=("TkDefaultFont", 12, "bold"))
         rh = h / 6.0; x0 = lw + 6
-        for i, (name, instr, _) in enumerate(S.SIX_SIDES):
+        sides, poses = self._sides()
+        for i, (name, instr, _) in enumerate(sides):
             y0 = i * rh; cy = y0 + rh / 2
             if name in captured:
                 col, text, fill = DONE_COLOR, "Done", DONE_COLOR
@@ -582,7 +660,7 @@ class SensorsPage(ttk.Frame):
             else:
                 col, text, fill = "#3a4a5a", "Waiting", ""
             c.create_rectangle(x0, y0 + 2, w - 4, y0 + rh - 2, outline=col, width=2 if (name in captured or det == name or nxt == name) else 1)
-            draw_box(c, x0 + 36, cy, rh * 0.3, S.rpy_to_matrix(*S.SIDE_POSES[name]), axes=False, dim=name in captured)
+            draw_box(c, x0 + 36, cy, rh * 0.3, S.rpy_to_matrix(*poses[name]), axes=False, dim=name in captured, chamfer=ch, wide=wide)
             c.create_text(x0 + 72, cy, anchor="w", text=SIDE_LABELS[name], fill="#e9ecef", font=("TkDefaultFont", 10, "bold"))
             c.create_text(w - 36, cy, anchor="e", text=text, fill=col if col != "#3a4a5a" else "#8a94a0", font=("TkDefaultFont", 8))
             rr = min(9, rh * 0.22)
@@ -664,7 +742,8 @@ class SensorsPage(ttk.Frame):
                 return
             if S.is_rotation(rf):
                 self._show_stored_mount(rf)
-                self.cal_state["accel"] = any(abs(rf[i][j] - (1.0 if i == j else 0.0)) > 1e-6 for i in range(3) for j in range(3)) or self.cal_state.get("accel") or False
+                _, d = S.mount_from_matrix(rf)                                 # a frame that is exactly a quarter turn is an orientation set, not a calibration done
+                self.cal_state["accel"] = (d > 1e-4) or self.cal_state.get("accel") or False
             else:
                 self.lbl_mount_stored.configure(text="stored in the IMU: not a rotation (invalid)")
                 self.cal_state["accel"] = False
@@ -694,7 +773,7 @@ class SensorsPage(ttk.Frame):
         if not ok:
             raise RuntimeError("%s was sent but the firmware gave no confirmation" % label)
         def put():
-            self.lbl_mount_stored.configure(text="stored in the IMU: %s" % label); self.cal_state["accel"] = True; self._stored = (r, p, y)
+            self.lbl_mount_stored.configure(text="stored in the IMU: %s" % label); self._stored = (r, p, y); self._stored_m = [row[:] for row in R]
             self._refresh_cards(imu.last or {})
         self.app.ui_call(put)
         return "%s (%s) stored in the IMU\n" % (label, name) + self._fmt_matrix(R, "reference frame")
@@ -782,17 +861,31 @@ class SensorsPage(ttk.Frame):
     def _start_accel(self):
         if not self._can_start():
             return
-        if self._stored is not None and self._stored != self._mount_angles():
-            r, p, y = self._mount_angles()
-            self.app.log("sensors: the orientation drop-downs say %s but the IMU stores %s: Write to IMU first (the sides are detected in the stored orientation)"
-                         % (S.mount_label(r, p, y), S.mount_label(*self._stored)))
-            self._put("The IMU reports in the mount orientation it stores (%s); the drop-downs say %s.\nWrite to IMU first, so the six sides are "
-                      "detected the right way round, then calibrate the accelerometer." % (S.mount_label(*self._stored), S.mount_label(r, p, y)))
-            self.bell(); return
+        if self._stored_m is None:
+            self.app.log("sensors: the IMU's stored frame is not read yet (Read from IMU), so the sides cannot be placed"); self.bell(); return
         imu = self.cur; r = imu.last or imu.read(); sign = self._gravity_sign(imu, r)
+        simulated = self._simulated(imu); sides, _ = self._sides(imu); rdd = self._compile_mount()
+        if simulated:
+            # the simulated IMU: the six sides are the sensor's own - nose up is its chamfered +Y end up, left and right its +X and
+            # -X flanks - read in the sensor's own axes: whatever the IMU stores (an orientation, a zero-attitude tilt and heading,
+            # an earlier fit) is taken out first. The ORIENTATION drop-downs say how the result is written: on top of the fit
+            correct = S.transpose(self._stored_m)
+        else:
+            # a real IMU, as proven on the bench with the VN-100 (0.8.64, not changed since): the sides are the body's, read in the
+            # frame the IMU reports through - the orientation it stores (the ORIENTATION drop-downs, which a read sets to it); what is
+            # taken out first is only the part of the stored frame that is not that quarter turn (a zero-attitude tilt and heading
+            # folded in, an earlier fit), so a zero never puts the sides off. The fit then writes the drop-down orientation corrected
+            correct = S._mul(rdd, S.transpose(self._stored_m))
+        if max(abs(correct[i][j] - (1.0 if i == j else 0.0)) for i in range(3) for j in range(3)) < 1e-6:
+            correct = None
+        elif simulated:
+            self.app.log("sensors: simulated IMU: the sides are read in the sensor's own axes (what the IMU stores now is taken out)")
+        else:
+            r_, p_, y_ = self._mount_angles()
+            self.app.log("sensors: the sides are read in the sensor's frame turned by %s; the rest of the stored frame (a zero, a fit) is taken out" % S.mount_label(r_, p_, y_))
         self._wizard_open("accel")
         self._busy = "accelerometer calibration"; self.lbl_busy.configure(text="")
-        machine = S.SixSideCalibration(sign=sign)
+        machine = S.SixSideCalibration(sides=sides, sign=sign, correct=correct); machine.simulated = simulated
         self._wiz_view.update({"captured": [], "detected": None, "next": SIDE_ORDER[0], "hold": 0.0})
         self._draw_segments(6, [0.0] * 6, [DONE_COLOR] * 6); self._draw_sides(self._wiz_view, r)
         self._cal_loop(imu, machine, self._accel_state, self._accel_done, kind="accel")
@@ -807,21 +900,25 @@ class SensorsPage(ttk.Frame):
         return b if getattr(b, "imu", False) else None
 
     def _sim_drive(self, imu, machine):
-        """With the simulator the calibration pretends the robot IMU is being handled: a thread turns the simulated body onto each side
-        the accelerometer calibration still needs, waits for the capture, and lays it flat again at the end."""
+        """With the simulator the calibration pretends the robot IMU is being handled: a thread turns the simulated body onto each of
+        the six poses, holds each until the calibration captures a side there (whichever side the stored frame makes of it: with the
+        wrong orientation set the poses still each give one side), goes round again if any is missing, and lays it flat at the end."""
         b = self._sim_backend(imu)
         if b is None or self._cal is None:
             return
         stop = self._cal["stop"]
         self.app.log("sensors: simulator: turning the IMU onto its six sides")
         def work():
-            for name, _, _ in S.SIX_SIDES:
-                if stop.is_set():
-                    return
-                b.imu_pose = list(S.SIDE_POSES[name]); t0 = time.monotonic()
-                while not stop.is_set() and name not in machine.captured and time.monotonic() - t0 < 10.0:
-                    time.sleep(0.05)
-                time.sleep(0.4)
+            for _round in range(3):
+                for name, _, _ in S.SENSOR_SIDES:
+                    if stop.is_set() or machine.done:
+                        break
+                    b.imu_pose = self._sim_side_pose(b, name); n0 = len(machine.captured); t0 = time.monotonic()
+                    while not stop.is_set() and len(machine.captured) == n0 and time.monotonic() - t0 < 6.0:
+                        time.sleep(0.05)
+                    time.sleep(0.4)
+                if stop.is_set() or machine.done:
+                    break
             if not stop.is_set():
                 b.imu_pose = [0.0, 0.0, 0.0]
         threading.Thread(target=work, daemon=True).start()
@@ -861,10 +958,20 @@ class SensorsPage(ttk.Frame):
         if not good:
             self.banner.configure(text="All six sides captured, but the fit is poor (residual %.2f m/s²): press Calibrate again." % resid, foreground=BAD)
             self._busy = False; self.cal_buttons["accel"].configure(text="Calibrate", command=self._start_accel); return
-        self.banner.configure(text="All six sides captured: the mounting is %.2f° off the stored orientation (residual %.2f m/s²); storing it in the IMU ..." % (err, resid), foreground=OK)
+        rdd = self._compile_mount(); r_, p_, y_ = self._mount_angles(); simulated = getattr(machine, "simulated", False)
+        if simulated:
+            self.banner.configure(text="All six sides captured: the sensor's axes are %.2f\u00b0 off (residual %.2f m/s\u00b2); storing %s with that correction in the IMU ..." % (err, resid, S.mount_label(r_, p_, y_)), foreground=OK)
+        else:
+            self.banner.configure(text="All six sides captured: %.2f\u00b0 off %s (residual %.2f m/s\u00b2); storing the corrected orientation in the IMU ..." % (err, S.mount_label(r_, p_, y_), resid), foreground=OK)
         def fn(imu):
-            cur = imu.read_ref_frame(); new = S._mul(R, cur)                    # the IMU reports through cur: the fit corrects it
-            ok = imu.write_ref_frame(new)
+            cur = imu.read_ref_frame()                                          # the IMU reports through cur (and the sides were read through correct): the fit corrects that
+            fix = S._mul(R, S._mul(machine.correct, cur)) if machine.correct is not None else S._mul(R, cur)
+            new = S._mul(rdd, fix) if simulated else fix                       # simulated: the ORIENTATION on top of the sensor's fit; real: = R * (drop-down orientation)
+            try:
+                ok = imu.write_ref_frame(new)
+            except Exception:
+                self.app.ui_call(self._wizard_close)                           # the store failed: the calibration ends, the card offers Calibrate again
+                raise
             if not ok:
                 self.app.ui_call(self._wizard_close)
                 raise RuntimeError("the corrected mount orientation was sent but the firmware gave no confirmation")
@@ -873,7 +980,9 @@ class SensorsPage(ttk.Frame):
                 self.app.log("sensors: accelerometer calibrated, mounting stored in the IMU")
                 self._wizard_close()
             self.app.ui_call(put)
-            return "accelerometer calibrated: mounting %.2f\u00b0 off the stored orientation corrected, residual %.2f m/s\u00b2\n" % (err, resid) + self._fmt_matrix(new, "Mount orientation written to the IMU")
+            if simulated:
+                return "accelerometer calibrated: the sensor's axes %.2f\u00b0 off, residual %.2f m/s\u00b2; %s written on top\n" % (err, resid, S.mount_label(r_, p_, y_)) + self._fmt_matrix(new, "Reference frame written to the IMU")
+            return "accelerometer calibrated: %.2f\u00b0 off %s, residual %.2f m/s\u00b2; the corrected orientation is stored\n" % (err, S.mount_label(r_, p_, y_), resid) + self._fmt_matrix(new, "Reference frame written to the IMU")
         self._busy = False; self._run(fn, "Accelerometer calibration")
 
     # ---- gyroscope: keep still, then the bias is stored

@@ -29,7 +29,12 @@ class FakeVN100:
         if f[0] == "VNRRG":
             n = int(f[1]); self._reply("VNRRG,%02d,%s" % (n, ",".join(self.regs.get(n, ["0"]))) if n in self.regs else "VNERR,4")   # zero-padded, as the sensor does
         elif f[0] == "VNWRG":
-            n = int(f[1]); self.regs[n] = f[2:]; self._reply("VNWRG,%02d,%s" % (n, ",".join(f[2:])))
+            n = int(f[1])
+            if n == 26:                                                 # the sensor checks the reference frame is a rotation (error 7 otherwise)
+                m = [[float(v) for v in f[2 + 3 * r:5 + 3 * r]] for r in range(3)]
+                if not S.is_rotation(m, tol=1e-6):
+                    self._reply("VNERR,7"); return
+            self.regs[n] = f[2:]; self._reply("VNWRG,%02d,%s" % (n, ",".join(f[2:])))
             if n in (75, 76, 77) and f[2] == "0":
                 self.binary_on = False
         elif f[0] == "VNWNV":
@@ -177,4 +182,20 @@ def test_tare_zeroes_the_attitude_on_the_sensor():
     R = imu.tare(); time.sleep(0.1)
     assert fake.tares == 1 and fake.nvm_writes >= 1 and S.is_rotation(R)
     assert imu.read()["rpy"] == (0.0, 0.0, 0.0) and [round(v, 3) for v in S.flat(imu.read_ref_frame())] == [round(v, 3) for v in S.flat(R)]
+    imu.close()
+
+
+def test_the_reference_frame_written_is_an_exact_rotation():
+    """A fit times the frames read back from the sensor is a rotation only to the six digits the sensor printed; the VN-100 refuses
+    a register 26 that is not one (error 7), so the driver writes the nearest exact rotation, with eight digits."""
+    fake = FakeVN100(); imu = V.SerialVN100("/dev/fake0", 115200, transport=fake); time.sleep(0.3)
+    m = S._mul(S.rpy_to_matrix(1.11, -0.4, 0.3), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    m = [[round(v, 6) for v in row] for row in m]                                        # as read back from the sensor: six digits
+    m = S._mul(m, [[round(v, 6) for v in row] for row in S.rpy_to_matrix(0.2, 0.9, -0.5)])  # times another six-digit frame: not exact any more
+    assert S.is_rotation(m) and not S.is_rotation(m, tol=1e-6)
+    assert imu.write_ref_frame(m) and fake.resets >= 1
+    w = imu.read_ref_frame(); n = S.nearest_rotation(m)
+    assert S.is_rotation(w, tol=1e-6) and max(abs(w[i][j] - m[i][j]) for i in range(3) for j in range(3)) < 1e-5
+    assert max(abs(n[i][j] - m[i][j]) for i in range(3) for j in range(3)) < 1e-5 and S.is_rotation(n, tol=1e-9)
+    assert any(l.startswith("$VNWRG,26,") and len(l.split(",")[2].split("*")[0].split(".")[1]) == 8 for l in fake.sent)
     imu.close()

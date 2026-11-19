@@ -161,7 +161,7 @@ def test_vn100_on_the_simulator_is_a_bench_to_calibrate():
         assert abs(gy[0] - 0.012) < 0.003 and abs(gy[1] + 0.008) < 0.003                               # the true bias shows
         assert S.flat(imu.read_ref_frame()) == [1, 0, 0, 0, 1, 0, 0, 0, 1]
         # six placements, as the page's buttons set them
-        poses = {"level": (0, 0, 0), "upside down": (180, 0, 0), "nose up": (0, 90, 0), "nose down": (0, -90, 0), "left side": (-90, 0, 0), "right side": (90, 0, 0)}
+        poses = S.SIDE_POSES
         meas = []
         for name, _, e in S.SIX_SIDES:
             m.b.imu_pose = list(poses[name]); time.sleep(0.05); meas.append(_avg(imu)[0])
@@ -200,3 +200,23 @@ if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_") and callable(f):
             f(); print("ok", n)
+
+
+def test_the_two_side_models_are_kept_apart():
+    """A real IMU keeps the body-sides model proven on the bench (0.8.64): nose = the reported +X end, left / right the -Y / +Y
+    flanks, pictures pitched. The simulated IMU has the sensor's own sides: nose = the chamfered +Y end, left / right the +X / -X
+    flanks. Same names, same order, so the page's bars and buttons serve both."""
+    body, bposes = S.side_tables(False); sensor, sposes = S.side_tables(True)
+    assert body is S.BODY_SIDES and sensor is S.SENSOR_SIDES and S.SIX_SIDES is S.BODY_SIDES and S.SIDE_POSES is S.BODY_POSES
+    assert [n for n, _, _ in body] == [n for n, _, _ in sensor] == ["level", "nose up", "left side", "right side", "nose down", "upside down"]
+    g = dict((n, e) for n, _, e in body)
+    assert g["nose up"] == (-S.G, 0, 0) and g["nose down"] == (S.G, 0, 0) and g["left side"] == (0, -S.G, 0) and g["right side"] == (0, S.G, 0)
+    assert bposes["nose up"] == (0, 90, 0) and bposes["left side"] == (-90, 0, 0)
+    g = dict((n, e) for n, _, e in sensor)
+    assert g["nose up"] == (0, -S.G, 0) and g["nose down"] == (0, S.G, 0) and g["left side"] == (S.G, 0, 0) and g["right side"] == (-S.G, 0, 0)
+    assert sposes["nose up"] == (-90, 0, 0) and sposes["left side"] == (0, -90, 0)
+    # each table agrees with its own pictures: the pose's gravity in the body frame is the side's expected gravity
+    for sides, poses in ((body, bposes), (sensor, sposes)):
+        for name, _, e in sides:
+            Rm = S.rpy_to_matrix(*poses[name]); gb = S.apply(S.transpose(Rm), (0.0, 0.0, S.G))                  # body <- world applied to (0, 0, g), as the simulator does
+            assert max(abs(gb[i] - e[i]) for i in range(3)) < 1e-6, (name, gb, e)

@@ -118,6 +118,8 @@ class TestPagesMixin:
         return f
 
     def _refresh_tests(self):
+        if self.result_up():
+            return
         self.tests = Test.load_all(); self.moves = Move.load_all()
         self._fill_tests()
 
@@ -144,6 +146,8 @@ class TestPagesMixin:
         return self.tests.get(sel[0]) if sel else None
 
     def _run_test(self):
+        if self.result_up():
+            return
         self._hide_result_screen()
         t = self._selected_test()
         if not t:
@@ -259,12 +263,8 @@ class TestPagesMixin:
         bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
         # drawn INSIDE the application window, not as a new toplevel: mapping a toplevel while the engine's threads wind down hung Tk
         # on the /usr/local build (gdb: MapFrame), exactly as the simulator window did on the connect (0.8.44)
-        blocker = tk.Frame(self, bg=T.BG)                        # under the panel: swallows clicks on the rest of the application window
-        blocker.place(relx=0, rely=0, relwidth=1, relheight=1)
-        for ev in ("<Button-1>", "<Button-2>", "<Button-3>", "<Key>"):
-            blocker.bind(ev, lambda e: "break")
-        blocker.lift()
-        self.result_blocker = blocker
+        # modal without covering the page and without a Tk grab (0.8.62): the page stays visible behind the panel, the sidebar and the
+        # Test page's actions refuse until the panel is acknowledged (see result_up), the Monitor window and E-STOP keep working
         w = tk.Frame(self, bg=bg, bd=2, relief="ridge")
         w.place(relx=0.5, rely=0.5, anchor="center", width=1100, height=640)
         w.lift()
@@ -317,7 +317,7 @@ class TestPagesMixin:
         from . import __version__
         tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
         f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
-        w.focus_set()                                             # modal through the blocker underneath (0.8.61): no Tk grab, so a Monitor window keeps working
+        w.focus_set()
 
     def _next_dut(self):
         """Close the result and return to the Test page ready to Run. The motors stay exactly as the test
@@ -346,10 +346,18 @@ class TestPagesMixin:
         if rs is not None and rs.winfo_exists():
             rs.destroy()
         self.result_screen = None
-        bl = getattr(self, "result_blocker", None)
-        if bl is not None and bl.winfo_exists():
-            bl.destroy()
-        self.result_blocker = None
+
+    def result_up(self, nudge=True):
+        """True while the result panel waits to be acknowledged; the panel is raised and the bell rings so the refusal is visible."""
+        rs = getattr(self, "result_screen", None)
+        if rs is not None and rs.winfo_exists():
+            if nudge:
+                try:
+                    rs.lift(); self.bell()
+                except Exception:
+                    pass
+            return True
+        return False
 
     def _show_results(self):
         """AESCANS-style results viewer: title bar, monospace body, button row. The same text
@@ -433,6 +441,8 @@ class TestPagesMixin:
             self._saved_note(row, path)
 
     def _import_test(self):
+        if self.result_up():
+            return
         """Copy a test JSON (and, if it sits beside it, any move JSON it references) into the library.
         A clashing test_id gets the next free id; move ids are kept."""
         from tkinter import filedialog
@@ -469,6 +479,8 @@ class TestPagesMixin:
             self._error("Import test", "Imported, but these moves are missing from moves/: %s" % ", ".join(missing))
 
     def _export_test(self):
+        if self.result_up():
+            return
         """Write the selected test and every move it references into a folder of the user's choice."""
         from tkinter import filedialog
         import os, shutil
