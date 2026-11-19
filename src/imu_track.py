@@ -443,6 +443,14 @@ class ImuTrack:
         tr, ser = self.hist.window(["pos_x", "pos_y", "pos_z"], 0.0, seconds, max_points=600)
         return [(x, y, z) for x, y, z in zip(ser["pos_x"], ser["pos_y"], ser["pos_z"]) if x == x and y == y and z == z]
 
+    def track_since(self, t0=None):
+        """The position estimate since time t0 (monotonic seconds; None: all that is kept), at most a few hundred points."""
+        newest = self.hist.newest_t()
+        if newest is None:
+            return []
+        seconds = KEEP_S if t0 is None else max(0.0, newest - t0)
+        return self.track(seconds) if seconds > 0 else []
+
     def history_window(self, names, t_end_offset_s, window_s, max_points=1200, units=None):
         """As the History's, converted to the Settings page's units ({"angle": "deg"|"rad", "length": "mm"|"in"}; none: deg and mm)."""
         tr, ser = self.hist.window(names, t_end_offset_s, window_s, max_points)

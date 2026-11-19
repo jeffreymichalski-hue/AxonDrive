@@ -38,7 +38,7 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero")
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear")
 SETUP_OPS = ("system", "imu_zero")      # in a parallel or timed test these run first, in file order, before any node's list starts (the IMU is zeroed before anything moves)
 TEST_TYPES = ("sequential", "parallel", "timed")
 
@@ -85,6 +85,8 @@ class Step:
             return "dwell %.1f s" % self.duration_s
         if self.op == "imu_zero":
             return "imu_zero: reset the IMU to the origin (%s, %s)" % (self.params.get("imu", "any"), self.who())
+        if self.op == "imu_track_clear":
+            return "imu_track_clear: clear the Analyze IMU track and statistics (%s)" % self.who()
         return "%s (%s)" % (self.op, self.who())
 
 
@@ -199,13 +201,14 @@ class TestEngine:
     stays independent of Tk."""
 
     def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None,
-                 imu_zero: Optional[Callable] = None):
+                 imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
         self.group_of = group_of                 # node -> (member nodes, skew SI, offsets) for coupled steps; None = no coupling known
         self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
         self.imu_zero = imu_zero                 # (node, params, abort) -> (ok, detail): zero the IMU's attitude where it is and reset the Analyze track (the GUI's Sensors page)
+        self.imu_track_clear = imu_track_clear   # (node, params) -> (ok, detail): clear the Analyze window's IMU tracks and start its statistics over (the GUI)
         self.node_params = None                  # node -> dict: the motor's saved home set (speeds, ff) and mode-5 gains; a step's own params override
         self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
         self._barrier_lock = threading.Lock()
@@ -455,6 +458,12 @@ class TestEngine:
             if self.imu_zero is None:
                 return False, "the imu_zero step needs the GUI (the Sensors page)"
             return self.imu_zero(s.node, dict(s.params), self.abort)
+        if s.op == "imu_track_clear":
+            # clear the Analyze window's IMU tracks (the kept ones too) and start its velocity / position and g-force statistics
+            # over - between a home and the moves under test, say; the IMU's own zero is not touched
+            if self.imu_track_clear is None:
+                return False, "the imu_track_clear step needs the GUI (the Analyze window)"
+            return self.imu_track_clear(s.node, dict(s.params))
         if s.op == "select":
             return mo.select(s.node)
         if s.op == "limits":

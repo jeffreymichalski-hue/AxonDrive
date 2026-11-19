@@ -23,7 +23,8 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test,
+                                 imu_track_clear=self._imu_track_clear_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
@@ -515,8 +516,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero")   # no duration of their own
-    PALETTE_ORDER = ("system", "imu_zero", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear")   # no duration of their own
+    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -1157,11 +1158,29 @@ class TestPagesMixin:
                             page.cur = keep
                     panel = getattr(self, "mon_imu_panel", None)
                     if panel is not None and panel.track is not None and panel.imu is imu:
+                        panel._new_track(keep=bool(panel.var_keep.get()))  # the track so far kept or dropped, as the box says
                         panel.track.reset()                                # the Analyze track: velocity, position and the g-force statistics from the origin
                 except Exception as e:
                     self.log("imu_zero: bookkeeping: %s" % e)
             self.ui_call(put)
         return ok, detail
+
+    def _imu_track_clear_from_test(self, node, params):
+        """The `imu_track_clear` test step, run from the engine thread: the Analyze window's IMU tracks are cleared (the kept ones too)
+        and its velocity / position and g-force statistics start over. Nothing to do when no IMU is being recorded."""
+        panel = getattr(self, "mon_imu_panel", None)
+        if panel is None or panel.track is None:
+            return True, "no IMU is being recorded in the Analyze window: nothing to clear"
+        done = threading.Event()
+        def put():
+            try:
+                panel.clear_tracks(reset=True)
+            finally:
+                done.set()
+        self.ui_call(put)
+        if not done.wait(5.0):
+            return False, "the Analyze window did not answer"
+        return True, "IMU tracks cleared; velocity, position and g-force statistics start over (%s)" % panel.v_imu.get()
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked

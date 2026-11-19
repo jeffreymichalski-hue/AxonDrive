@@ -1968,12 +1968,29 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             r = sim.read(); assert all(abs(v) < 0.5 for v in r["rpy"]), r["rpy"]                                  # this pose reads 0 / 0 / 0 now
             assert panel.track.pos == [0.0, 0.0, 0.0] and panel.track.stats["g_vec"].n < 5                        # the Analyze track started over
             assert "stored in the IMU" in page.lbl_mount_stored.opts["text"]
+            # keep / clear tracks (0.8.74): Reset keeps the track drawn so far when the box is ticked; Clear tracks drops them all;
+            # the imu_track_clear step clears and starts the statistics over without touching the IMU's zero
+            assert panel.kept == [] and panel._track_t0 is not None                                              # the zero step started a new track
+            assert _drain(app, 3.0, lambda: len(panel.track.track_since(panel._track_t0)) >= 2)
+            panel.var_keep.set(True); panel._reset(); assert len(panel.kept) == 1 and len(panel.kept[0]) >= 2
+            panel._tick(); assert panel.track3d.called("create_line")
+            assert _drain(app, 3.0, lambda: len(panel.track.track_since(panel._track_t0)) >= 2)
+            panel.var_keep.set(False); panel._reset(); assert panel.kept == []                                    # not kept: dropped
+            panel.var_keep.set(True); assert _drain(app, 3.0, lambda: len(panel.track.track_since(panel._track_t0)) >= 2); panel._reset(); assert len(panel.kept) == 1
+            n0 = panel.track.stats["g_vec"].n
+            out2 = {}
+            th2 = threading.Thread(target=lambda: out2.setdefault("r", app._imu_track_clear_from_test(3, {})), daemon=True); th2.start()   # from the engine thread, as in a test
+            assert _drain(app, 5.0, lambda: "r" in out2)
+            ok, detail = out2["r"]; assert ok, detail
+            assert "cleared" in detail and panel.kept == [] and panel.track.stats["g_vec"].n < 20, (detail, panel.kept, panel.track.stats["g_vec"].n, n0)   # the statistics started over (a few samples since)
+            r2 = sim.read(); assert all(abs(v) < 0.5 for v in r2["rpy"])                                          # the IMU's zero untouched
             ok, detail = app._imu_zero_from_test(3, {"imu": "usb"}, threading.Event()); assert not ok and "no IMU for 'usb'" in detail
             ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail
             # the step is on the Test page's palette and in a test file's steps
             from src.testplan import Test, Step, OPS
             from dataclasses import asdict
-            assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero"
+            assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero" and app.PALETTE_ORDER[2] == "imu_track_clear"
+            panel.close(); ok, detail = app._imu_track_clear_from_test(3, {}); assert ok and "nothing to clear" in detail
             t = Test("t902", "zero first", steps=[Step("imu_zero", 3, params={"imu": "any"}), Step("hold", 3)])
             path = os.path.join(tmp, "t902.json"); json.dump({"test_id": "t902", "name": "zero first", "steps": [asdict(st) for st in t.steps]}, open(path, "w")); t2 = Test.load(path)
             assert t2.steps[0].op == "imu_zero" and t2.steps[0].params == {"imu": "any"} and t2.steps[0].label().startswith("imu_zero: reset the IMU to the origin")

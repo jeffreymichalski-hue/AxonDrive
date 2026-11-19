@@ -294,3 +294,19 @@ def test_the_imu_zero_step_runs_before_the_lanes_of_a_parallel_test():
     while eng.running and time.time() - t0 < 10:
         time.sleep(0.05)
     assert eng.outcome == "PASS" and order[0] == "imu_zero" and sorted(order[1:]) == ["connect", "connect"] and "imu_zero" in SETUP_OPS
+
+
+def test_the_imu_track_clear_step_in_the_engine():
+    from src.testplan import TestEngine, Test, Step, SETUP_OPS
+    calls = []
+    eng = TestEngine(lambda: None, None, lambda s: None, imu_track_clear=lambda node, params: (calls.append(node) or (True, "cleared")))
+    t = Test("t904", "clear", steps=[Step("imu_track_clear", 1, params={})])
+    assert eng.start(t, {}); t0 = time.time()
+    while eng.running and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert eng.outcome == "PASS" and calls == [1] and "imu_track_clear" not in SETUP_OPS                 # a lane step, not a setup one: it runs where it is put
+    assert t.steps[0].label().startswith("imu_track_clear: clear the Analyze IMU track")
+    eng2 = TestEngine(lambda: None, None, lambda s: None); assert eng2.start(t, {}); t0 = time.time()
+    while eng2.running and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert eng2.outcome != "PASS" and "needs the GUI" in eng2.results[0].detail

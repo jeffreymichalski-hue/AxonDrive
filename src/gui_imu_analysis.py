@@ -28,17 +28,30 @@ class Track3D(tk.Canvas):
     def __init__(self, parent, width=300, height=300):
         super().__init__(parent, width=width, height=height, bg=CANVAS_BG, highlightthickness=1, highlightbackground=T.EDGE)
 
-    def draw(self, points, title=""):
+    def draw(self, points, title="", kept=()):
+        """points: the track since the last clear; kept: earlier tracks (one list each), drawn dimmer behind it."""
         self.delete("all"); w = int(self.winfo_width() or int(self["width"])); h = int(self.winfo_height() or int(self["height"]))
         if w < 40 or h < 40:
             w, h = 300, 300
         cx, cy = w * 0.5, h * 0.5
         self.create_text(8, 6, anchor="nw", text=title or "3-D track (position estimate)", fill="#adb5bd", font=("TkDefaultFont", 9, "bold"))
         self.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
-        if not points:
+        kept = [k for k in kept if k]
+        if not points and not kept:
             self.create_text(cx, cy, text="no track yet", fill="#8a949b"); return
-        ext = max(max(abs(v) for p in points for v in p), 5e-4)                   # at least a millimeter across: a still IMU shows a dot, not noise blown up
+        allpts = [p for k in kept for p in k] + list(points)
+        ext = max(max(abs(v) for p in allpts for v in p), 5e-4)                   # at least a millimeter across: a still IMU shows a dot, not noise blown up
         scale = min(w, h) * 0.36 / ext
+        for k in kept:                                                            # the tracks kept, dimmer, oldest first
+            coords = []
+            for p in k:
+                x, y, _ = _project(p); coords.extend((cx + x * scale, cy + y * scale))
+            if len(coords) >= 4:
+                self.create_line(*coords, fill="#2a6f78", width=1)
+        if kept:
+            self.create_text(w - 8, h - 8, anchor="se", text="%d earlier track%s kept" % (len(kept), "" if len(kept) == 1 else "s"), fill="#8a949b", font=("TkFixedFont", 8))
+        if not points:
+            return
         for v, name in (((1, 0, 0), "X"), ((0, 1, 0), "Y"), ((0, 0, 1), "Z")):
             x, y, _ = _project(v); L = min(w, h) * 0.42
             self.create_line(cx, cy, cx + x * L, cy + y * L, fill=AX_COLORS[name], width=2, arrow="last", arrowshape=(8, 10, 3))
@@ -111,13 +124,21 @@ class ImuAnalysisPanel(ttk.Frame):
         self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self._win, width=e.width))
         self._fill_signals()
-        mid = ttk.Frame(body); mid.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        # the chart and the 3-D track share a paned window: drag the sash between them to give the track more room (0.8.74)
+        self.split = tk.PanedWindow(body, orient="horizontal", sashwidth=8, sashrelief="raised", bd=0); self.split.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        mid = ttk.Frame(self.split)
         self.chart = TimeChart(mid, width=700, height=360); self.chart.set_names(self.selected)
         self.chart.pack(fill="both", expand=True)
         self.xscroll = ttk.Scrollbar(mid, orient="horizontal", command=self._xscroll); self.xscroll.pack(fill="x")
-        self.right = ttk.Frame(body)
+        self.split.add(mid, minsize=300, stretch="always")
+        self.right = ttk.Frame(self.split)
         self.track3d = Track3D(self.right, width=300, height=300); self.track3d.pack(fill="both", expand=True)
-        self.right.pack(side="left", fill="y", padx=(6, 0))
+        trow = ttk.Frame(self.right); trow.pack(fill="x", pady=(4, 0))                  # under the 3-D track, above the statistics
+        self.var_keep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(trow, text="Keep previous tracks", variable=self.var_keep).pack(side="left")
+        ttk.Button(trow, text="Clear tracks", width=11, command=self.clear_tracks).pack(side="left", padx=(8, 0))
+        self.kept = []; self._track_t0 = None                                           # the tracks kept; when the track being drawn started
+        self.split.add(self.right, minsize=220, stretch="never", width=320)
         # the g-force table: shown while a g-force channel is ticked for plotting
         bottom = ttk.Frame(self); self.bottom = bottom; self._bottom_shown = False
         self.stat_labels = {}
@@ -224,6 +245,7 @@ class ImuAnalysisPanel(ttk.Frame):
         self.imu = imu
         cal = self._cal_frame(imu)
         self.track = IT.ImuTrack(imu, cal_frame=cal, log=self.app.log); self.track.set_mode(self._mode())
+        self.kept = []; self._track_t0 = None
         self.track.start()
         self.btn_rec.configure(text="Stop recording")
         self.app.log("analyze: recording the IMU %s%s" % (want, "" if cal else " (no accelerometer calibration frame on record: the calibrated attitude equals the raw one)"))
@@ -254,9 +276,34 @@ class ImuAnalysisPanel(ttk.Frame):
             self.track.start(); self.btn_rec.configure(text="Stop recording")
 
     def _reset(self):
+        """Reset track and statistics: the velocity, position and g-force statistics start over; the track drawn so far is kept
+        (dimmer) when Keep previous tracks is ticked, cleared otherwise."""
         if self.track is not None:
+            self._new_track(keep=bool(self.var_keep.get()))
             self.track.reset(); self.frozen_newest = None
             self.lbl_since.configure(text="hold the IMU still for half a second: the bias is being measured")
+
+    def _new_track(self, keep):
+        """The track being drawn ends here: kept behind the next one, or dropped."""
+        if self.track is None:
+            return
+        if keep:
+            pts = self.track.track_since(self._track_t0)
+            if len(pts) >= 2:
+                self.kept.append(pts); self.kept = self.kept[-12:]
+        else:
+            self.kept = []                                                              # the box clear: the previous tracks go with it
+        self._track_t0 = self.track.hist.newest_t() or time.monotonic()
+
+    def clear_tracks(self, reset=False):
+        """The Clear tracks button (and the imu_track_clear test step with reset=True): every track goes - the kept ones and the one
+        being drawn; with reset the velocity, position and statistics start over as well."""
+        self.kept = []
+        if self.track is not None:
+            self._track_t0 = self.track.hist.newest_t() or time.monotonic()
+            if reset:
+                self.track.reset(); self.frozen_newest = None
+        self.track3d.draw([], kept=())
 
     # ------------------------------------------------------------------ the signals
     def _changed(self):
@@ -286,9 +333,9 @@ class ImuAnalysisPanel(ttk.Frame):
 
     def _track_toggle(self):
         if self.var_track3d.get():
-            self.right.pack(side="left", fill="y", padx=(6, 0))
+            self.split.add(self.right, minsize=220, stretch="never", width=320)
         else:
-            self.right.pack_forget()
+            self.split.forget(self.right)
 
     # ------------------------------------------------------------------ the plot
     def _toggle_plot(self):
@@ -373,7 +420,7 @@ class ImuAnalysisPanel(ttk.Frame):
                                 v = st[col]
                                 self.stat_labels[(key, ax, col)].configure(text=("%+.3f" % v) if v == v else "-")
                     if self.var_track3d.get():
-                        self.track3d.draw(tr.track(min(30.0, max(2.0, float(self.var_win.get() or 10.0)))))
+                        self.track3d.draw(tr.track_since(self._track_t0), kept=self.kept)
                     if tr.reset_t is not None:
                         since = time.monotonic() - tr.reset_t
                         self.lbl_since.configure(text="statistics since Reset, %.0f s ago\n%d samples kept, %.1f s\nvelocity and position: %s" % (since, tr.samples, tr.history_span_s(),
