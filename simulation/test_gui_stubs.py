@@ -1354,13 +1354,29 @@ def test_sensors_page_lists_the_simulated_vn100():
             from test_vn100_serial import FakeVN100
             from src import vn100_serial as V
             ser = V.SerialVN100("/dev/fake0", 115200, transport=FakeVN100()); time.sleep(0.3)
+            assert _drain(app, 6.0, lambda: not page._busy)                                                    # (the stub's after() does not fire: the quiet retry queue would lose the read)
             page.serial_imus.append(ser); page.refresh()
             assert len(page.imus) == 1 and page.cur is ser and page.imus[0].kind == "vn100_serial"
             assert page.simrow.calls[-1][0] == "pack_forget"                                                    # no simulated controls on a real sensor's tab
             assert [c for c in page.tabs.calls if c[0] == "add"][-1][2]["text"] == "VectorNav VN-100  -  USB /dev/fake0 @ 115200"
             r = page.cur.read(); page._show(r); assert "streaming" in page.lbl_health.opts["text"]
             assert "VN-100 on fake0" == ser.host
+            # the HEADING card (0.8.72): a VN-100 on USB's only; the box shows what the sensor holds - off, until it is ticked
+            assert page.hdg.calls[-1][0] == "pack" and page.v_nomag.get() is False
+            ok = _drain(app, 6.0, lambda: page._nomag_known is not None and not page._busy)                     # the read after the pick brought the heading mode
+            assert ok, (page._busy, page._nomag_known, page.lbl_nomag.opts.get("text"))
+            assert page._nomag_known is False and "magnetometer in use" in page.lbl_nomag.opts["text"] and "absolute" in page.lbl_nomag.opts["text"]
+            fake = ser.p
+            page.v_nomag.set(True); page._nomag_toggled()
+            assert _drain(app, 6.0, lambda: not page._busy and page._nomag_known is True)
+            assert fake.regs[36] == ["0"] * 9 and fake.regs[35][1] == "1" and "no magnet" in page.lbl_nomag.opts["text"]
+            assert page.lbl_action.opts["text"].startswith("\u2713 No magnet") and page.lbl_action.opts["bg"] == GSn.ACTION_OK
+            assert page.records["serial:0100123456"]["magnet"]["mag_tuning"][0] == "4"                            # what to put back is on record
+            page.v_nomag.set(False); page._nomag_toggled()
+            assert _drain(app, 6.0, lambda: not page._busy and page._nomag_known is False)
+            assert fake.regs[36][0] == "4" and fake.regs[35] == ["1", "0", "1", "1"] and "in use" in page.lbl_nomag.opts["text"]   # back as it was
             page._serial_disconnect(); assert page.serial_imus == [] and page.imus == []
+            assert page.hdg.calls[-1][0] == "pack_forget"                                                       # no card without a VN-100 on USB
         finally:
             m.stop()
     finally:
@@ -1889,9 +1905,17 @@ def test_analyze_imu_view_records_the_simulated_vn100():
             assert abs(float(panel.stat_labels[("g", "z", "now")].opts["text"]) - 1.0) < 0.02 and panel.stat_labels[("gl", "vec", "mean")].opts["text"] != "-"
             assert panel.chart.called("create_line") and panel.track3d.called("create_oval")                 # the strip chart and the 3-D track drew
             assert "recording, streaming" in panel.lbl_status.opts["text"]
-            last = panel.track.hist.last(["att_roll_deg", "raw_roll_deg", "cal_roll_deg", "att_yaw_deg"])
-            assert abs(last["att_roll_deg"] - 1.5) < 0.3 and abs(last["raw_roll_deg"] - 1.5) < 0.3           # nothing stored: reported = raw
+            last = panel.track.hist.last(["att_roll", "raw_roll", "cal_roll", "att_yaw"])
+            assert abs(last["att_roll"] - 1.5) < 0.3 and abs(last["raw_roll"] - 1.5) < 0.3                   # nothing stored: reported = raw
+            assert panel.checks["rate_x"].opts["text"] == "Angular velocity x [deg/s]" and panel.checks["pos_x"].opts["text"].endswith("[mm]")
+            app.units = "rad"; app.units_linear = "in"; panel._tick()                                        # the Settings page's units: the captions, the bands and the CSV follow
+            assert panel.checks["rate_x"].opts["text"] == "Angular velocity x [rad/s]" and panel.checks["pos_x"].opts["text"].endswith("[in]")
+            panel._set(["att_roll"]); panel._redraw(); assert panel.chart.display_names["att_roll"].endswith("[rad]")
+            app.units = "deg"; app.units_linear = "mm"; panel._tick(); assert panel.checks["rate_x"].opts["text"].endswith("[deg/s]")
+            panel._show_stats(True); assert panel._bottom_shown and panel.bottom.calls[-1][0] == "pack"            # the table is up with the G force preset
             panel._set(IT.preset("Attitude")); assert panel.chart.names == list(IT.preset("Attitude"))
+            assert not panel._bottom_shown and panel.bottom.calls[-1][0] == "pack_forget"                           # no g-force channel plotted: no table
+            panel._set(["gl_vec"]); assert panel._bottom_shown and panel.bottom.calls[-1][0] == "pack"
             panel._set(IT.preset("Track")); panel._zoom(0.5); assert panel.var_win.get() == 5.0; panel._go_live()
             panel._toggle_plot(); assert not panel.plot_running and panel.chart.stopped; panel._toggle_plot(); assert panel.plot_running
             n0 = panel.track.stats["g_vec"].n; panel._reset(); assert panel.track.stats["g_vec"].n == 0 and panel.track.pos == [0.0, 0.0, 0.0]
@@ -1901,12 +1925,93 @@ def test_analyze_imu_view_records_the_simulated_vn100():
             assert _drain(app, 3.0, lambda: os.path.exists(TK.filedialog.save_to) and any("IMU samples" in l for l in _log_lines(app)))
             from src import analysis as AN
             t, cols = AN.read_csv(TK.filedialog.save_to)
-            assert len(t) > 20 and set(cols) == set(IT.NAMES) and abs(cols["g_z"][-1] - 1.0) < 0.02
+            assert len(t) > 20 and set(cols) == set("%s [%s]" % (k, IT.unit_of(k)) for k in IT.NAMES) and abs(cols["g_z [g]"][-1] - 1.0) < 0.02
             # Stop recording / Start recording; back to the motors
             panel._toggle_record(); assert not panel.track.running and panel.btn_rec.opts["text"] == "Start recording"
             panel._toggle_record(); assert panel.track.running
             app.var_mon_view.set("motors"); app._mon_view_changed(); assert panel.calls[-1][0] == "pack_forget" and app.mon_motor_frame.calls[-1][0] == "pack"
             panel.close(); assert panel.track is None
+        finally:
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old; GSn.records_path = old_rec
+
+
+def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyze_track():
+    """The imu_zero step (0.8.72): from the engine thread the Test page picks the IMU, zeroes it where it is (sensors.zero_imu) and
+    resets the Analyze window's IMU track; the Sensors page's zero card gets the date."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    from src import gui_sensors as GSn
+    old_rec = GSn.records_path; GSn.records_path = lambda: os.path.join(tmp, "imu_calibrations.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        try:
+            page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
+            assert _drain(app, 6.0, lambda: not page._busy and page.cur is not None and page.cur.kind == "vn100_sim")
+            sim = page.cur; sim.imu_pose = [5.0, -8.0, 40.0]
+            app.var_mon_view.set("imu"); app._mon_view_changed(); panel = app.mon_imu_panel
+            assert _drain(app, 3.0, lambda: panel.track is not None and panel.track.samples > 10)
+            panel.track.pos = [0.1, 0.2, 0.3]
+            import threading
+            out = {}
+            def work():
+                out["r"] = app._imu_zero_from_test(3, {"imu": "any", "hold_s": 0.4}, threading.Event())
+            th = threading.Thread(target=work, daemon=True); th.start()
+            assert _drain(app, 15.0, lambda: "r" in out and page.records.get("serial:100426", {}).get("zero"))
+            ok, detail = out["r"]; assert ok, detail
+            assert "zero attitude set on simulator" in detail and page.records["serial:100426"]["zero"]["by"] == "test step"
+            r = sim.read(); assert all(abs(v) < 0.5 for v in r["rpy"]), r["rpy"]                                  # this pose reads 0 / 0 / 0 now
+            assert panel.track.pos == [0.0, 0.0, 0.0] and panel.track.stats["g_vec"].n < 5                        # the Analyze track started over
+            assert "stored in the IMU" in page.lbl_mount_stored.opts["text"]
+            ok, detail = app._imu_zero_from_test(3, {"imu": "usb"}, threading.Event()); assert not ok and "no IMU for 'usb'" in detail
+            ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail
+            # the step is on the Test page's palette and in a test file's steps
+            from src.testplan import Test, Step, OPS
+            from dataclasses import asdict
+            assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero"
+            t = Test("t902", "zero first", steps=[Step("imu_zero", 3, params={"imu": "any"}), Step("hold", 3)])
+            path = os.path.join(tmp, "t902.json"); json.dump({"test_id": "t902", "name": "zero first", "steps": [asdict(st) for st in t.steps]}, open(path, "w")); t2 = Test.load(path)
+            assert t2.steps[0].op == "imu_zero" and t2.steps[0].params == {"imu": "any"} and t2.steps[0].label().startswith("imu_zero: reset the IMU to the origin")
+        finally:
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old; GSn.records_path = old_rec
+
+
+def test_the_imu_orientation_is_remembered_per_sensor():
+    """0.8.73: the ORIENTATION drop-downs are kept per IMU serial in the calibration records - chosen by hand, written, or used by a
+    calibration - and come back on a read (after a zero the stored frame is no quarter turn any more) and on a fresh page."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    from src import gui_sensors as GSn
+    old_rec = GSn.records_path; GSn.records_path = lambda: os.path.join(tmp, "imu_calibrations.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        try:
+            page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
+            assert _drain(app, 6.0, lambda: not page._busy and page.cur is not None and page.cur.kind == "vn100_sim")
+            assert page.v_yaw.get() == "0" and page._remembered_mount() is None
+            page.v_yaw.set("90"); page.v_roll.set("180"); page._mount_chosen()                          # chosen by hand: remembered at once
+            assert page.records["serial:100426"]["mount"] == [180, 0, 90] and page._remembered_mount() == (180, 0, 90)
+            assert os.path.exists(GSn.records_path()) and json.load(open(GSn.records_path()))["serial:100426"]["mount"] == [180, 0, 90]
+            page._run(page._do_read, "Read from IMU"); assert _drain(app, 6.0, lambda: not page._busy)
+            assert page.v_yaw.get() == "90" and page.v_roll.get() == "180"                                  # a read does not throw it away (the IMU holds No rotation)
+            assert "remembered for this IMU" in page.lbl_mount_stored.opts["text"]
+            page.cur.imu_pose = [10.0, -20.0, 30.0]; page._start_zero(); assert _drain(app, 15.0, lambda: page._cal is None and not page._busy)   # a zero: the frame is no quarter turn
+            assert page.v_yaw.get() == "90" and page.v_roll.get() == "180" and page._stored == (180, 0, 90)
+            # a fresh page (a new session) reads the records: the drop-downs come back
+            page2 = GSn.SensorsPage(W(), app)                                                               # its own refresh runs at construction (--sim)
+            assert _drain(app, 6.0, lambda: not page2._busy and page2.cur is not None and page2.v_yaw.get() == "90")
+            assert page2.v_roll.get() == "180" and page2.v_mount.get() == "ROTATION_ROLL_180_YAW_90"
         finally:
             try:
                 app.estop()

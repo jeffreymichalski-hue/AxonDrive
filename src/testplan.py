@@ -38,7 +38,8 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync")
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero")
+SETUP_OPS = ("system", "imu_zero")      # in a parallel or timed test these run first, in file order, before any node's list starts (the IMU is zeroed before anything moves)
 TEST_TYPES = ("sequential", "parallel", "timed")
 
 
@@ -82,6 +83,8 @@ class Step:
             return "sync '%s' (%s)" % (self.params.get("label", ""), self.who())
         if self.op == "dwell":
             return "dwell %.1f s" % self.duration_s
+        if self.op == "imu_zero":
+            return "imu_zero: reset the IMU to the origin (%s, %s)" % (self.params.get("imu", "any"), self.who())
         return "%s (%s)" % (self.op, self.who())
 
 
@@ -195,12 +198,14 @@ class TestEngine:
     The GUI supplies `motion` - a MotionRunner that knows how to execute a Move - so the engine
     stays independent of Tk."""
 
-    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None):
+    def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None,
+                 imu_zero: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
         self.group_of = group_of                 # node -> (member nodes, skew SI, offsets) for coupled steps; None = no coupling known
         self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
+        self.imu_zero = imu_zero                 # (node, params, abort) -> (ok, detail): zero the IMU's attitude where it is and reset the Analyze track (the GUI's Sensors page)
         self.node_params = None                  # node -> dict: the motor's saved home set (speeds, ff) and mode-5 gains; a step's own params override
         self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
         self._barrier_lock = threading.Lock()
@@ -282,10 +287,11 @@ class TestEngine:
                         self._mark_rest(i + 1, "skipped")
                         self._release_nodes({x.node for x in t.steps}, "step %d failed" % (i + 1)); break
             elif t.type == "parallel":
-                # a system step (connect, configuration, select) runs first, before any node list starts
+                # the setup steps (system: connect, configuration, select; imu_zero: the IMU zeroed while nothing moves) run first,
+                # in file order, before any node list starts
                 setup_fail = False
                 for i, s in enumerate(t.steps):
-                    if s.op == "system":
+                    if s.op in SETUP_OPS and not setup_fail:
                         self._exec(i, s, wait=True)
                         if self.results[i].status == "fail":
                             setup_fail = True
@@ -295,7 +301,7 @@ class TestEngine:
                 # one sequential list per node, the nodes running at the same time
                 by_node = {}
                 for i, s in enumerate(t.steps):
-                    if s.op == "system":
+                    if s.op in SETUP_OPS:
                         continue
                     by_node.setdefault(s.node, []).append(i)
                 def run_list(idxs):
@@ -314,15 +320,15 @@ class TestEngine:
                 for th in threads:
                     th.join()
             elif t.type == "timed":
-                # a system step runs first; the clock for the timed steps starts after it
+                # the setup steps (system, imu_zero) run first, in file order; the clock for the timed steps starts after them
                 for i, s in enumerate(t.steps):
-                    if s.op == "system":
+                    if s.op in SETUP_OPS:
                         self._exec(i, s, wait=True)
                         if self.results[i].status == "fail":
                             self._mark_rest(0, "skipped", only_pending=True)
                             raise StopIteration
                 t0 = time.monotonic(); self._t0 = t0
-                order = sorted((i for i in range(len(t.steps)) if t.steps[i].op != "system"), key=lambda i: t.steps[i].start_s)
+                order = sorted((i for i in range(len(t.steps)) if t.steps[i].op not in SETUP_OPS), key=lambda i: t.steps[i].start_s)
                 threads = []
                 for i in order:
                     s = t.steps[i]
@@ -442,6 +448,13 @@ class TestEngine:
             return self.system_setup(dict(s.params))
         if s.op == "connect":
             return mo.connect()
+        if s.op == "imu_zero":
+            # reset the IMU to the origin: its attitude reads 0 / 0 / 0 where it is now (the zero stored in the IMU) and the Analyze
+            # window's velocity / position track and g-force statistics start over. params: imu = "any" (the board IMU of this step's
+            # node, else the first board IMU, else a VN-100 on USB, else the simulated one) | "node" | "usb" | "sim"; hold_s (1.5)
+            if self.imu_zero is None:
+                return False, "the imu_zero step needs the GUI (the Sensors page)"
+            return self.imu_zero(s.node, dict(s.params), self.abort)
         if s.op == "select":
             return mo.select(s.node)
         if s.op == "limits":

@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.69"
+__version__ = "0.8.73"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -648,8 +648,12 @@ class SimBackend(Backend):
             Rrep = _S._mul(_S._mul(Rpose, Rtrue), _S.transpose(Rstored))
             q = _S.matrix_to_quat(Rrep)
             gain = _S.unflat([self.imu_nvm[n] for n in _S.GYRO_GAIN]); bias_cal = [self.imu_nvm[n] for n in _S.GYRO_BIAS]
-            raw = [self.imu_true_bias[i] + random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
-            gy = _S.apply(gain, [raw[i] - bias_cal[i] for i in range(3)])      # the stored gyro calibration applied
+            prev = getattr(self, "_imu_prev_pose", None)                      # the body's turn since the last cycle is what the gyro feels
+            rate_body = _S.body_rate(prev, Rpose, dt) if prev is not None else [0.0, 0.0, 0.0]
+            self._imu_prev_pose = Rpose
+            rate_sens = _S.apply(_S.transpose(Rtrue), rate_body)
+            raw = [rate_sens[i] + self.imu_true_bias[i] + random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
+            gy = _S.apply(Rstored, _S.apply(gain, [raw[i] - bias_cal[i] for i in range(3)]))   # the stored gyro calibration and the reference frame applied
             self.imu_packets += 1
             vals.update({"imu__delta_vel_x__mps": g_out[0] * dt, "imu__delta_vel_y__mps": g_out[1] * dt, "imu__delta_vel_z__mps": g_out[2] * dt,
                          "imu__delta_time__s": dt,

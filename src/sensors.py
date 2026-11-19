@@ -258,6 +258,60 @@ def mean_rpy(rpys):
     return quat_to_rpy(*[v / n for v in acc])
 
 
+def zero_imu(imu, hold_s=1.5, timeout_s=20.0, abort=None, log=None):
+    """Zero the IMU's attitude where it is now, synchronously (the test engine's `imu_zero` step): read it until it has been still for
+    hold_s (a move starts the hold over; timeout_s in all), then store the zero - a VN-100 on USB tares itself ($VNTAR), a board's IMU
+    gets the attitude composed onto its stored frame - wait for the stream to come back and read the attitude after. Returns
+    (ok, detail, info) with info = {"before": rpy, "after": rpy, "frame": the new reference frame}."""
+    log = log or (lambda *a: None)
+    machine = StillCapture(hold_s); t0 = time.monotonic(); last_state = None
+    while True:
+        if abort is not None and abort.is_set():
+            return False, "aborted", {}
+        if time.monotonic() - t0 > timeout_s:
+            return False, "the IMU was not still for %.1f s within %.0f s (moved %d times)" % (hold_s, timeout_s, machine.restarts), {}
+        r = imu.read()
+        if r.get("ok"):
+            machine.feed(time.monotonic(), r.get("accel", [0, 0, 0]), r.get("gyro", [0, 0, 0]), r.get("rpy", (0, 0, 0)))
+            if machine.state.get("done"):
+                break
+        time.sleep(0.02)
+    before = machine.mean_rpy()
+    if hasattr(imu, "tare"):
+        new = imu.tare()
+    else:
+        cur = imu.read_ref_frame(); new = zero_attitude(before, cur)
+        if not is_rotation(new):
+            return False, "the zero did not compose to a rotation (the stored frame is invalid: write the orientation first)", {}
+        if not imu.write_ref_frame(new):
+            return False, "the zero was sent but the firmware gave no confirmation", {}
+        time.sleep(0.3)
+    t1 = time.monotonic()
+    while time.monotonic() - t1 < 4.0 and not imu.read().get("ok"):
+        time.sleep(0.1)
+    time.sleep(0.3)
+    after = mean_rpy([imu.read()["rpy"] for _ in range(10) if not time.sleep(0.03)])
+    detail = "zero attitude set on %s: roll %+.2f pitch %+.2f yaw %+.2f before, %+.2f %+.2f %+.2f after" % ((getattr(imu, "host", "IMU"),) + tuple(before) + tuple(after))
+    log("sensors: " + detail + "; stored in the IMU")
+    return True, detail, {"before": [round(v, 3) for v in before], "after": [round(v, 3) for v in after], "frame": new}
+
+
+def body_rate(R_prev, R_now, dt):
+    """The angular rate (rad/s, in the body's own axes) that turns R_prev into R_now over dt seconds - what a gyro on the body reads
+    when the simulated body is turned. Zero when nothing moved or dt is not positive."""
+    if dt <= 0.0:
+        return [0.0, 0.0, 0.0]
+    dR = _mul(transpose(R_prev), R_now)                                       # the turn, seen from the body before it
+    x, y, z, w = matrix_to_quat(dR)
+    s = math.sqrt(x * x + y * y + z * z)
+    if s < 1e-12:
+        return [0.0, 0.0, 0.0]
+    ang = 2.0 * math.atan2(s, w)
+    if ang > math.pi:
+        ang -= 2.0 * math.pi
+    return [v / s * ang / dt for v in (x, y, z)]
+
+
 def zero_attitude(rpy_now, stored):
     """The reference frame that makes the attitude read now (roll, pitch, yaw) the zero: the attitude's rotation composed onto the
     stored frame (what VectorNav's Tare does). After it, the IMU reads 0, 0, 0 in this pose."""
@@ -569,8 +623,12 @@ class SimImu:
         g_out = [v + self._random.gauss(0.0, self.imu_noise) for v in apply(self.ref_frame, g_sens)]
         Rrep = _mul(_mul(Rpose, self.imu_true_mount), transpose(self.ref_frame))
         q = matrix_to_quat(Rrep)
-        raw = [self.imu_true_bias[i] + self._random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
-        gy = apply(self.gyro_gain, [raw[i] - self.gyro_bias[i] for i in range(3)])
+        now = time.monotonic(); prev = getattr(self, "_prev", None)                 # the body's turn since the last read is what the gyro feels
+        rate_body = body_rate(prev[0], Rpose, now - prev[1]) if prev is not None else [0.0, 0.0, 0.0]
+        self._prev = (Rpose, now)
+        rate_sens = apply(transpose(self.imu_true_mount), rate_body)
+        raw = [rate_sens[i] + self.imu_true_bias[i] + self._random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
+        gy = apply(self.ref_frame, apply(self.gyro_gain, [raw[i] - self.gyro_bias[i] for i in range(3)]))
         out = {"kind": self.kind, "host": self.host, "ok": True, "accel": g_out, "gyro": gy, "quat": list(q), "rpy": quat_to_rpy(*q), "config": 1,
                "faults": [], "packets": (0, 0, 0), "no_data": False, "dropped": False}
         self.last = out

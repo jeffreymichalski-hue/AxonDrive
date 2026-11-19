@@ -248,7 +248,7 @@ class SensorsPage(ttk.Frame):
         for lab, var in (("Roll", self.v_roll), ("Pitch", self.v_pitch), ("Yaw", self.v_yaw)):
             tk.Label(mnt, text=lab, bg=T.PANEL2, fg=T.TEXT).pack(side="left", padx=(0, 2))
             cb = ttk.Combobox(mnt, textvariable=var, values=[str(a) for a in S.MOUNT_ANGLES], width=4, state="readonly"); cb.pack(side="left", padx=(0, 8))
-            cb.bind("<<ComboboxSelected>>", lambda e: self._compile_mount())
+            cb.bind("<<ComboboxSelected>>", lambda e: self._mount_chosen())
         self.lbl_mount = tk.Label(ori, text="No rotation", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")); self.lbl_mount.pack(anchor="w", pady=(2, 0))
         self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
         tk.Label(ori, text="How the robot IMU is mounted compared to the robot. Set this before calibrating.", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w")
@@ -256,6 +256,17 @@ class SensorsPage(ttk.Frame):
         ttk.Button(mb, text="Write to IMU", command=lambda: self._run(self._do_mount, "Write to IMU")).pack(side="left")
         ttk.Button(mb, text="Read from IMU", command=lambda: self._run(self._do_read, "Read from IMU")).pack(side="left", padx=4)
         ttk.Button(mb, text="Verify", command=lambda: self._run(self._do_verify, "Verify")).pack(side="left")
+        # heading: the magnetometer's say, for a VN-100 on USB (0.8.72). Off by default: the sensor is left as it is until the box is ticked
+        self.hdg = tk.Frame(left, bg=T.PANEL2, padx=10, pady=6, highlightthickness=1, highlightbackground=T.EDGE)
+        tk.Label(self.hdg, text="HEADING", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        self.v_nomag = tk.BooleanVar(value=False)
+        self.chk_nomag = tk.Checkbutton(self.hdg, text="No magnet: heading from the gyro alone", variable=self.v_nomag, command=self._nomag_toggled,
+                                        bg=T.PANEL2, fg=T.TEXT, selectcolor=T.PANEL2, activebackground=T.PANEL2, activeforeground=T.TEXT, anchor="w")
+        self.chk_nomag.pack(anchor="w", pady=(2, 0))
+        self.lbl_nomag = tk.Label(self.hdg, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_nomag.pack(anchor="w")
+        tk.Label(self.hdg, text="Motors and steel pull the magnetometer and the yaw jumps with them. Ticked, the magnetometer has no say (relative heading, its tuning at zero): the yaw drifts slowly instead. Saved in the sensor.",
+                 bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w")
+        self._nomag_known = None                                               # what the sensor holds, as last read (None: not read)
 
         # ---- right: the live view; during the accelerometer calibration the six bars above it and the six positions in it
         right = ttk.Frame(main); right.pack(side="left", fill="both", expand=True)
@@ -360,6 +371,28 @@ class SensorsPage(ttk.Frame):
         self.lbl_mount.configure(text="%s   (%s)" % (S.mount_label(r, p, y), S.mount_name(r, p, y)))
         return S.mount_rotation(r, p, y)
 
+    # the orientation chosen is remembered per IMU (serial number) in the calibration records, so it comes back on the next session
+    # and is not guessed from the stored frame (after a zero or a fit the frame is no longer a plain quarter turn): 0.8.73
+    def _mount_chosen(self):
+        self._compile_mount(); self._remember_mount()
+
+    def _remember_mount(self, imu=None):
+        rk = self._rec_key(imu)
+        if rk is None:
+            return
+        r, p, y = self._mount_angles()
+        rec = self.records.setdefault(rk, {})
+        if rec.get("mount") != [r, p, y]:
+            rec["mount"] = [r, p, y]; save_records(self.records)
+            self.app.log("sensors: orientation %s remembered for this IMU" % S.mount_label(r, p, y))
+
+    def _remembered_mount(self, imu=None):
+        rk = self._rec_key(imu)
+        m = (self.records.get(rk, {}) or {}).get("mount") if rk else None
+        if isinstance(m, (list, tuple)) and len(m) == 3 and all(int(v) in S.MOUNT_ANGLES for v in m):
+            return tuple(int(v) for v in m)
+        return None
+
     def _show_stored_mount(self, m):
         (r, p, y), d = S.mount_from_matrix(m)
         if d < 0.02:
@@ -368,6 +401,9 @@ class SensorsPage(ttk.Frame):
             text = "stored in the IMU: near %s (fitted by the accelerometer calibration, %.1f° off)" % (S.mount_label(r, p, y), math.degrees(d / math.sqrt(2)))
         else:
             text = "stored in the IMU: a rotation that is not one of the 90° ones"
+        kept = self._remembered_mount()
+        if kept is not None:                                                   # the orientation chosen for this IMU, remembered: not guessed from the frame
+            r, p, y = kept; text += "; orientation %s remembered for this IMU" % S.mount_label(r, p, y)
         self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
         self.lbl_mount_stored.configure(text=text); self._stored = (r, p, y); self._stored_m = [row[:] for row in m]
 
@@ -501,7 +537,43 @@ class SensorsPage(ttk.Frame):
             self.cur = None
             self.lbl_mount_stored.configure(text="stored in the IMU: not read yet"); self._stored = None
             self._refresh_cards({"ok": False, "faults": [], "rpy": (0, 0, 0)})
-        self._show_simrow()
+        self._show_simrow(); self._show_heading()
+
+    def _show_heading(self):
+        """The HEADING card is a VN-100 on USB's: the board IMUs and the simulated one have no magnetometer setting here."""
+        if self.cur is not None and getattr(self.cur, "kind", "") == "vn100_serial":
+            self.hdg.pack(fill="x", pady=(2, 0))
+        else:
+            self.hdg.pack_forget()
+
+    def _nomag_toggled(self):
+        """The box was ticked or cleared: write it to the sensor (restored to the box's old state if the write fails)."""
+        imu = self.cur
+        if imu is None or getattr(imu, "kind", "") != "vn100_serial":
+            self.v_nomag.set(False); return
+        want = bool(self.v_nomag.get())
+        def fn(imu):
+            try:
+                if want:
+                    before = imu.read_heading_mode()
+                    if not before["no_magnet"]:
+                        self.app.ui_call(self._mark, "magnet", {"vpe": before["vpe"], "mag_tuning": before["mag_tuning"]})   # what to put back
+                    now = imu.set_no_magnet(True)
+                else:
+                    rec = (self.records.get(self._rec_key() or "", {}) or {}).get("magnet") or {}
+                    now = imu.set_no_magnet(False, restore=rec)
+            except Exception:
+                self.app.ui_call(lambda: (self.v_nomag.set(not want), None))
+                raise
+            self.app.ui_call(self._show_heading_state, imu, now)
+            return "magnetometer %s (register 35 %s, register 36 %s)" % ("ignored - no magnet" if now["no_magnet"] else "in use", ",".join(now["vpe"]), ",".join(now["mag_tuning"]))
+        self._run(fn, "No magnet" if want else "Magnetometer back on")
+
+    def _show_heading_state(self, imu, hm):
+        if imu is not self.cur:
+            return
+        self._nomag_known = bool(hm.get("no_magnet")); self.v_nomag.set(self._nomag_known)
+        self.lbl_nomag.configure(text="stored in the IMU: %s" % ("magnetometer ignored (no magnet, relative heading)" if self._nomag_known else "magnetometer in use (heading mode %s)" % {"0": "absolute", "1": "relative", "2": "indoor"}.get((hm.get("vpe") or ["", ""])[1], "?")))
 
     def _show_simrow(self):
         """The Simulated IMU controls belong to a simulated IMU's tab only; a real sensor's tab hides them."""
@@ -534,6 +606,7 @@ class SensorsPage(ttk.Frame):
             self._stored = None; self._stored_m = None; self.lbl_mount_stored.configure(text="stored in the IMU: not read yet")
             self._refresh_cards(new.last if new is not None else {})
             self._show_simrow()
+            self.v_nomag.set(False); self.lbl_nomag.configure(text="stored in the IMU: not read yet"); self._nomag_known = None; self._show_heading()
             if auto_read and new is not None:                              # queued behind whatever is running (a quiet read waits its turn)
                 if getattr(new, "serial_no", None) is None:                 # not identified yet: identity, then the stored calibration
                     self._run_on(new, self._do_identify, "reading serial number and firmware version", quiet=True)
@@ -737,7 +810,15 @@ class SensorsPage(ttk.Frame):
 
     def _do_read(self, imu):
         rf = imu.read_ref_frame(); gain, bias = imu.read_gyro_cal()
+        hm = None
+        if getattr(imu, "kind", "") == "vn100_serial":
+            try:
+                hm = imu.read_heading_mode()
+            except Exception as e:
+                self.app.log("sensors: heading mode not read: %s" % e)
         def put():
+            if hm is not None:
+                self._show_heading_state(imu, hm)
             if imu is not self.cur:                                        # the tab changed meanwhile: this belongs to another IMU
                 return
             if S.is_rotation(rf):
@@ -774,7 +855,7 @@ class SensorsPage(ttk.Frame):
             raise RuntimeError("%s was sent but the firmware gave no confirmation" % label)
         def put():
             self.lbl_mount_stored.configure(text="stored in the IMU: %s" % label); self._stored = (r, p, y); self._stored_m = [row[:] for row in R]
-            self._refresh_cards(imu.last or {})
+            self._remember_mount(imu); self._refresh_cards(imu.last or {})
         self.app.ui_call(put)
         return "%s (%s) stored in the IMU\n" % (label, name) + self._fmt_matrix(R, "reference frame")
 
@@ -976,7 +1057,8 @@ class SensorsPage(ttk.Frame):
                 self.app.ui_call(self._wizard_close)
                 raise RuntimeError("the corrected mount orientation was sent but the firmware gave no confirmation")
             def put():
-                self._show_stored_mount(new); self._mark("accel", {"residual": round(resid, 4), "correction_deg": round(err, 3), "ref_frame": [[round(v, 8) for v in row] for row in new]})
+                self._remember_mount(); self._show_stored_mount(new)         # the orientation the calibration used is the one kept for this IMU
+                self._mark("accel", {"residual": round(resid, 4), "correction_deg": round(err, 3), "ref_frame": [[round(v, 8) for v in row] for row in new]})
                 self.app.log("sensors: accelerometer calibrated, mounting stored in the IMU")
                 self._wizard_close()
             self.app.ui_call(put)
@@ -1017,16 +1099,24 @@ class SensorsPage(ttk.Frame):
         self.cardp["gyro"]["msg"].configure(text="Storing the bias in the IMU ...", fg=T.TEXT)
         gain = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
         def fn(imu):
-            ok = imu.write_gyro_cal(gain, list(bias))
+            # the bias was measured in the axes the IMU reports through (its stored reference frame); the compensation register works
+            # in the sensor's own axes, before that frame, on top of what it already holds: bias_new = bias_old + C^T * measured
+            try:
+                C = imu.read_ref_frame(); _, old = imu.read_gyro_cal()
+            except Exception:
+                C, old = None, [0.0, 0.0, 0.0]
+            meas = S.apply(S.transpose(C), list(bias)) if (C is not None and S.is_rotation(C)) else list(bias)
+            store = [float(old[i]) + meas[i] for i in range(3)]
+            ok = imu.write_gyro_cal(gain, store)
             if not ok:
                 self.app.ui_call(self._wizard_close)
                 raise RuntimeError("the gyro bias was sent but the firmware gave no confirmation")
             def put():
-                self._mark("gyro", {"bias": [round(v, 6) for v in bias]})
-                self.app.log("sensors: gyroscope calibrated, bias %s stored in the IMU" % " ".join("%+.5f" % v for v in bias))
+                self._mark("gyro", {"bias": [round(v, 6) for v in store], "measured": [round(v, 6) for v in bias]})
+                self.app.log("sensors: gyroscope calibrated, bias %s stored in the IMU (measured %s in the reported axes)" % (" ".join("%+.5f" % v for v in store), " ".join("%+.5f" % v for v in bias)))
                 self._wizard_close()
             self.app.ui_call(put)
-            return "gyroscope calibrated: bias %s rad/s stored in the IMU" % " ".join("%+.5f" % v for v in bias)
+            return "gyroscope calibrated: bias %s rad/s stored in the IMU (sensor axes)" % " ".join("%+.5f" % v for v in store)
         self._busy = False; self._run(fn, "Gyroscope calibration")
 
     # ---- zero attitude: hold still in the pose that is to read zero; the attitude is folded into the reference frame (a tare)

@@ -60,11 +60,11 @@ def test_tilted_at_rest_the_linear_acceleration_is_still_nothing():
         imu.rpy = rpy; imu.accel = [-x for x in gb]                                                     # the specific force: minus gravity in the body
         v, _ = _run(tr, imu, tr._last_t or 0.0, (tr._last_t or 0.0) + 0.3)
         assert abs(v["g_vec"] - 1.0) < 1e-6 and abs(v["gl_vec"]) < 1e-6 and max(abs(v[k]) for k in ("lin_x", "lin_y", "lin_z")) < 1e-6, rpy
-        assert abs(v["att_pitch_deg"] - rpy[1]) < 1e-6
+        assert abs(v["att_pitch"] - rpy[1]) < 1e-6
 
 
 def test_dead_reckoning_integrates_the_linear_acceleration():
-    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.refresh_ref_frame(); tr.reset(0.0)
+    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.set_mode("free"); tr.refresh_ref_frame(); tr.reset(0.0)
     _run(tr, imu, 0.0, 0.6)                                                                             # still through the bias window
     assert tr._bias_until is None and max(abs(b) for b in tr.bias) < 1e-9
     imu.accel = [0.0, 0.0, -G - 1.0]                                                                   # 1 m/s2 upward (z down: -1)
@@ -72,13 +72,38 @@ def test_dead_reckoning_integrates_the_linear_acceleration():
     assert abs(v["lin_z"] + 1.0) < 1e-9 and abs(v["gl_z"] + 1.0 / G) < 1e-9
     assert abs(v["vel_z"] + 1.0) < 0.02 and abs(v["pos_z"] + 0.5) < 0.02                                # v = a t, p = a t^2 / 2
     imu.accel = [0.0, 0.0, -G]
-    v, t = _run(tr, imu, 1.6, 2.6)
-    assert abs(v["vel_z"] + 1.0) < 0.02 and abs(v["pos_z"] + 1.5) < 0.03                                # coasting at 1 m/s
-    pts = tr.track(5.0); assert len(pts) > 100 and pts[-1][2] < -1.4
+    v, t = _run(tr, imu, 1.6, 1.85)
+    assert abs(v["vel_z"] + 1.0) < 0.02 and abs(v["pos_z"] + 0.75) < 0.03 and not tr.still               # coasting at 1 m/s (not yet still)
+    v, t = _run(tr, imu, 1.85, 2.6)
+    assert tr.still and abs(v["vel_z"]) < 0.02 and abs(v["pos_z"] + 0.85) < 0.1                           # steady for 0.3 s: still - the velocity is zeroed, the position held
+    pts = tr.track(5.0); assert len(pts) > 100 and pts[-1][2] < -0.7
     tr.reset(t); assert tr.vel == [0.0, 0.0, 0.0] and tr.pos == [0.0, 0.0, 0.0] and tr.stats["gl_z"].n == 0
     # a bias is taken from the half second after Reset: a steady offset then reads as nothing
     imu.accel = [0.2, 0.0, -G]; v, t = _run(tr, imu, t, t + 1.5)
     assert abs(tr.bias[0] - 0.2) < 1e-6 and abs(v["lin_x"]) < 1e-6 and abs(v["vel_x"]) < 1e-6
+
+
+def test_a_still_imu_does_not_wander_and_a_vibration_shows_at_its_amplitude():
+    """The failure seen on the bench (0.8.70): the marker drifted while the IMU lay still, and a shaker's small motion was lost under it."""
+    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.refresh_ref_frame(); tr.reset(0.0)
+    _run(tr, imu, 0.0, 0.6)
+    imu.accel = [0.0, 0.0, -G - 0.15]                                                                  # the reading moves by 0.15 m/s2 (an attitude error of a degree) and stays there
+    v, t = _run(tr, imu, 0.6, 10.0)
+    assert tr.still and abs(v["vel_z"]) < 1e-3 and abs(v["pos_z"]) < 2e-3 and abs(tr.bias[2] + 0.15) < 1e-3   # held still: the bias followed, nothing wandered (plainly integrated: 0.15 m/s2 for 9 s = 6 m)
+    imu.accel = [0.0, 0.0, -G - 0.15 - 1.0]; v, t = _run(tr, imu, 10.0, 10.5)
+    assert not tr.still and abs(tr.bias[2] + 0.15) < 1e-3 and abs(v["gl_z"] + 1.0 / G) < 1e-3                 # a steady push of 1 m/s2 is not stillness: the bias stays, the push shows
+    imu.accel = [0.0, 0.0, -G - 0.15]; v, t = _run(tr, imu, 10.5, 12.0)
+    assert abs(v["gl_z"]) < 1e-3                                                                        # and the linear g reads nothing, as the table does
+    # a 5 Hz vibration of 2 mm amplitude along x: a = -A w2 sin(wt); the position estimate swings 2 mm
+    A = 0.002; w = 2 * math.pi * 5.0; xs = []
+    while t < 16.0:
+        t += 0.005; a = -A * w * w * math.sin(w * t); imu.accel = [a, 0.0, -G]; v = tr.feed(t, imu.read()); xs.append(v["pos_x"])
+    tail = xs[-200:]; amp = (max(tail) - min(tail)) / 2                                                 # the last second, the start-up transient gone
+    assert not tr.still and 0.9 * A < amp < 1.1 * A, amp
+    assert abs(sum(tail) / len(tail)) < 0.2 * A                                                          # about the origin: the leak holds the mean down
+    imu.accel = [0.0, 0.0, -G]; v, t = _run(tr, imu, t, t + 3.0, dt=0.005)
+    assert tr.still and abs(v["pos_x"]) < 1e-4 and abs(v["vel_x"]) < 1e-4                                # still again: back at the origin
+    tr.set_mode("free"); assert tr.mode == "free"; tr.set_mode("nonsense"); assert tr.mode == "shaker"
 
 
 def test_raw_calibrated_and_zero_corrected_attitudes():
@@ -87,16 +112,16 @@ def test_raw_calibrated_and_zero_corrected_attitudes():
     imu = FakeImu(ref=Z); imu.accel = [0.0, 0.0, -G]
     tr = IT.ImuTrack(imu, sign=-1, cal_frame=C); tr.refresh_ref_frame(); tr.reset(0.0)
     v, _ = _run(tr, imu, 0.0, 0.1)
-    assert abs(v["att_roll_deg"]) < 1e-9 and abs(v["att_yaw_deg"]) < 1e-9                               # zero corrected: as reported, 0 / 0 / 0
-    assert abs(v["raw_yaw_deg"] - 90) < 1e-6 and abs(v["raw_roll_deg"] - 10) < 1e-6                     # raw = reported * Z: the sensor's own axes - the quarter turn and the tilt
+    assert abs(v["att_roll"]) < 1e-9 and abs(v["att_yaw"]) < 1e-9                               # zero corrected: as reported, 0 / 0 / 0
+    assert abs(v["raw_yaw"] - 90) < 1e-6 and abs(v["raw_roll"] - 10) < 1e-6                     # raw = reported * Z: the sensor's own axes - the quarter turn and the tilt
     er, ep, ey = S.quat_to_rpy(*S.matrix_to_quat(S._mul(Z, S.transpose(C))))                            # calibrated, not zeroed = raw * C^T: only the zero's part remains
-    assert abs(v["cal_roll_deg"] - er) < 1e-6 and abs(v["cal_pitch_deg"] - ep) < 1e-6 and abs(v["cal_yaw_deg"] - ey) < 1e-6
+    assert abs(v["cal_roll"] - er) < 1e-6 and abs(v["cal_pitch"] - ep) < 1e-6 and abs(v["cal_yaw"] - ey) < 1e-6
     assert abs(math.degrees(math.acos(max(-1.0, min(1.0, (S._mul(Z, S.transpose(C))[0][0] + S._mul(Z, S.transpose(C))[1][1] + S._mul(Z, S.transpose(C))[2][2] - 1) / 2)))) - 10.0) < 1e-6   # a 10 degree turn
     imu.rpy = (0.0, 20.0, 0.0); v, _ = _run(tr, imu, 0.1, 0.2)                                           # the sensor turns: every attitude turns with it
     er, ep, ey = S.quat_to_rpy(*S.matrix_to_quat(S._mul(S.rpy_to_matrix(0, 20, 0), Z)))
-    assert abs(v["raw_pitch_deg"] - ep) < 1e-6 and abs(v["raw_yaw_deg"] - ey) < 1e-6 and abs(v["att_pitch_deg"] - 20) < 1e-9
+    assert abs(v["raw_pitch"] - ep) < 1e-6 and abs(v["raw_yaw"] - ey) < 1e-6 and abs(v["att_pitch"] - 20) < 1e-9
     tr.set_cal_frame(None); v, _ = _run(tr, imu, 0.2, 0.3)
-    assert abs(v["cal_yaw_deg"] - v["raw_yaw_deg"]) < 1e-9                                               # no calibration frame on record: calibrated = raw
+    assert abs(v["cal_yaw"] - v["raw_yaw"]) < 1e-9                                               # no calibration frame on record: calibrated = raw
 
 
 def test_a_repeated_sample_is_not_recorded_twice():
@@ -108,7 +133,7 @@ def test_a_repeated_sample_is_not_recorded_twice():
 
 
 def test_history_window_span_rate_and_csv():
-    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.refresh_ref_frame(); tr.reset(0.0)
+    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.set_mode("free"); tr.refresh_ref_frame(); tr.reset(0.0)
     _run(tr, imu, 0.0, 20.0, dt=0.01)
     assert abs(tr.history_span_s() - 19.99) < 0.02 and abs(tr.hist.rate() - 100.0) < 1.0
     t_rel, ser = tr.history_window(["g_z", "pos_x"], 0.0, 5.0)
@@ -121,8 +146,21 @@ def test_history_window_span_rate_and_csv():
     tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "imu.csv")
     n = tr.save_history_csv(path); assert n == 2000
     t, cols = AN.read_csv(path)
-    assert len(t) == 2000 and list(cols) == IT.NAMES and abs(t[-1] - 19.99) < 0.02 and abs(cols["g_z"][5] + 1.0) < 1e-6
-    assert IT.describe("g_vec")["unit"] == "g" and IT.describe("pos_z")["group"].startswith("Position estimate")
+    assert len(t) == 2000 and list(cols) == ["%s [%s]" % (k, IT.unit_of(k)) for k in IT.NAMES] and abs(t[-1] - 19.99) < 0.02 and abs(cols["g_z [g]"][5] + 1.0) < 1e-6
+    assert IT.unit_of("g_vec") == "g" and IT.describe("pos_z")["group"].startswith("Position estimate")
+    # the Settings page's units: angles in radians, lengths in inches, on the way out only (the history keeps degrees and meters)
+    tr.set_mode("free"); tr.pos = [0.0254, 0.0, 0.0]; tr.vel = [0.0, 0.0, 0.0]; imu.rpy = (0.0, 90.0, 0.0); imu.gyro = [math.pi / 2, 0.0, 0.0]
+    imu.accel = [-G, 0.0, 0.0]; _run(tr, imu, 20.0, 20.1)
+    u = {"angle": "rad", "length": "in"}
+    _, ser = tr.history_window(["att_pitch", "rate_x", "pos_x", "g_x"], 0.0, 0.05, units=u)
+    assert abs(ser["att_pitch"][-1] - math.pi / 2) < 1e-6 and abs(ser["rate_x"][-1] - math.pi / 2) < 1e-6 and abs(ser["pos_x"][-1] - 1.0) < 1e-3 and abs(ser["g_x"][-1] + 1.0) < 1e-6
+    _, ser = tr.history_window(["att_pitch", "pos_x"], 0.0, 0.05)                                     # none given: degrees and millimeters
+    assert abs(ser["att_pitch"][-1] - 90.0) < 1e-6 and abs(ser["pos_x"][-1] - 25.4) < 1e-3
+    assert IT.unit_of("att_pitch", u) == "rad" and IT.unit_of("rate_x", u) == "rad/s" and IT.unit_of("aacc_x") == "deg/s\u00b2" and IT.unit_of("vel_x", u) == "in/s" and IT.unit_of("lin_x", u) == "m/s\u00b2"
+    tr.save_history_csv(path, units=u); t, cols = AN.read_csv(path)
+    assert "att_pitch [rad]" in cols and "pos_x [in]" in cols and abs(cols["att_pitch [rad]"][-1] - math.pi / 2) < 1e-4
+    assert IT.GROUPS.index(IT.RATE) < IT.GROUPS.index(IT.AACC) < IT.GROUPS.index(IT.ACC)                 # angular velocity above angular acceleration, above the acceleration as read
+    assert [d["name"] for d in IT.catalog()[IT.RATE]] == ["rate_x", "rate_y", "rate_z"] and [d["name"] for d in IT.catalog()[IT.AACC]] == ["aacc_x", "aacc_y", "aacc_z"]
     cat = IT.catalog(); assert list(cat) == IT.GROUPS and sum(len(v) for v in cat.values()) == len(IT.NAMES)
     assert IT.preset("Track") == ["pos_x", "pos_y", "pos_z"] and IT.preset("nothing") == []
 
@@ -139,3 +177,15 @@ def test_the_thread_samples_the_simulated_imu():
     finally:
         tr.stop()
     time.sleep(0.05); n = tr.samples; time.sleep(0.1); assert tr.samples == n and not tr.running
+
+
+def test_the_angular_acceleration_is_the_rates_slope():
+    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.refresh_ref_frame(); tr.reset(0.0)
+    t = 0.0
+    for i in range(50):
+        t += 0.01; imu.gyro = [math.radians(10.0 * t), 0.0, 0.0]; v = tr.feed(t, imu.read())            # the rate x climbs 10 deg/s every second
+    assert abs(v["aacc_x"] - 10.0) < 1e-6 and abs(v["aacc_y"]) < 1e-9 and abs(v["rate_x"] - 10.0 * t) < 1e-9
+    imu.gyro = [math.radians(10.0 * t), 0.0, 0.0]
+    for i in range(10):
+        t += 0.01; v = tr.feed(t, imu.read())                                                           # steady: no angular acceleration
+    assert abs(v["aacc_x"]) < 1e-9

@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.69.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.73.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -323,6 +323,7 @@ rather than a tracked unit leave `require_serial` false.
 | `hold` | Locks the joint at its current position. | `kp`, `kd` (default: last used, or 150 / 1.25) |
 | `halt` | Stops any running generator and holds. | — |
 | `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
+| `imu_zero` | Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Analyze window's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
 Steps run against whichever master is current: a test that starts with `connect` and `select` is

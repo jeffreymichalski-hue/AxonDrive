@@ -23,7 +23,7 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
@@ -515,8 +515,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move")   # no duration of their own
-    PALETTE_ORDER = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero")   # no duration of their own
+    PALETTE_ORDER = ("system", "imu_zero", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -1118,6 +1118,50 @@ class TestPagesMixin:
         self.log("test %s: motors resolved against %s: %s" % (t.test_id, os.path.basename(getattr(cfg, "path", "") or "the loaded configuration") or "the loaded configuration",
                                                               ", ".join("%s=node %d" % (s.motor, s.node) for s in t.steps if s.motor)))
         return missing
+
+    def _imu_zero_from_test(self, node, params, abort):
+        """The `imu_zero` test step, run from the engine thread: pick the IMU (params["imu"]: any / node / usb / sim), zero its attitude
+        where it is now (sensors.zero_imu, the same store as the Sensors page's Set zero) and reset the Analyze window's IMU track and
+        g-force statistics, so the test's recording starts from the origin. Returns (ok, detail)."""
+        from . import sensors as S, config_pages as CP
+        page = self.page_widgets.get(CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
+        want = str(params.get("imu", "any") or "any").lower(); hold_s = float(params.get("hold_s", 1.5) or 1.5)
+        imus = list(getattr(page, "imus", []) or []) if page is not None else []
+        if not imus:
+            imus = S.find_imus(getattr(self, "motors", []) or [])
+            if not imus and getattr(self, "simulate", False) and page is not None:
+                try:
+                    self.ui_call(page.refresh); time.sleep(0.5); imus = list(page.imus)
+                except Exception:
+                    pass
+        boards = [i for i in imus if getattr(i, "kind", "") in ("vn100", "spi_imu")]
+        on_node = [i for i in boards if getattr(i, "host", "") == "node %d" % node]
+        usb = [i for i in imus if getattr(i, "kind", "") == "vn100_serial"]; sims = [i for i in imus if getattr(i, "kind", "") == "vn100_sim"]
+        pick = {"node": on_node, "usb": usb, "sim": sims, "any": on_node or boards or usb or sims}.get(want, [])
+        if not pick:
+            return False, "imu_zero: no IMU for '%s' (step node %d; IMUs known: %s)" % (want, node, ", ".join(getattr(i, "host", "?") for i in imus) or "none")
+        imu = pick[0]
+        if page is not None and getattr(page, "_busy", False):
+            return False, "imu_zero: the Sensors page is busy (%s)" % page._busy
+        ok, detail, info = S.zero_imu(imu, hold_s=hold_s, abort=abort, log=self.log)
+        if ok and page is not None:
+            def put():
+                try:
+                    if page.cur is imu:
+                        page._show_stored_mount(info["frame"])
+                    if getattr(imu, "serial_no", None) or getattr(imu, "serial", None):
+                        page.cur, keep = imu, page.cur
+                        try:
+                            page._mark("zero", {"before": info["before"], "after": info["after"], "by": "test step"})
+                        finally:
+                            page.cur = keep
+                    panel = getattr(self, "mon_imu_panel", None)
+                    if panel is not None and panel.track is not None and panel.imu is imu:
+                        panel.track.reset()                                # the Analyze track: velocity, position and the g-force statistics from the origin
+                except Exception as e:
+                    self.log("imu_zero: bookkeeping: %s" % e)
+            self.ui_call(put)
+        return ok, detail
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked

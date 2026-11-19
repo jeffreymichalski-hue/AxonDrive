@@ -15,7 +15,8 @@ class FakeVN100:
     """A transport that behaves like a VN-100: answers commands, streams $VNYMR at 40 Hz."""
     def __init__(self):
         self.regs = {1: ["VN-100T-CR"], 2: ["7"], 3: ["0100123456"], 4: ["2.1.0.0"], 6: ["14"], 7: ["40"],
-                     26: ["1", "0", "0", "0", "1", "0", "0", "0", "1"], 84: ["1", "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0"]}
+                     26: ["1", "0", "0", "0", "1", "0", "0", "0", "1"], 84: ["1", "0", "0", "0", "1", "0", "0", "0", "1", "0", "0", "0"],
+                     35: ["1", "0", "1", "1"], 36: ["4", "4", "4", "5", "5", "5", "5.5", "5.5", "5.5"]}
         self.nvm_writes = 0; self.resets = 0; self.sent = []
         self.rpy = (2.0, -1.0, 45.0); self.lock = threading.Lock(); self.out = []
         self.t_last = time.monotonic()
@@ -198,4 +199,23 @@ def test_the_reference_frame_written_is_an_exact_rotation():
     assert S.is_rotation(w, tol=1e-6) and max(abs(w[i][j] - m[i][j]) for i in range(3) for j in range(3)) < 1e-5
     assert max(abs(n[i][j] - m[i][j]) for i in range(3) for j in range(3)) < 1e-5 and S.is_rotation(n, tol=1e-9)
     assert any(l.startswith("$VNWRG,26,") and len(l.split(",")[2].split("*")[0].split(".")[1]) == 8 for l in fake.sent)
+    imu.close()
+
+
+def test_no_magnet_turns_the_magnetometer_off_and_back_on():
+    """No magnet: relative heading in register 35 and zero magnetometer tuning in register 36, saved; off restores what the sensor
+    had (or the factory defaults), never the zero tuning itself."""
+    fake = FakeVN100(); imu = V.SerialVN100("/dev/fake0", 115200, transport=fake); time.sleep(0.3)
+    before = imu.read_heading_mode()
+    assert before["no_magnet"] is False and before["vpe"] == ["1", "0", "1", "1"] and before["mag_tuning"][0] == "4"
+    n = fake.nvm_writes
+    after = imu.set_no_magnet(True)
+    assert after["no_magnet"] is True and fake.regs[35] == ["1", "1", "1", "1"] and fake.regs[36] == ["0"] * 9 and fake.nvm_writes == n + 1
+    assert fake.resets == 0                                                                   # no reset needed
+    back = imu.set_no_magnet(False, restore=before)
+    assert back["no_magnet"] is False and fake.regs[35] == ["1", "0", "1", "1"] and fake.regs[36] == before["mag_tuning"]
+    imu.set_no_magnet(True); back = imu.set_no_magnet(False, restore=None)                    # nothing on record: the factory defaults
+    assert fake.regs[35] == V.SerialVN100.VPE_DEFAULT and fake.regs[36] == V.SerialVN100.MAG_TUNING_DEFAULT and back["no_magnet"] is False
+    imu.set_no_magnet(True); back = imu.set_no_magnet(False, restore={"vpe": ["1", "1", "1", "1"], "mag_tuning": ["0"] * 9})   # a bad record: not the zero tuning again
+    assert fake.regs[36] == V.SerialVN100.MAG_TUNING_DEFAULT
     imu.close()

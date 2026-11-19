@@ -8,12 +8,17 @@ The channels, from one reading (rpy as the IMU reports it, accel, gyro) and the 
 - attitude, calibrated but not zeroed: the reported attitude with the zero taken back out, when the frame the accelerometer
   calibration wrote is known (the Sensors page records it); otherwise the same as the raw attitude
 - attitude, raw: in the sensor's own axes, nothing stored applied (R_raw = R_reported * C, C the stored frame)
-- acceleration and rate as read; the g force per axis and of the vector, gravity included (the accelerometer's reading in g: 1 g on z
+- the angular velocity (the rate as read) and the angular acceleration (the rate's slope over a few samples); the acceleration as read;
+  the g force per axis and of the vector, gravity included (the accelerometer's reading in g: 1 g on z
   at rest, with the sign the sensor uses) and gravity removed (the linear part: 0 at rest - the shaker table's figure); the linear acceleration in the world frame
   (x forward, y right, z down), its integral the velocity and that one's integral the position: a strapdown dead reckoning from the
   reported attitude, with the bias measured over the first half second after a Reset (hold the IMU still then), which drifts as any
-  such estimate does - Reset it before a run
+  such estimate does; so when the IMU is still (small rate, steady acceleration for 0.3 s) the velocity is held at zero and the bias
+  follows the reading, and in the shaker mode (the default) the velocity and position leak back toward zero with a 0.3 s time
+  constant - a vibration above about 2 Hz shows at its amplitude, a drift dies away. The free mode integrates plainly - Reset it
+  before a run
 - statistics (instantaneous, minimum, maximum, average) of the g forces since the last Reset.
+Angles are kept in degrees and lengths in meters; the way out converts to the Settings page's units (angle deg / rad, length mm / in).
 """
 import csv
 import math
@@ -26,51 +31,76 @@ from typing import Dict, List, Optional
 from . import sensors as S
 
 BIAS_S = 0.5                         # the linear acceleration is averaged this long after a Reset and taken as the bias
+STILL_S = 0.3                        # the IMU counts as still when, over this long, the rate stays under STILL_RATE and the linear
+STILL_RATE = 2.0                     #   acceleration varies less than STILL_ACC (deg/s, m/s2): then the velocity is held at zero
+STILL_ACC = 0.25                     #   and stays within STILL_ACC of the bias (a steady push is not stillness): then the velocity is
+                                     #   held at zero (a zero-velocity update) and the bias follows the linear acceleration (a 1 s average)
+BIAS_FOLLOW_S = 1.0
+SHAKER_LEAK_S = 0.3                  # in the shaker mode the velocity and position leak with this time constant (a 0.5 Hz high-pass,
+                                     #   twice): a vibration above about 2 Hz comes through whole (5 Hz: 99 %, 1 Hz: 78 %), a drift dies away
+MODES = ("shaker", "free")           # shaker: vibration about a point (leaky, the still position is the origin); free: plain dead reckoning
 KEEP_S = 120.0                       # seconds of history kept
 RATE_HZ = 100.0                      # sampling rate of the thread (an IMU that repeats a sample is not recorded twice)
 
-# (name, label, unit, group), in the order the page lists them
+# (name, label, unit kind, group), in the order the page lists them. The unit kind is what the Settings page's units apply to:
+# "angle" (deg / rad), "rate" (deg/s / rad/s), "aacc" (deg/s2 / rad/s2), "length" (mm / in), "speed" (mm/s / in/s); "m/s2" and "g" are
+# as they are. The history keeps degrees and meters; the page converts on the way out (history_window, save_history_csv).
+ATT = "Attitude, zero corrected (as the IMU reports)"; CAL = "Attitude, calibrated, not zeroed"; RAW = "Attitude, raw (the sensor's own axes, nothing stored applied)"
+RATE = "Angular velocity (the rate, as read)"; AACC = "Angular acceleration (from the rate)"; ACC = "Acceleration, as read (linear, gravity included)"
+GI = "G force, gravity included (the accelerometer's reading in g)"; GL = "G force, gravity removed (the linear part: the shaker's figure)"
+LIN = "Linear acceleration, world frame (x forward, y right, z down)"; VEL = "Velocity estimate, world frame (integrated: drifts, Reset before a run)"
+POS = "Position estimate, world frame (3-D track; integrated twice: drifts)"
 CHANNELS = [
-    ("att_pitch_deg", "Pitch, zero corrected", "deg", "Attitude, zero corrected (as the IMU reports)"),
-    ("att_roll_deg", "Roll, zero corrected", "deg", "Attitude, zero corrected (as the IMU reports)"),
-    ("att_yaw_deg", "Yaw, zero corrected", "deg", "Attitude, zero corrected (as the IMU reports)"),
-    ("cal_pitch_deg", "Pitch, calibrated, not zeroed", "deg", "Attitude, calibrated, not zeroed"),
-    ("cal_roll_deg", "Roll, calibrated, not zeroed", "deg", "Attitude, calibrated, not zeroed"),
-    ("cal_yaw_deg", "Yaw, calibrated, not zeroed", "deg", "Attitude, calibrated, not zeroed"),
-    ("raw_pitch_deg", "Pitch, raw (sensor axes)", "deg", "Attitude, raw (the sensor's own axes, nothing stored applied)"),
-    ("raw_roll_deg", "Roll, raw (sensor axes)", "deg", "Attitude, raw (the sensor's own axes, nothing stored applied)"),
-    ("raw_yaw_deg", "Yaw, raw (sensor axes)", "deg", "Attitude, raw (the sensor's own axes, nothing stored applied)"),
-    ("acc_x", "Acceleration x (as read)", "m/s²", "Acceleration and rate, as read"),
-    ("acc_y", "Acceleration y (as read)", "m/s²", "Acceleration and rate, as read"),
-    ("acc_z", "Acceleration z (as read)", "m/s²", "Acceleration and rate, as read"),
-    ("rate_x", "Rate x", "deg/s", "Acceleration and rate, as read"),
-    ("rate_y", "Rate y", "deg/s", "Acceleration and rate, as read"),
-    ("rate_z", "Rate z", "deg/s", "Acceleration and rate, as read"),
-    ("g_x", "G force x (as read, gravity included)", "g", "G force, gravity included (the accelerometer's reading in g)"),
-    ("g_y", "G force y (as read, gravity included)", "g", "G force, gravity included (the accelerometer's reading in g)"),
-    ("g_z", "G force z (as read, gravity included)", "g", "G force, gravity included (the accelerometer's reading in g)"),
-    ("g_vec", "G force vector (as read, gravity included)", "g", "G force, gravity included (the accelerometer's reading in g)"),
-    ("gl_x", "G force x (gravity removed)", "g", "G force, gravity removed (the linear part: the shaker's figure)"),
-    ("gl_y", "G force y (gravity removed)", "g", "G force, gravity removed (the linear part: the shaker's figure)"),
-    ("gl_z", "G force z (gravity removed)", "g", "G force, gravity removed (the linear part: the shaker's figure)"),
-    ("gl_vec", "G force vector (gravity removed)", "g", "G force, gravity removed (the linear part: the shaker's figure)"),
-    ("lin_x", "Linear acceleration x (world)", "m/s²", "Linear acceleration, world frame (x forward, y right, z down)"),
-    ("lin_y", "Linear acceleration y (world)", "m/s²", "Linear acceleration, world frame (x forward, y right, z down)"),
-    ("lin_z", "Linear acceleration z (world)", "m/s²", "Linear acceleration, world frame (x forward, y right, z down)"),
-    ("vel_x", "Velocity estimate x", "m/s", "Velocity estimate, world frame (integrated: drifts, Reset before a run)"),
-    ("vel_y", "Velocity estimate y", "m/s", "Velocity estimate, world frame (integrated: drifts, Reset before a run)"),
-    ("vel_z", "Velocity estimate z", "m/s", "Velocity estimate, world frame (integrated: drifts, Reset before a run)"),
-    ("pos_x", "Position estimate x", "m", "Position estimate, world frame (3-D track; integrated twice: drifts)"),
-    ("pos_y", "Position estimate y", "m", "Position estimate, world frame (3-D track; integrated twice: drifts)"),
-    ("pos_z", "Position estimate z", "m", "Position estimate, world frame (3-D track; integrated twice: drifts)"),
+    ("att_pitch", "Pitch, zero corrected", "angle", ATT), ("att_roll", "Roll, zero corrected", "angle", ATT), ("att_yaw", "Yaw, zero corrected", "angle", ATT),
+    ("cal_pitch", "Pitch, calibrated, not zeroed", "angle", CAL), ("cal_roll", "Roll, calibrated, not zeroed", "angle", CAL), ("cal_yaw", "Yaw, calibrated, not zeroed", "angle", CAL),
+    ("raw_pitch", "Pitch, raw (sensor axes)", "angle", RAW), ("raw_roll", "Roll, raw (sensor axes)", "angle", RAW), ("raw_yaw", "Yaw, raw (sensor axes)", "angle", RAW),
+    ("rate_x", "Angular velocity x", "rate", RATE), ("rate_y", "Angular velocity y", "rate", RATE), ("rate_z", "Angular velocity z", "rate", RATE),
+    ("aacc_x", "Angular acceleration x", "aacc", AACC), ("aacc_y", "Angular acceleration y", "aacc", AACC), ("aacc_z", "Angular acceleration z", "aacc", AACC),
+    ("acc_x", "Acceleration x (as read)", "m/s2", ACC), ("acc_y", "Acceleration y (as read)", "m/s2", ACC), ("acc_z", "Acceleration z (as read)", "m/s2", ACC),
+    ("g_x", "G force x (as read, gravity included)", "g", GI), ("g_y", "G force y (as read, gravity included)", "g", GI),
+    ("g_z", "G force z (as read, gravity included)", "g", GI), ("g_vec", "G force vector (as read, gravity included)", "g", GI),
+    ("gl_x", "G force x (gravity removed)", "g", GL), ("gl_y", "G force y (gravity removed)", "g", GL),
+    ("gl_z", "G force z (gravity removed)", "g", GL), ("gl_vec", "G force vector (gravity removed)", "g", GL),
+    ("lin_x", "Linear acceleration x (world)", "m/s2", LIN), ("lin_y", "Linear acceleration y (world)", "m/s2", LIN), ("lin_z", "Linear acceleration z (world)", "m/s2", LIN),
+    ("vel_x", "Velocity estimate x", "speed", VEL), ("vel_y", "Velocity estimate y", "speed", VEL), ("vel_z", "Velocity estimate z", "speed", VEL),
+    ("pos_x", "Position estimate x", "length", POS), ("pos_y", "Position estimate y", "length", POS), ("pos_z", "Position estimate z", "length", POS),
 ]
+AACC_WINDOW = 5                      # the angular acceleration is the rate's slope over this many samples (a plain difference is all noise)
+UNIT_NAMES = {"angle": {"deg": "deg", "rad": "rad"}, "rate": {"deg": "deg/s", "rad": "rad/s"}, "aacc": {"deg": "deg/s\u00b2", "rad": "rad/s\u00b2"},
+              "length": {"mm": "mm", "in": "in"}, "speed": {"mm": "mm/s", "in": "in/s"}, "m/s2": {None: "m/s\u00b2"}, "g": {None: "g"}}
+DEFAULT_UNITS = {"angle": "deg", "length": "mm"}
+
+
+def unit_of(name, units=None):
+    """The unit a channel is shown in under the Settings page's units ({"angle": "deg"|"rad", "length": "mm"|"in"})."""
+    kind = BY_NAME.get(name, {}).get("unit", "")
+    u = dict(DEFAULT_UNITS, **(units or {}))
+    if kind in ("angle", "rate", "aacc"):
+        return UNIT_NAMES[kind][u.get("angle", "deg")]
+    if kind in ("length", "speed"):
+        return UNIT_NAMES[kind][u.get("length", "mm")]
+    return UNIT_NAMES.get(kind, {None: kind})[None]
+
+
+def factor_of(name, units=None):
+    """What a stored value (degrees, meters) is multiplied by to show it in those units."""
+    kind = BY_NAME.get(name, {}).get("unit", "")
+    u = dict(DEFAULT_UNITS, **(units or {}))
+    if kind in ("angle", "rate", "aacc"):
+        return math.pi / 180.0 if u.get("angle") == "rad" else 1.0
+    if kind in ("length", "speed"):
+        return 1000.0 / 25.4 if u.get("length") == "in" else 1000.0
+    return 1.0
+
+
 NAMES = [c[0] for c in CHANNELS]
 BY_NAME = {c[0]: {"name": c[0], "label": c[1], "unit": c[2], "group": c[3]} for c in CHANNELS}
 GROUPS = []
 for _c in CHANNELS:
     if _c[3] not in GROUPS:
         GROUPS.append(_c[3])
-PRESETS = {"Attitude": ("att_pitch_deg", "att_roll_deg", "att_yaw_deg", "raw_pitch_deg", "raw_roll_deg", "raw_yaw_deg"),
+PRESETS = {"Attitude": ("att_pitch", "att_roll", "att_yaw", "raw_pitch", "raw_roll", "raw_yaw"),
+           "Rates": ("rate_x", "rate_y", "rate_z", "aacc_x", "aacc_y", "aacc_z"),
            "G force": ("g_x", "g_y", "g_z", "g_vec"),
            "G linear": ("gl_x", "gl_y", "gl_z", "gl_vec"),
            "Velocity": ("vel_x", "vel_y", "vel_z"),
@@ -199,15 +229,16 @@ class History:
         with self.lock:
             return {k: (self.cols[k][-1] if self.cols.get(k) else float("nan")) for k in names}
 
-    def save_csv(self, path, names=None):
+    def save_csv(self, path, names=None, units=None):
         with self.lock:
             ts = list(self.t); keys = [k for k in (names or NAMES) if k in self.cols]
             cols = {k: list(self.cols[k]) for k in keys}
+        fac = {k: factor_of(k, units) for k in keys}
         with open(path, "w", newline="") as fh:
-            w = csv.writer(fh); w.writerow(["t_s"] + keys)
+            w = csv.writer(fh); w.writerow(["t_s"] + ["%s [%s]" % (k, unit_of(k, units)) for k in keys])
             t0 = ts[0] if ts else 0.0
             for i, t in enumerate(ts):
-                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % cols[k][i]) if i < len(cols[k]) and cols[k][i] == cols[k][i] else "" for k in keys])
+                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % (cols[k][i] * fac[k])) if i < len(cols[k]) and cols[k][i] == cols[k][i] else "" for k in keys])
         return len(ts)
 
 
@@ -225,8 +256,9 @@ class ImuTrack:
         self.stats = {k: Stat() for k in ("g_x", "g_y", "g_z", "g_vec", "gl_x", "gl_y", "gl_z", "gl_vec")}
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
         self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = None
+        self.mode = "shaker"; self.still = False; self._recent = []                   # (t, rate magnitude, lin before the bias)
         self.t0 = None; self.reset_t = None; self._last_t = None; self._last_id = None
-        self.samples = 0; self.running = False; self.ok = False; self.error = ""
+        self.samples = 0; self.running = False; self.ok = False; self.error = ""; self._rates = []
         self._stop = threading.Event(); self._thread = None
 
     # ---- control
@@ -247,12 +279,17 @@ class ImuTrack:
         """Velocity and position back to zero, the g-force statistics cleared, the bias measured anew: hold the IMU still for half a second."""
         now = time.monotonic() if now is None else now
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
-        self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = now + BIAS_S
+        self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = now + BIAS_S; self._rates = []; self._recent = []
         for st in self.stats.values():
             st.reset()
         self.reset_t = now
         if self.running:
             self._ref_t = 0.0                                               # the thread rereads the stored frame (a calibration or zero may have changed it)
+
+    def set_mode(self, mode):
+        """"shaker": vibration about a point - the velocity and position leak toward zero with SHAKER_LEAK_S and the still position is the
+        origin; "free": plain dead reckoning (a zero-velocity update when still either way)."""
+        self.mode = mode if mode in MODES else "shaker"
 
     def set_cal_frame(self, m):
         self.cal_frame = [row[:] for row in m] if m else None
@@ -313,21 +350,32 @@ class ImuTrack:
         sign = self.sign or 1
         R = S.rpy_to_matrix(*rpy)                                           # world <- reported body
         C = self.ref_frame
-        v = {"att_roll_deg": rpy[0], "att_pitch_deg": rpy[1], "att_yaw_deg": rpy[2],
-             "acc_x": acc[0], "acc_y": acc[1], "acc_z": acc[2],
-             "rate_x": math.degrees(gyr[0]), "rate_y": math.degrees(gyr[1]), "rate_z": math.degrees(gyr[2])}
+        rate = [math.degrees(g) for g in gyr]
+        v = {"att_roll": rpy[0], "att_pitch": rpy[1], "att_yaw": rpy[2],
+             "acc_x": acc[0], "acc_y": acc[1], "acc_z": acc[2], "rate_x": rate[0], "rate_y": rate[1], "rate_z": rate[2]}
+        # the angular acceleration: the slope of the rate over the last AACC_WINDOW samples (least squares), deg/s2
+        self._rates.append((t, rate))
+        if len(self._rates) > AACC_WINDOW:
+            self._rates.pop(0)
+        if len(self._rates) >= 3 and self._rates[-1][0] - self._rates[0][0] > 1e-6:
+            tm = sum(p[0] for p in self._rates) / len(self._rates); den = sum((p[0] - tm) ** 2 for p in self._rates)
+            for i, ax in enumerate("xyz"):
+                m_ = sum(p[1][i] for p in self._rates) / len(self._rates)
+                v["aacc_" + ax] = sum((p[0] - tm) * (p[1][i] - m_) for p in self._rates) / den if den > 0 else 0.0
+        else:
+            v.update({"aacc_x": 0.0, "aacc_y": 0.0, "aacc_z": 0.0})
         if C is not None:
             raw = S._mul(R, C)                                              # world <- sensor: body = C * sensor
             rr, rp, ry = S.quat_to_rpy(*S.matrix_to_quat(raw))
-            v.update({"raw_roll_deg": rr, "raw_pitch_deg": rp, "raw_yaw_deg": ry})
+            v.update({"raw_roll": rr, "raw_pitch": rp, "raw_yaw": ry})
             if self.cal_frame is not None:
                 cal = S._mul(raw, S.transpose(self.cal_frame))              # world <- calibrated body (the zero taken back out)
                 cr, cp, cy = S.quat_to_rpy(*S.matrix_to_quat(cal))
             else:
                 cr, cp, cy = rr, rp, ry
-            v.update({"cal_roll_deg": cr, "cal_pitch_deg": cp, "cal_yaw_deg": cy})
+            v.update({"cal_roll": cr, "cal_pitch": cp, "cal_yaw": cy})
         else:
-            v.update({"raw_roll_deg": rpy[0], "raw_pitch_deg": rpy[1], "raw_yaw_deg": rpy[2], "cal_roll_deg": rpy[0], "cal_pitch_deg": rpy[1], "cal_yaw_deg": rpy[2]})
+            v.update({"raw_roll": rpy[0], "raw_pitch": rpy[1], "raw_yaw": rpy[2], "cal_roll": rpy[0], "cal_pitch": rpy[1], "cal_yaw": rpy[2]})
         # g force, gravity included: the accelerometer's reading in g, as read (1 g on z at rest, with the sign the sensor uses: a VN-100
         # on USB reports the specific force, -1 g on z; a board's IMU and the simulated one report gravity, +1 g)
         gi = [a / S.G for a in acc]
@@ -345,15 +393,37 @@ class ImuTrack:
                     self.bias = [a / self._bias_n for a in self._bias_acc]
             else:
                 self._bias_until = None
+        # still? the rate small and the linear acceleration steady over the last STILL_S: then the velocity is zero whatever the integral
+        # says (a zero-velocity update) and the bias follows what the accelerometer reads, so a stationary IMU does not wander off
+        self._recent.append((t, math.sqrt(sum(x * x for x in rate)), lin))
+        while self._recent and t - self._recent[0][0] > STILL_S:
+            self._recent.pop(0)
+        still = False
+        if len(self._recent) >= 3 and t - self._recent[0][0] >= STILL_S * 0.8:
+            if max(p[1] for p in self._recent) < STILL_RATE:
+                m = [sum(p[2][i] for p in self._recent) / len(self._recent) for i in range(3)]
+                still = (max(abs(p[2][i] - m[i]) for p in self._recent for i in range(3)) < STILL_ACC
+                         and max(abs(m[i] - self.bias[i]) for i in range(3)) < STILL_ACC)
+        self.still = still
+        dt = (t - self._last_t) if (self._last_t is not None and 0.0 < t - self._last_t < 1.0) else 0.0
+        if still and self._bias_until is None and dt > 0:
+            a = min(1.0, dt / BIAS_FOLLOW_S)
+            self.bias = [self.bias[i] + a * (lin[i] - self.bias[i]) for i in range(3)]
         lin = [lin[i] - self.bias[i] for i in range(3)]
         gl = [x / S.G for x in lin]
         v.update({"lin_x": lin[0], "lin_y": lin[1], "lin_z": lin[2], "gl_x": gl[0], "gl_y": gl[1], "gl_z": gl[2], "gl_vec": math.sqrt(sum(x * x for x in gl))})
-        # dead reckoning
-        if self._last_t is not None and 0.0 < t - self._last_t < 1.0:
-            dt = t - self._last_t
-            for i in range(3):
-                self.vel[i] += lin[i] * dt
-                self.pos[i] += self.vel[i] * dt
+        # dead reckoning: the velocity and position integrated; held when still; in the shaker mode both leak back toward zero (the
+        # still position is the origin), so a vibration shows at its amplitude and a drift dies away instead of running off
+        if dt > 0:
+            if still:
+                k = math.exp(-dt / 0.1); self.vel = [x * k for x in self.vel]                           # the zero-velocity update
+                if self.mode == "shaker":
+                    k = math.exp(-dt / SHAKER_LEAK_S); self.pos = [x * k for x in self.pos]
+            else:
+                leak = math.exp(-dt / SHAKER_LEAK_S) if self.mode == "shaker" else 1.0
+                for i in range(3):
+                    self.vel[i] = (self.vel[i] + lin[i] * dt) * leak
+                    self.pos[i] = (self.pos[i] + self.vel[i] * dt) * leak
         self._last_t = t
         v.update({"vel_x": self.vel[0], "vel_y": self.vel[1], "vel_z": self.vel[2], "pos_x": self.pos[0], "pos_y": self.pos[1], "pos_z": self.pos[2]})
         for k, st in self.stats.items():
@@ -373,11 +443,18 @@ class ImuTrack:
         tr, ser = self.hist.window(["pos_x", "pos_y", "pos_z"], 0.0, seconds, max_points=600)
         return [(x, y, z) for x, y, z in zip(ser["pos_x"], ser["pos_y"], ser["pos_z"]) if x == x and y == y and z == z]
 
-    def history_window(self, names, t_end_offset_s, window_s, max_points=1200):
-        return self.hist.window(names, t_end_offset_s, window_s, max_points)
+    def history_window(self, names, t_end_offset_s, window_s, max_points=1200, units=None):
+        """As the History's, converted to the Settings page's units ({"angle": "deg"|"rad", "length": "mm"|"in"}; none: deg and mm)."""
+        tr, ser = self.hist.window(names, t_end_offset_s, window_s, max_points)
+        for k in names:
+            f = factor_of(k, units)
+            if f != 1.0:
+                ser[k] = [x * f for x in ser[k]]
+        return tr, ser
 
     def history_span_s(self):
         return self.hist.span_s()
 
-    def save_history_csv(self, path, names=None):
-        return self.hist.save_csv(path, names)
+    def save_history_csv(self, path, names=None, units=None):
+        """Every channel (or names) in the units given, the unit in each column's header: t_s, att_pitch [deg], ..."""
+        return self.hist.save_csv(path, names, units)

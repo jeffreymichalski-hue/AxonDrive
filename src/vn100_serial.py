@@ -7,6 +7,9 @@ with the same frame, or $VNERR,code. Registers used:
     6 async data output type (14 = VNYMR), 7 async output frequency (Hz)
     9  attitude as a quaternion (x, y, z, w)
     26 reference frame rotation, 3x3 row-major (needs $VNWNV and $VNRST to take effect)
+    35 VPE basic control: Enable, HeadingMode (0 absolute, 1 relative, 2 indoor), FilteringMode, TuningMode
+    36 VPE magnetometer basic tuning: BaseTuning xyz, AdaptiveTuning xyz, AdaptiveFiltering xyz (0 .. 10); all zero = the
+       magnetometer has no say in the attitude ("no magnet": the heading comes from the gyro alone, relative to where it started)
     27 yaw, pitch, roll, magnetic, acceleration, angular rate (the $VNYMR message)
     84 gyro compensation: 3x3 gain C row-major and bias B (rad/s)
     $VNWNV writes the settings to non-volatile memory; $VNRST resets the sensor; $VNTAR makes the attitude now the zero (tare).
@@ -324,6 +327,36 @@ class SerialVN100:
 
     def verify_ref_frame(self) -> bool:
         return S.is_rotation(self.read_ref_frame())
+
+    # ---- the magnetometer's say in the heading: "no magnet" for a bench and a robot full of motors and steel
+    VPE_DEFAULT = ["1", "1", "1", "1"]                                             # register 35 factory default
+    MAG_TUNING_DEFAULT = ["4", "4", "4", "5", "5", "5", "5.5", "5.5", "5.5"]        # register 36 factory default
+
+    def read_heading_mode(self) -> Dict:
+        """{"vpe": register 35 fields, "mag_tuning": register 36 fields, "no_magnet": True when the magnetometer's weight is zero}."""
+        vpe = self.read_reg(35)[:4]; tun = self.read_reg(36)[:9]
+        no_mag = len(tun) >= 6 and all(abs(float(v)) < 1e-9 for v in tun[:6])
+        return {"vpe": vpe, "mag_tuning": tun, "no_magnet": no_mag}
+
+    def set_no_magnet(self, on: bool, restore: Dict = None) -> Dict:
+        """on: relative heading (register 35) and the magnetometer's base and adaptive tuning at zero (register 36) - the attitude
+        filter then takes the heading from the gyro alone, which drifts slowly instead of jumping with every motor and steel
+        plate. off: the fields the sensor had before (restore, as read_heading_mode gave them) or the factory defaults. Saved to
+        non-volatile memory; no reset needed. Returns read_heading_mode() afterwards."""
+        if on:
+            vpe = self.read_reg(35)[:4]
+            if len(vpe) < 4:
+                vpe = list(self.VPE_DEFAULT)
+            vpe[1] = "1"
+            self.write_reg(35, vpe); self.write_reg(36, ["0"] * 9)
+        else:
+            vpe = list((restore or {}).get("vpe") or self.VPE_DEFAULT); tun = list((restore or {}).get("mag_tuning") or self.MAG_TUNING_DEFAULT)
+            if len(tun) < 6 or all(abs(float(v)) < 1e-9 for v in tun[:6]):
+                tun = list(self.MAG_TUNING_DEFAULT)                                 # never "restore" the no-magnet state itself
+            self.write_reg(35, vpe); self.write_reg(36, tun)
+        self._cmd("VNWNV", "VNWNV", timeout=4.0)
+        self.log("vn100: magnetometer %s for the heading (saved)" % ("ignored - no magnet" if on else "in use"))
+        return self.read_heading_mode()
 
     def read_gyro_cal(self):
         v = [float(x) for x in self.read_reg(84)[:12]]

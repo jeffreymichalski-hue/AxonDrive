@@ -174,7 +174,8 @@ def test_vn100_on_the_simulator_is_a_bench_to_calibrate():
         assert [round(v) for v in rpy] == [10, 5, 30]
         # gyro bias
         gain = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
-        assert imu.write_gyro_cal(gain, list(gy)); time.sleep(0.05); _, gy2, _ = _avg(imu, 30)
+        bias_sens = S.apply(S.transpose(imu.read_ref_frame()), list(gy))                                      # the compensation works in the sensor's axes, before the stored frame
+        assert imu.write_gyro_cal(gain, bias_sens); time.sleep(0.05); _, gy2, _ = _avg(imu, 30)
         assert all(abs(v) < 0.002 for v in gy2)
         # the firmware's commands round-trip and the guard holds
         assert imu.verify_ref_frame()
@@ -220,3 +221,76 @@ def test_the_two_side_models_are_kept_apart():
         for name, _, e in sides:
             Rm = S.rpy_to_matrix(*poses[name]); gb = S.apply(S.transpose(Rm), (0.0, 0.0, S.G))                  # body <- world applied to (0, 0, g), as the simulator does
             assert max(abs(gb[i] - e[i]) for i in range(3)) < 1e-6, (name, gb, e)
+
+
+def test_zero_imu_is_the_test_steps_synchronous_zero():
+    """sensors.zero_imu, behind the imu_zero test step: waits for the IMU to be still, stores the zero (a board IMU through its frame,
+    a VN-100 on USB through its tare), reads the attitude after. A moving IMU times out; an abort stops it."""
+    import threading
+    m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
+    try:
+        time.sleep(0.3)
+        imu = S.find_imus([{"master": m, "cfg": None, "node": 1}])[0]
+        m.b.imu_pose = [10.0, -20.0, 170.0]; time.sleep(0.1)
+        logs = []
+        ok, detail, info = S.zero_imu(imu, hold_s=0.4, timeout_s=10.0, log=logs.append)
+        assert ok and "zero attitude set on node 1" in detail and S.is_rotation(info["frame"]) and len(info["before"]) == 3
+        assert all(abs(v) < 0.5 for v in info["after"]) and any("stored in the IMU" in l for l in logs)
+        after = S.mean_rpy([imu.read()["rpy"] for _ in range(20)]); assert all(abs(v) < 0.5 for v in after), after
+        # not still: the hold starts over until the timeout
+        stop = threading.Event()
+        def shake():
+            t0 = time.monotonic()
+            while not stop.is_set():                                                                    # a 2 Hz, 20 deg roll swing: the gyro sees it on every cycle
+                m.b.imu_pose = [10.0 + 20.0 * math.sin(2 * math.pi * 2.0 * (time.monotonic() - t0)), -20.0, 170.0]; time.sleep(0.004)
+        th = threading.Thread(target=shake, daemon=True); th.start()
+        try:
+            ok, detail, info = S.zero_imu(imu, hold_s=0.5, timeout_s=1.5)
+            assert not ok and "not still" in detail and info == {}
+            ab = threading.Event(); ab.set()
+            ok, detail, _ = S.zero_imu(imu, hold_s=0.5, timeout_s=5.0, abort=ab); assert not ok and detail == "aborted"
+        finally:
+            stop.set(); th.join(1.0)
+    finally:
+        m.stop()
+    # the simulated VN100 (no board) and a VN-100 on USB (its tare) go the same way
+    sim = S.SimImu(); sim.imu_pose = [5.0, 3.0, 40.0]
+    ok, detail, info = S.zero_imu(sim, hold_s=0.3); assert ok and all(abs(v) < 0.5 for v in info["after"]) and "simulator" in detail
+    class Tare:
+        kind = "vn100_serial"; host = "VN-100 on fake"
+        def __init__(self): self.tared = 0; self.rpy = (1.0, 2.0, 3.0)
+        def read(self): return {"ok": True, "rpy": self.rpy, "accel": [0.0, 0.0, -S.G], "gyro": [0.0, 0.0, 0.0]}
+        def tare(self): self.tared += 1; self.rpy = (0.0, 0.0, 0.0); return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    t = Tare(); ok, detail, info = S.zero_imu(t, hold_s=0.3)
+    assert ok and t.tared == 1 and info["before"] == [1.0, 2.0, 3.0] and info["after"] == [0.0, 0.0, 0.0]
+
+
+def test_the_imu_zero_step_in_the_engine():
+    """The engine's imu_zero op calls the GUI's callback (node, params, abort) and fails plainly without one."""
+    from src.testplan import TestEngine, Test, Step
+    calls = []
+    eng = TestEngine(lambda: None, None, lambda s: None, imu_zero=lambda node, params, abort: (calls.append((node, params)) or (True, "zeroed")))
+    t = Test("t901", "imu zero", steps=[Step("imu_zero", 3, params={"imu": "any", "hold_s": 1.0})])
+    assert eng.start(t, {}); t0 = time.time()
+    while eng.running and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert eng.outcome == "PASS" and calls == [(3, {"imu": "any", "hold_s": 1.0})] and eng.results[0].detail == "zeroed"
+    assert t.steps[0].label() == "imu_zero: reset the IMU to the origin (any, node 3)"
+    eng2 = TestEngine(lambda: None, None, lambda s: None)
+    assert eng2.start(t, {}); t0 = time.time()
+    while eng2.running and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert eng2.outcome != "PASS" and "needs the GUI" in eng2.results[0].detail
+
+
+def test_the_imu_zero_step_runs_before_the_lanes_of_a_parallel_test():
+    from src.testplan import TestEngine, Test, Step, SETUP_OPS
+    order = []
+    class Mo:
+        def connect(self): order.append("connect"); return True, ""
+    eng = TestEngine(lambda: None, Mo(), lambda s: None, imu_zero=lambda node, params, abort: (order.append("imu_zero") or (True, "zeroed")))
+    t = Test("t903", "zero then lanes", type="parallel", steps=[Step("imu_zero", 2, params={"imu": "any"}), Step("connect", 2), Step("connect", 1)])
+    assert eng.start(t, {}); t0 = time.time()
+    while eng.running and time.time() - t0 < 10:
+        time.sleep(0.05)
+    assert eng.outcome == "PASS" and order[0] == "imu_zero" and sorted(order[1:]) == ["connect", "connect"] and "imu_zero" in SETUP_OPS

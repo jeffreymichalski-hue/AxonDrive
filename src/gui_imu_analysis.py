@@ -1,9 +1,10 @@
 """The IMU view of the Analyze window (the Monitor page's IMU switch): one IMU picked from those the Sensors page knows (a board's,
 a VN-100 on USB, the simulated one), recorded by imu_track.ImuTrack, its channels ticked on the left and plotted on the strip chart
-as a motor's signals are - the zero-corrected, the calibrated-not-zeroed and the raw attitude, the acceleration and rate, the g forces,
+as a motor's signals are - the zero-corrected, the calibrated-not-zeroed and the raw attitude, the angular velocity and acceleration, the acceleration, the g forces,
 the linear acceleration, velocity and position estimates - a 3-D track of the position estimate beside the chart, and under it the
 g-force table for the shaker table: X, Y, Z and the vector, instantaneous / minimum / maximum / average, gravity included and gravity
-removed, since the last Reset. Save CSV writes every channel of the two minutes kept."""
+removed, since the last Reset. Save CSV writes every channel of the two minutes kept. Angles, rates and lengths are shown in the
+Settings page's units (the application's Units button toggles them): deg / rad, mm / in."""
 import math
 import threading
 import time
@@ -36,7 +37,7 @@ class Track3D(tk.Canvas):
         self.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
         if not points:
             self.create_text(cx, cy, text="no track yet", fill="#8a949b"); return
-        ext = max(max(abs(v) for p in points for v in p), 1e-3)
+        ext = max(max(abs(v) for p in points for v in p), 5e-4)                   # at least a millimeter across: a still IMU shows a dot, not noise blown up
         scale = min(w, h) * 0.36 / ext
         for v, name in (((1, 0, 0), "X"), ((0, 1, 0), "Y"), ((0, 0, 1), "Z")):
             x, y, _ = _project(v); L = min(w, h) * 0.42
@@ -49,7 +50,7 @@ class Track3D(tk.Canvas):
             self.create_line(*coords, fill="#3bc9db", width=2, smooth=False)
         x, y, _ = _project(points[-1]); px, py = cx + x * scale, cy + y * scale
         self.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#ffa94d", outline="")
-        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g m across   now x %+.3f  y %+.3f  z %+.3f m" % (2 * ext, points[-1][0], points[-1][1], points[-1][2]),
+        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across   now x %+.2f  y %+.2f  z %+.2f mm" % (2000 * ext, 1000 * points[-1][0], 1000 * points[-1][1], 1000 * points[-1][2]),
                          fill="#8a949b", font=("TkFixedFont", 8))
 
 
@@ -62,7 +63,7 @@ class ImuAnalysisPanel(ttk.Frame):
         self.track = None; self.imu = None; self.imus = []
         self.vars = {}; self.selected = list(IT.preset("G force"))
         self.plot_running = True; self.t_end_offset = 0.0; self.frozen_newest = None
-        self._closed = False; self._last_rescan = 0.0
+        self._closed = False; self._last_rescan = 0.0; self._units_shown = None; self.checks = {}
         self._build()
         self.after(100, self._tick)
 
@@ -91,6 +92,10 @@ class ImuAnalysisPanel(ttk.Frame):
         self.var_live = tk.BooleanVar(value=True)
         self.var_track3d = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="3-D track", variable=self.var_track3d, command=self._track_toggle).pack(side="left", padx=(10, 2))
+        self.var_mode = tk.StringVar(value="shaker")
+        self.cmb_mode = ttk.Combobox(row2, textvariable=self.var_mode, state="readonly", width=22, values=("shaker (vibration)", "free (dead reckoning)"))
+        self.cmb_mode.set("shaker (vibration)"); self.cmb_mode.pack(side="left", padx=(2, 2))
+        self.cmb_mode.bind("<<ComboboxSelected>>", lambda e: self._mode_changed())
         ttk.Label(row2, text="Preset:").pack(side="left", padx=(12, 2))
         for name in IT.PRESETS:
             ttk.Button(row2, text=name, width=9, command=lambda n=name: self._set(IT.preset(n))).pack(side="left", padx=1)
@@ -113,8 +118,8 @@ class ImuAnalysisPanel(ttk.Frame):
         self.right = ttk.Frame(body)
         self.track3d = Track3D(self.right, width=300, height=300); self.track3d.pack(fill="both", expand=True)
         self.right.pack(side="left", fill="y", padx=(6, 0))
-        # the g-force table
-        bottom = ttk.Frame(self); bottom.pack(fill="x", pady=(6, 0))
+        # the g-force table: shown while a g-force channel is ticked for plotting
+        bottom = ttk.Frame(self); self.bottom = bottom; self._bottom_shown = False
         self.stat_labels = {}
         for key, title in (("g", "G force, gravity included (as read)"), ("gl", "G force, gravity removed (linear, the shaker's figure)")):
             lf = ttk.LabelFrame(bottom, text=title, padding=(8, 4)); lf.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -129,17 +134,34 @@ class ImuAnalysisPanel(ttk.Frame):
                     self.stat_labels[(key, ax, col)] = lbl
                 ttk.Label(lf, text="g", foreground=MUTED).grid(row=1 + i, column=5)
         self.lbl_since = ttk.Label(bottom, text="", foreground=MUTED, justify="left"); self.lbl_since.pack(side="left", anchor="n")
+        self._show_stats(any(k.startswith(("g_", "gl_")) for k in self.selected))
 
     def _fill_signals(self):
         for w in self.inner.winfo_children():
             w.destroy()
         keep = {k: v.get() for k, v in self.vars.items()}
         self.vars = {}
+        self.checks = {}; units = self.units()
         for group, items in IT.catalog().items():
             lf = ttk.LabelFrame(self.inner, text=group, padding=(6, 2)); lf.pack(fill="x", padx=4, pady=2)
             for d in items:
                 v = tk.BooleanVar(value=keep.get(d["name"], d["name"] in self.selected)); self.vars[d["name"]] = v
-                ttk.Checkbutton(lf, text="%s [%s]" % (d["label"], d["unit"]), variable=v, command=self._changed).pack(anchor="w")
+                cb = ttk.Checkbutton(lf, text="%s [%s]" % (d["label"], IT.unit_of(d["name"], units)), variable=v, command=self._changed); cb.pack(anchor="w")
+                self.checks[d["name"]] = cb
+        self._units_shown = dict(units)
+
+    def units(self):
+        """The Settings page's units, as the application holds them (the Units button toggles them): angle deg / rad, length mm / in."""
+        return {"angle": getattr(self.app, "units", "deg") or "deg", "length": getattr(self.app, "units_linear", "mm") or "mm"}
+
+    def _apply_units(self):
+        """The units changed: the checkbox captions, the chart's band labels and the next CSV follow."""
+        units = self.units()
+        if units == self._units_shown:
+            return
+        self._units_shown = dict(units)
+        for name, cb in self.checks.items():
+            cb.configure(text="%s [%s]" % (IT.describe(name)["label"], IT.unit_of(name, units)))
 
     # ------------------------------------------------------------------ the IMUs
     def _sensors_page(self):
@@ -201,7 +223,7 @@ class ImuAnalysisPanel(ttk.Frame):
         self._stop_track()
         self.imu = imu
         cal = self._cal_frame(imu)
-        self.track = IT.ImuTrack(imu, cal_frame=cal, log=self.app.log)
+        self.track = IT.ImuTrack(imu, cal_frame=cal, log=self.app.log); self.track.set_mode(self._mode())
         self.track.start()
         self.btn_rec.configure(text="Stop recording")
         self.app.log("analyze: recording the IMU %s%s" % (want, "" if cal else " (no accelerometer calibration frame on record: the calibrated attitude equals the raw one)"))
@@ -240,11 +262,27 @@ class ImuAnalysisPanel(ttk.Frame):
     def _changed(self):
         self.selected = [k for k in IT.NAMES if k in self.vars and self.vars[k].get()]
         self.chart.set_names(self.selected)
+        self._show_stats(any(k.startswith(("g_", "gl_")) for k in self.selected))
+
+    def _show_stats(self, on):
+        """The g-force table appears with the g-force channels and goes when none is plotted."""
+        if on and not self._bottom_shown:
+            self.bottom.pack(fill="x", pady=(6, 0))
+        elif not on and self._bottom_shown:
+            self.bottom.pack_forget()
+        self._bottom_shown = bool(on)
 
     def _set(self, names):
         for k, v in self.vars.items():
             v.set(k in names)
         self._changed()
+
+    def _mode(self):
+        return (self.var_mode.get() or "shaker").split(" ")[0]
+
+    def _mode_changed(self):
+        if self.track is not None:
+            self.track.set_mode(self._mode())
 
     def _track_toggle(self):
         if self.var_track3d.get():
@@ -305,8 +343,9 @@ class ImuAnalysisPanel(ttk.Frame):
             offset += max(0.0, newest - self.frozen_newest)
         if self.chart.names != self.selected:
             self.chart.set_names(self.selected)
-        t_rel, series = tr.history_window(self.selected, offset, win)
-        self.chart.display_names = {k: "%s [%s]" % (IT.describe(k)["label"], IT.describe(k)["unit"]) for k in self.selected}
+        units = self.units()
+        t_rel, series = tr.history_window(self.selected, offset, win, units=units)
+        self.chart.display_names = {k: "%s [%s]" % (IT.describe(k)["label"], IT.unit_of(k, units)) for k in self.selected}
         self.chart.draw(t_rel, series, win, offset)
         span = max(tr.history_span_s(), 1e-6)
         if span > win:
@@ -324,9 +363,10 @@ class ImuAnalysisPanel(ttk.Frame):
                     if not self.imus and time.monotonic() - self._last_rescan > 3.0:
                         self._last_rescan = time.monotonic(); self.refresh()
                 else:
+                    self._apply_units()
                     self._redraw()
                     tab = tr.stat_table()
-                    for key in ("g", "gl"):
+                    for key in ("g", "gl") if self._bottom_shown else ():
                         for ax, _ in IT.STAT_AXES:
                             st = tab[key][ax]
                             for col, _ in self.STAT_COLS:
@@ -336,8 +376,9 @@ class ImuAnalysisPanel(ttk.Frame):
                         self.track3d.draw(tr.track(min(30.0, max(2.0, float(self.var_win.get() or 10.0)))))
                     if tr.reset_t is not None:
                         since = time.monotonic() - tr.reset_t
-                        self.lbl_since.configure(text="statistics since Reset, %.0f s ago\n%d samples kept, %.1f s\nvelocity and position are\nintegrated: they drift" % (since, tr.samples, tr.history_span_s()))
-                    st = ("recording" if tr.running else "stopped") + (", streaming" if tr.ok else ", NO DATA") + ((" - " + tr.error) if tr.error and not tr.ok else "")
+                        self.lbl_since.configure(text="statistics since Reset, %.0f s ago\n%d samples kept, %.1f s\nvelocity and position: %s" % (since, tr.samples, tr.history_span_s(),
+                                                 "held, the IMU is still" if tr.still else ("leaky (shaker)" if tr.mode == "shaker" else "integrated: they drift")))
+                    st = ("recording" if tr.running else "stopped") + (", streaming" if tr.ok else ", NO DATA") + (", still" if tr.still else ", moving") + ((" - " + tr.error) if tr.error and not tr.ok else "")
                     self.lbl_status.configure(text=st, foreground=OK if tr.ok else BAD)
         except Exception as e:
             try:
@@ -354,9 +395,9 @@ class ImuAnalysisPanel(ttk.Frame):
         path = filedialog.asksaveasfilename(defaultextension=".csv", initialdir=self.app._data_dir("monitor_data"),
                                             initialfile="axondrive_imu_%s.csv" % time.strftime("%Y%m%d_%H%M%S"))
         if path:
-            tr = self.track
+            tr = self.track; units = self.units()
             def work():
-                n = tr.save_history_csv(path)
+                n = tr.save_history_csv(path, units=units)
                 self.app.ui_call(lambda: self.app.log("saved %d IMU samples (%.1f s) to %s" % (n, tr.history_span_s(), path)))
                 self.app.ui_call(lambda: self.app._saved_note(self.row_save, path))
             threading.Thread(target=work, daemon=True).start()
