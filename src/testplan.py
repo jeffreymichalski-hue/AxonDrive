@@ -108,6 +108,7 @@ class Test:
     dut: Dut = field(default_factory=Dut)
     notes: str = ""               # kept for files written by 0.2.0
     version: str = ""             # the test's own version, set by its author ("1.2"); shown by AxonFleet beside the result
+    criteria: List[Dict] = field(default_factory=list)   # pass / fail criteria on the analysis at the end: [{"metric", "min", "max"}] (imu_analysis.catalog)
 
     def __post_init__(self):
         if self.notes and not self.description:
@@ -130,8 +131,11 @@ class Test:
 
     def save(self):
         with open(self.path(), "w") as fh:
-            json.dump({"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type, "version": self.version,
-                       "dut": asdict(self.dut), "steps": [asdict(s) for s in self.steps]}, fh, indent=2)
+            d = {"test_id": self.test_id, "name": self.name, "description": self.description, "type": self.type, "version": self.version,
+                 "dut": asdict(self.dut), "steps": [asdict(s) for s in self.steps]}
+            if self.criteria:
+                d["criteria"] = [dict(c) for c in self.criteria]
+            json.dump(d, fh, indent=2)
 
     @classmethod
     def load(cls, path: str) -> "Test":
@@ -140,7 +144,8 @@ class Test:
         dd = d.get("dut", {}) or {}
         return cls(test_id=d["test_id"], name=d.get("name", d["test_id"]), type=d.get("type", "sequential"),
                    description=d.get("description", d.get("notes", "")), version=str(d.get("version", "")), steps=[Step(**s) for s in d.get("steps", [])],
-                   dut=Dut(name=dd.get("name", ""), part_number=dd.get("part_number", ""), require_serial=bool(dd.get("require_serial", False))))
+                   dut=Dut(name=dd.get("name", ""), part_number=dd.get("part_number", ""), require_serial=bool(dd.get("require_serial", False))),
+                   criteria=[dict(c) for c in (d.get("criteria") or []) if isinstance(c, dict) and c.get("metric")])
 
     @classmethod
     def load_all(cls) -> Dict[str, "Test"]:
@@ -181,6 +186,12 @@ class Test:
                 errs.append("step %d: move %r not found" % (i + 1, s.move_id))
             if s.op == "sync" and not s.params.get("label"):
                 errs.append("step %d: sync needs a label" % (i + 1))
+        from . import imu_analysis as IA
+        for i, c in enumerate(self.criteria):
+            if c.get("metric") not in IA.UNITS:
+                errs.append("criterion %d: unknown metric %r" % (i + 1, c.get("metric")))
+            if c.get("min") is None and c.get("max") is None:
+                errs.append("criterion %d: %s needs a min or a max" % (i + 1, c.get("metric")))
         return errs
 
 
@@ -201,7 +212,7 @@ class TestEngine:
     stays independent of Tk."""
 
     def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None,
-                 imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None):
+                 imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None, metrics: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
@@ -209,6 +220,9 @@ class TestEngine:
         self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
         self.imu_zero = imu_zero                 # (node, params, abort) -> (ok, detail): zero the IMU's attitude where it is and reset the Analyze track (the GUI's Sensors page)
         self.imu_track_clear = imu_track_clear   # (node, params) -> (ok, detail): clear the Analyze window's IMU tracks and start its statistics over (the GUI)
+        self.metrics_fn = metrics                # (engine) -> {metric: value}: the analysis at the end of the run, for the test's criteria (the GUI)
+        self.metrics = {}                        # what it returned
+        self.criteria_results = []               # imu_analysis.evaluate's rows
         self.node_params = None                  # node -> dict: the motor's saved home set (speeds, ff) and mode-5 gains; a step's own params override
         self._barriers = {}                      # sync label -> {"expected": set, "arrived": {node: t}}
         self._barrier_lock = threading.Lock()
@@ -351,6 +365,7 @@ class TestEngine:
         finally:
             if self.abort.is_set():
                 self._release_nodes({x.node for x in t.steps}, "test stopped")
+            self._judge_criteria(t)
             self.running = False
             fails = [r for r in self.results if r.status == "fail"]
             aborted = any(r.status == "aborted" for r in self.results) or self.abort.is_set()
@@ -358,6 +373,24 @@ class TestEngine:
             self.duration_s = time.monotonic() - t0
             self.log("TEST %s %s in %.1f s" % (t.test_id, self.outcome, time.monotonic() - t0))
             self._write_result(t, t0)
+
+    def _judge_criteria(self, t: Test):
+        """The test's pass / fail criteria, judged on the analysis at the end of the run: each becomes a result row of its own after the
+        steps (pass / fail with the value and the bound), so the report and the outcome carry them. Skipped when the run was aborted."""
+        self.metrics = {}; self.criteria_results = []
+        if not t.criteria or self.abort.is_set():
+            return
+        from . import imu_analysis as IA
+        try:
+            self.metrics = dict(self.metrics_fn(self)) if self.metrics_fn is not None else {}
+        except Exception as e:
+            self.log("analysis at the end of the test failed: %s" % e); self.metrics = {}
+        self.criteria_results = IA.evaluate(t.criteria, self.metrics)
+        base = len(self.results); now = time.monotonic()
+        for k, c in enumerate(self.criteria_results):
+            r = StepResult(base + k, "criterion: %s" % IA.LABELS.get(c["metric"], c["metric"]), "pass" if c["ok"] else "fail", now, now, c["text"])
+            self.results.append(r)
+            self.log("  criterion %d: %s %s" % (k + 1, r.status.upper(), c["text"]))
 
     def _release_nodes(self, nodes, why: str):
         """A step failed or the test was stopped: the motors of these nodes (and their coupled groups) come down
@@ -615,6 +648,7 @@ class TestEngine:
                        "started": self.started_str, "duration_s": round(time.monotonic() - t0, 2),
                        "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail,
                                   "t_start_s": round(r.t_start - t0, 3) if r.t_start else None,
-                                  "t_end_s": round(r.t_end - t0, 3) if r.t_end else None} for r in self.results]}, fh, indent=2)
+                                  "t_end_s": round(r.t_end - t0, 3) if r.t_end else None} for r in self.results],
+                       "criteria": self.criteria_results, "metrics": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in self.metrics.items()}}, fh, indent=2)
         self.result_path = path
         self.log("report written to %s (.csv/.json)" % self.csv_path)

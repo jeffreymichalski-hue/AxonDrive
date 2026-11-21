@@ -106,7 +106,7 @@ class ImuAnalysisPanel(ttk.Frame):
         self.var_track3d = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="3-D track", variable=self.var_track3d, command=self._track_toggle).pack(side="left", padx=(10, 2))
         self.var_mode = tk.StringVar(value="shaker")
-        self.cmb_mode = ttk.Combobox(row2, textvariable=self.var_mode, state="readonly", width=22, values=("shaker (vibration)", "free (dead reckoning)"))
+        self.cmb_mode = ttk.Combobox(row2, textvariable=self.var_mode, state="readonly", width=24, values=("shaker (vibration)", "free (dead reckoning)", "arm (attitude x lever)"))
         self.cmb_mode.set("shaker (vibration)"); self.cmb_mode.pack(side="left", padx=(2, 2))
         self.cmb_mode.bind("<<ComboboxSelected>>", lambda e: self._mode_changed())
         ttk.Label(row2, text="Preset:").pack(side="left", padx=(12, 2))
@@ -137,6 +137,15 @@ class ImuAnalysisPanel(ttk.Frame):
         self.var_keep = tk.BooleanVar(value=False)
         ttk.Checkbutton(trow, text="Keep previous tracks", variable=self.var_keep).pack(side="left")
         ttk.Button(trow, text="Clear tracks", width=11, command=self.clear_tracks).pack(side="left", padx=(8, 0))
+        lrow = ttk.Frame(self.right); lrow.pack(fill="x", pady=(2, 0))                   # the arm mode's lever, from the joint to the IMU, in the IMU's axes
+        ttk.Label(lrow, text="Lever (mm) x").pack(side="left")
+        self.v_lever = [tk.StringVar(value="%g" % (1000 * v)) for v in IT.LEVER_DEFAULT]
+        for i, lab in enumerate(("", "y", "z")):
+            if lab:
+                ttk.Label(lrow, text=lab).pack(side="left", padx=(4, 0))
+            e = ttk.Entry(lrow, textvariable=self.v_lever[i], width=6); e.pack(side="left", padx=2)
+            e.bind("<Return>", lambda ev: self._lever_changed()); e.bind("<FocusOut>", lambda ev: self._lever_changed())
+        ttk.Label(lrow, text="(arm mode)", foreground=MUTED).pack(side="left", padx=(4, 0))
         self.kept = []; self._track_t0 = None                                           # the tracks kept; when the track being drawn started
         self.split.add(self.right, minsize=220, stretch="never", width=320)
         # the g-force table: shown while a g-force channel is ticked for plotting
@@ -244,7 +253,7 @@ class ImuAnalysisPanel(ttk.Frame):
         self._stop_track()
         self.imu = imu
         cal = self._cal_frame(imu)
-        self.track = IT.ImuTrack(imu, cal_frame=cal, log=self.app.log); self.track.set_mode(self._mode())
+        self.track = IT.ImuTrack(imu, cal_frame=cal, log=self.app.log); self.track.set_mode(self._mode()); self.track.set_lever(self._lever())
         self.kept = []; self._track_t0 = None
         self.track.start()
         self.btn_rec.configure(text="Stop recording")
@@ -329,7 +338,20 @@ class ImuAnalysisPanel(ttk.Frame):
 
     def _mode_changed(self):
         if self.track is not None:
-            self.track.set_mode(self._mode())
+            self.track.set_mode(self._mode()); self._lever_changed()
+
+    def _lever(self):
+        out = []
+        for v in self.v_lever:
+            try:
+                out.append(float(v.get()) / 1000.0)
+            except (ValueError, tk.TclError):
+                out.append(0.0)
+        return out
+
+    def _lever_changed(self):
+        if self.track is not None and self.track.lever != self._lever():
+            self.track.set_lever(self._lever())
 
     def _track_toggle(self):
         if self.var_track3d.get():
@@ -424,7 +446,7 @@ class ImuAnalysisPanel(ttk.Frame):
                     if tr.reset_t is not None:
                         since = time.monotonic() - tr.reset_t
                         self.lbl_since.configure(text="statistics since Reset, %.0f s ago\n%d samples kept, %.1f s\nvelocity and position: %s" % (since, tr.samples, tr.history_span_s(),
-                                                 "held, the IMU is still" if tr.still else ("leaky (shaker)" if tr.mode == "shaker" else "integrated: they drift")))
+                                                 "the lever turned by the attitude (arm)" if tr.mode == "arm" else ("held, the IMU is still" if tr.still else ("leaky (shaker)" if tr.mode == "shaker" else "integrated: they drift"))))
                     st = ("recording" if tr.running else "stopped") + (", streaming" if tr.ok else ", NO DATA") + (", still" if tr.still else ", moving") + ((" - " + tr.error) if tr.error and not tr.ok else "")
                     self.lbl_status.configure(text=st, foreground=OK if tr.ok else BAD)
         except Exception as e:

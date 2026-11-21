@@ -873,7 +873,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         (a ttk.Frame); the note fades after 15 s. Creating the label once per row keeps the layout stable."""
         if row is None or not row.winfo_exists():
             return
-        lbl = getattr(row, "_saved_lbl", None)
+        lbl = row.__dict__.get("_saved_lbl") if hasattr(row, "__dict__") else None
         if lbl is None or not lbl.winfo_exists():
             lbl = ttk.Label(row, text="", foreground=OK, font=("TkDefaultFont", 9, "bold"))
             lbl.pack(side="left", padx=(14, 4))
@@ -1184,6 +1184,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.motors:
             self._load_travel_fields(self._active_cfg())
         self.log("system config loaded from %s: %s" % (path, ", ".join(self.syscfg.labels())))
+        try:
+            from . import config_pages as _CP
+            sp = self.page_widgets.get(_CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
+            if sp is not None:
+                sp.apply_syscfg()                                   # the IMU orientation the configuration carries (0.8.75)
+        except Exception as e2:
+            self.log("sensors after load: %s" % e2)
         # the Move page shows the active motor's gains, home set and group strip: refresh them for the new file
         try:
             if hasattr(self, "tv"):
@@ -1272,11 +1279,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception as e:
             self._error("System configuration", "could not write %s: %s" % (self.syscfg.path, e)); return False
         self.log("system config saved to %s" % self.syscfg.path)
-        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params"):
+        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors"):
             self._saved_note(getattr(self, r, None), self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
-        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params"):
+        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors"):
             lab = getattr(self, name, None)
             if lab is not None:
                 lab.configure(text=msg)
@@ -1294,12 +1301,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.syscfg.dirty = dirty
         self._syscfg_status()
         self.refresh_change_badges()
-        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move", "btn_save_cfg_params"):
+        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move", "btn_save_cfg_params", "btn_save_cfg_sensors"):
             b = getattr(self, name, None)
             if b is not None:
                 b.state(["!disabled"] if dirty and self.motors else ["disabled"])
         if dirty:
-            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params"):
+            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors"):
                 lab = getattr(self, name, None)
                 if lab is not None:
                     lab.configure(text="")

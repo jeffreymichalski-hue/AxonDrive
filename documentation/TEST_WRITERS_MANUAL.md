@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.74.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.77.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -281,6 +281,7 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | `type` | `sequential`, `parallel` or `timed` (see 4.3) |
 | `dut` | What is under test (see 4.2a); optional |
 | `steps` | Ordered list of step objects |
+| `criteria` | Pass / fail criteria judged on the IMU analysis when the test ends (see 4.5); optional |
 
 ### 4.2a DUT block
 
@@ -330,6 +331,40 @@ rather than a tracked unit leave `require_serial` false.
 Steps run against whichever master is current: a test that starts with `connect` and `select` is
 self-contained; one that omits them assumes the GUI has already connected (the **Connect** button at the top right of the frame, which also
 selects the motors; **Disconnect** stops a running test). For User mode write self-contained tests.
+
+### 4.5 Pass / fail criteria on the analysis
+
+A test can carry `criteria`: a list of `{"metric": name, "min": number or null, "max": number or null}`. When the test ends (not when it
+is aborted), AxonDrive analyzes the IMU recorded in the open IMU view (Analyze > IMU, or Monitor > IMU ... in the Test window) over the
+window from the last `imu_track_clear` / `imu_zero` step that passed to the end, and the step response of the IMU's attitude over every
+`move` / `coupled_move` whose move is a `step`. Each criterion becomes a result row after the steps - `criterion: <label>`, pass or
+fail, with the value and the bound in its detail - and a failing criterion fails the test. A criterion whose metric could not be
+measured (no IMU recorded, no step move) fails as *not measured*. The editor's **Pass / fail criteria** panel adds and removes them
+(the metric from a list, min and / or max); the report's text shows the g-force table and the step table under the steps, and the
+`.json` carries `criteria` and `metrics`.
+
+The metrics (`src/imu_analysis.py`, `catalog()`):
+
+| Metric | Meaning | Unit |
+|---|---|---|
+| `imu.g.{x,y,z,vec}.{max,min,mean,range}` | the g force as the accelerometer reads it (gravity included) | g |
+| `imu.gl.{x,y,z,vec}.{max,min,mean}` | the linear g force (gravity removed: the shaker's figure) | g |
+| `imu.att.{pitch,roll,yaw}.{max,min,mean,range}` | the attitude as the IMU reports it (zero corrected) | deg |
+| `imu.rate.{x,y,z,vec}.{max,min,mean}` | the angular velocity | deg/s |
+| `step.rise_s.{max,min,mean}` | rise time, 10 to 90 % of the change | s |
+| `step.peak_s.{...}` | time to the peak | s |
+| `step.overshoot_pct.{...}` | overshoot, % of the change (0 when none) | % |
+| `step.settle_s.{...}` | settling time: the last time the attitude leaves a +-2 % band around its final value | s |
+| `step.sse_deg.{...}` | the peak-to-peak of the last 0.3 s (how quiet it is at the end) | deg |
+| `step.peak_deg.{...}`, `step.final_deg.{...}` | the peak and the final value of the attitude | deg |
+
+The `step.*` figures are taken over every step move of the test - max is the worst repeat, min the best, mean the average - so a test with
+three or six repeated steps is judged on all of them. The attitude channel is the one that swings most during the move (pitch for the
+RCM fixture's rotary). A step move for this analysis should hold its target for the whole response: `completion: continuous` with
+`timeout_s` of a few seconds (`mS_R001` / `mS_R002` and `mS_L001` / `mS_L002`: +-5 deg and +-5 mm, held 3 s). The step tests `tS_R001`
+(rotary) and `tS_L001` (coupled linears) run three +5 / -5 pairs after `imu_zero`, home and `imu_track_clear`, with criteria on the
+overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
+linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar).
 
 ### 4.3 Test types
 
@@ -496,7 +531,7 @@ of the same content beside it (the text shown in the Results dialog).
 }
 ```
 
-`outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`.
+When an IMU view is recording during the run (Analyze > IMU, or Monitor > IMU ... in the Test window), the run's IMU samples are written as `imu_data/<same stem>.ulg` (ULog: QGroundControl, Flight Review, PlotJuggler, pyulog; topics vehicle_attitude, vehicle_angular_velocity, sensor_combined, vehicle_local_position and axondrive_imu with every recorder channel; the steps as logged lines) and `.csv` beside it. `outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`. A test with `criteria` has one result row per criterion after the steps (`criterion: ...`) and `criteria` / `metrics` objects beside `steps`; a failing criterion makes the outcome `FAIL`.
 Step `status` is one of `pass`, `fail`, `skipped`, `aborted`. Details for moves report positions in
 radians (the master's unit); the degree equivalent is radians × 57.3.
 

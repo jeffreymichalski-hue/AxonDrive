@@ -122,6 +122,7 @@ class SystemConfig:
     dirty: bool = False
     couplings: Dict[str, Dict] = field(default_factory=dict)   # group letter -> {"skew": float (mm or deg)}
     robot: str = ""                           # the robot type this configuration is for (robots.py ids: "torso_arm", "a2_biped" ...); "" = not assigned
+    imus: Dict[str, Dict] = field(default_factory=dict)   # IMU key ("serial:<n>" or "host:node 3") -> {"mount": [roll, pitch, yaw], "no_magnet": bool}: the Sensors page's choices (0.8.75)
 
     # ---- coupled groups ----
     def group_members(self, group: str) -> List[int]:
@@ -195,6 +196,8 @@ class SystemConfig:
         if self.robot:
             data["robot"] = self.robot
         data.update({"motors": [asdict(m) for m in self.motors], "couplings": self.couplings})
+        if self.imus:
+            data["imus"] = {k: dict(v) for k, v in self.imus.items()}
         return data
 
     def save(self, path: Optional[str] = None):
@@ -229,6 +232,7 @@ class SystemConfig:
                                        hold_on_enable=bool(m.get("hold_on_enable", True)), manual=dict(m.get("manual", {}))))
         cfg.couplings = {k: dict(v) for k, v in data.get("couplings", {}).items()}
         cfg.robot = str(data.get("robot", "") or "")
+        cfg.imus = {str(k): dict(v) for k, v in (data.get("imus", {}) or {}).items() if isinstance(v, dict)}
         for m in cfg.motors:
             m.ensure_gains()
         return cfg
@@ -248,6 +252,7 @@ class SystemConfig:
             mine.ensure_gains()
         self.couplings = {k: dict(v) for k, v in other.couplings.items()}
         self.robot = other.robot
+        self.imus = {k: dict(v) for k, v in other.imus.items()}
         self.path = other.path
         self.dirty = False
 

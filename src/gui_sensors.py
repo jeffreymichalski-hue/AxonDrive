@@ -251,11 +251,17 @@ class SensorsPage(ttk.Frame):
             cb.bind("<<ComboboxSelected>>", lambda e: self._mount_chosen())
         self.lbl_mount = tk.Label(ori, text="No rotation", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")); self.lbl_mount.pack(anchor="w", pady=(2, 0))
         self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
-        tk.Label(ori, text="How the robot IMU is mounted compared to the robot. Set this before calibrating.", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w")
+        tk.Label(ori, text="How the robot IMU is mounted on the robot; set it before calibrating.", bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)).pack(anchor="w")
         mb = tk.Frame(ori, bg=T.PANEL2); mb.pack(fill="x", pady=(4, 0))
         ttk.Button(mb, text="Write to IMU", command=lambda: self._run(self._do_mount, "Write to IMU")).pack(side="left")
         ttk.Button(mb, text="Read from IMU", command=lambda: self._run(self._do_read, "Read from IMU")).pack(side="left", padx=4)
         ttk.Button(mb, text="Verify", command=lambda: self._run(self._do_verify, "Verify")).pack(side="left")
+        # the orientation (and the No magnet choice) go into the system configuration too, saved as on the Motors and Failsafes pages (0.8.75)
+        srow = tk.Frame(ori, bg=T.PANEL2); srow.pack(fill="x", pady=(4, 0))
+        self.app.row_cfg_sensors = srow
+        self.app.btn_save_cfg_sensors = ttk.Button(srow, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
+        self.app.btn_save_cfg_sensors.pack(side="left")
+        self.app.lbl_cfg_saved_sensors = tk.Label(srow, text="", bg=T.PANEL2, fg=OK, font=("TkDefaultFont", 9, "bold")); self.app.lbl_cfg_saved_sensors.pack(side="left", padx=6)
         # heading: the magnetometer's say, for a VN-100 on USB (0.8.72). Off by default: the sensor is left as it is until the box is ticked
         self.hdg = tk.Frame(left, bg=T.PANEL2, padx=10, pady=6, highlightthickness=1, highlightbackground=T.EDGE)
         tk.Label(self.hdg, text="HEADING", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
@@ -264,8 +270,7 @@ class SensorsPage(ttk.Frame):
                                         bg=T.PANEL2, fg=T.TEXT, selectcolor=T.PANEL2, activebackground=T.PANEL2, activeforeground=T.TEXT, anchor="w")
         self.chk_nomag.pack(anchor="w", pady=(2, 0))
         self.lbl_nomag = tk.Label(self.hdg, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_nomag.pack(anchor="w")
-        tk.Label(self.hdg, text="Motors and steel pull the magnetometer and the yaw jumps with them. Ticked, the magnetometer has no say (relative heading, its tuning at zero): the yaw drifts slowly instead. Saved in the sensor.",
-                 bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)).pack(anchor="w")
+        tk.Label(self.hdg, text="Ticked, the magnetometer has no say in the heading (yaw from the gyro alone); saved in the sensor.", bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)).pack(anchor="w")
         self._nomag_known = None                                               # what the sensor holds, as last read (None: not read)
 
         # ---- right: the live view; during the accelerometer calibration the six bars above it and the six positions in it
@@ -385,13 +390,49 @@ class SensorsPage(ttk.Frame):
         if rec.get("mount") != [r, p, y]:
             rec["mount"] = [r, p, y]; save_records(self.records)
             self.app.log("sensors: orientation %s remembered for this IMU" % S.mount_label(r, p, y))
+        cfg = getattr(self.app, "syscfg", None)
+        if cfg is not None and hasattr(cfg, "imus"):
+            entry = cfg.imus.setdefault(rk, {})
+            if entry.get("mount") != [r, p, y]:
+                entry["mount"] = [r, p, y]
+                if hasattr(self.app, "_set_cfg_dirty"):
+                    self.app._set_cfg_dirty(True)                              # Save System Config lights up, as on the other pages
 
     def _remembered_mount(self, imu=None):
+        """The orientation kept for this IMU: the system configuration's entry first (the robot's file), else the per-IMU record."""
         rk = self._rec_key(imu)
-        m = (self.records.get(rk, {}) or {}).get("mount") if rk else None
-        if isinstance(m, (list, tuple)) and len(m) == 3 and all(int(v) in S.MOUNT_ANGLES for v in m):
-            return tuple(int(v) for v in m)
+        if rk is None:
+            return None
+        cfg = getattr(self.app, "syscfg", None)
+        for m in ((getattr(cfg, "imus", {}) or {}).get(rk, {}).get("mount") if cfg is not None else None, (self.records.get(rk, {}) or {}).get("mount")):
+            if isinstance(m, (list, tuple)) and len(m) == 3 and all(int(v) in S.MOUNT_ANGLES for v in m):
+                return tuple(int(v) for v in m)
         return None
+
+    def apply_syscfg(self):
+        """A system configuration was loaded: the orientation it carries for the IMU shown goes into the drop-downs."""
+        if self.cur is None:
+            return
+        kept = self._remembered_mount()
+        if kept is not None:
+            r, p, y = kept
+            self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
+
+    def _save_syscfg(self):
+        """Save System Config on this page: the orientation (and the No magnet choice) of the IMU shown go into the configuration, then
+        the whole configuration is written as on the Motors and Failsafes pages. Without motors there is no configuration to save -
+        the orientation is remembered per IMU serial number anyway."""
+        rk = self._rec_key()
+        cfg = getattr(self.app, "syscfg", None)
+        if rk is not None and cfg is not None and hasattr(cfg, "imus"):
+            r, p, y = self._mount_angles()
+            entry = cfg.imus.setdefault(rk, {}); entry["mount"] = [r, p, y]
+            if self._nomag_known is not None:
+                entry["no_magnet"] = bool(self._nomag_known)
+        if not getattr(self.app, "motors", None):
+            self.app.lbl_cfg_saved_sensors.configure(text="no motors selected: no system configuration to save (the orientation is remembered per IMU)")
+            return
+        self.app._save_syscfg()
 
     def _show_stored_mount(self, m):
         (r, p, y), d = S.mount_from_matrix(m)
@@ -403,7 +444,7 @@ class SensorsPage(ttk.Frame):
             text = "stored in the IMU: a rotation that is not one of the 90° ones"
         kept = self._remembered_mount()
         if kept is not None:                                                   # the orientation chosen for this IMU, remembered: not guessed from the frame
-            r, p, y = kept; text += "; orientation %s remembered for this IMU" % S.mount_label(r, p, y)
+            r, p, y = kept; text += "; orientation %s remembered" % S.mount_label(r, p, y)
         self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
         self.lbl_mount_stored.configure(text=text); self._stored = (r, p, y); self._stored_m = [row[:] for row in m]
 

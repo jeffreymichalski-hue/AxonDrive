@@ -18,6 +18,9 @@ The channels, from one reading (rpy as the IMU reports it, accel, gyro) and the 
   constant - a vibration above about 2 Hz shows at its amplitude, a drift dies away. The free mode integrates plainly - Reset it
   before a run
 - statistics (instantaneous, minimum, maximum, average) of the g forces since the last Reset.
+- the arm mode: for an IMU riding on a joint (the RCM fixture on the arm) the position is the lever from the joint turned by the
+  reported attitude, from where it was at Reset: p = R L - R0 L. A slow swing of a few degrees is far below what the accelerometer
+  can resolve, but the attitude measures it well, so the track repeats move for move - which is what a repeatability test needs.
 Angles are kept in degrees and lengths in meters; the way out converts to the Settings page's units (angle deg / rad, length mm / in).
 """
 import csv
@@ -38,7 +41,10 @@ STILL_ACC = 0.25                     #   and stays within STILL_ACC of the bias 
 BIAS_FOLLOW_S = 1.0
 SHAKER_LEAK_S = 0.3                  # in the shaker mode the velocity and position leak with this time constant (a 0.5 Hz high-pass,
                                      #   twice): a vibration above about 2 Hz comes through whole (5 Hz: 99 %, 1 Hz: 78 %), a drift dies away
-MODES = ("shaker", "free")           # shaker: vibration about a point (leaky, the still position is the origin); free: plain dead reckoning
+MODES = ("shaker", "free", "arm")    # shaker: vibration about a point (leaky, the still position is the origin); free: plain dead reckoning;
+                                     # arm: the IMU on a lever from a joint - the position is the attitude turning the lever (p = R L - R0 L),
+                                     # which repeats move for move, where the accelerometer cannot resolve a slow swing at all
+LEVER_DEFAULT = (0.3, 0.0, 0.0)      # the lever from the joint to the IMU, in the IMU's reported axes (m): 300 mm along +X
 KEEP_S = 120.0                       # seconds of history kept
 RATE_HZ = 100.0                      # sampling rate of the thread (an IMU that repeats a sample is not recorded twice)
 
@@ -221,6 +227,14 @@ class History:
         with self.lock:
             return (self.t[-1] - self.t[0]) if len(self.t) > 1 else 0.0
 
+    def rows(self, t_from=None, t_to=None, names=None):
+        """(t list, {name: list}) over [t_from, t_to] (None: all that is kept), copied under the lock: the analysis at a test's end."""
+        with self.lock:
+            ts = list(self.t); keys = [k for k in (names or list(self.cols)) if k in self.cols]
+            cols = {k: list(self.cols[k]) for k in keys}
+        idx = [i for i, t in enumerate(ts) if (t_from is None or t >= t_from) and (t_to is None or t <= t_to)]
+        return [ts[i] for i in idx], {k: [cols[k][i] if i < len(cols[k]) else float("nan") for i in idx] for k in keys}
+
     def newest_t(self):
         with self.lock:
             return self.t[-1] if self.t else None
@@ -257,8 +271,10 @@ class ImuTrack:
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
         self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = None
         self.mode = "shaker"; self.still = False; self._recent = []                   # (t, rate magnitude, lin before the bias)
+        self.lever = list(LEVER_DEFAULT); self._R0 = None; self._pos_prev = None        # the arm mode: the lever and the attitude at Reset
         self.t0 = None; self.reset_t = None; self._last_t = None; self._last_id = None
         self.samples = 0; self.running = False; self.ok = False; self.error = ""; self._rates = []
+        self.taps = []                                                              # callables fed every sample dict (the test's IMU log)
         self._stop = threading.Event(); self._thread = None
 
     # ---- control
@@ -280,6 +296,7 @@ class ImuTrack:
         now = time.monotonic() if now is None else now
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
         self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = now + BIAS_S; self._rates = []; self._recent = []
+        self._R0 = None; self._pos_prev = None                                      # the arm mode starts over from the attitude now
         for st in self.stats.values():
             st.reset()
         self.reset_t = now
@@ -288,8 +305,16 @@ class ImuTrack:
 
     def set_mode(self, mode):
         """"shaker": vibration about a point - the velocity and position leak toward zero with SHAKER_LEAK_S and the still position is the
-        origin; "free": plain dead reckoning (a zero-velocity update when still either way)."""
-        self.mode = mode if mode in MODES else "shaker"
+        origin; "free": plain dead reckoning (a zero-velocity update when still either way); "arm": the position is the lever turned by
+        the attitude, from where it was at Reset."""
+        new = mode if mode in MODES else "shaker"
+        if new != self.mode:
+            self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]; self._R0 = None; self._pos_prev = None
+        self.mode = new
+
+    def set_lever(self, lever):
+        """The lever from the joint to the IMU, in the IMU's reported axes, meters (the arm mode)."""
+        self.lever = [float(v) for v in lever][:3] + [0.0] * (3 - len(lever)); self._R0 = None; self._pos_prev = None
 
     def set_cal_frame(self, m):
         self.cal_frame = [row[:] for row in m] if m else None
@@ -414,7 +439,16 @@ class ImuTrack:
         v.update({"lin_x": lin[0], "lin_y": lin[1], "lin_z": lin[2], "gl_x": gl[0], "gl_y": gl[1], "gl_z": gl[2], "gl_vec": math.sqrt(sum(x * x for x in gl))})
         # dead reckoning: the velocity and position integrated; held when still; in the shaker mode both leak back toward zero (the
         # still position is the origin), so a vibration shows at its amplitude and a drift dies away instead of running off
-        if dt > 0:
+        if self.mode == "arm":
+            # the IMU rides on a lever from a joint: its position is the lever turned by the attitude, from where it was at Reset
+            if self._R0 is None:
+                self._R0 = R
+            p0 = S.apply(self._R0, self.lever); p1 = S.apply(R, self.lever)
+            pos = [p1[i] - p0[i] for i in range(3)]
+            if dt > 0 and self._pos_prev is not None:
+                self.vel = [(pos[i] - self._pos_prev[i]) / dt for i in range(3)]
+            self.pos = pos; self._pos_prev = pos
+        elif dt > 0:
             if still:
                 k = math.exp(-dt / 0.1); self.vel = [x * k for x in self.vel]                           # the zero-velocity update
                 if self.mode == "shaker":
@@ -431,6 +465,12 @@ class ImuTrack:
         if self.t0 is None:
             self.t0 = t
         self.hist.append(t, v); self.samples += 1
+        v["t"] = t; v["still"] = 1 if still else 0
+        for fn in list(self.taps):
+            try:
+                fn(v)
+            except Exception:
+                pass
         return v
 
     # ---- what the page reads

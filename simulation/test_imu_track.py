@@ -189,3 +189,20 @@ def test_the_angular_acceleration_is_the_rates_slope():
     for i in range(10):
         t += 0.01; v = tr.feed(t, imu.read())                                                           # steady: no angular acceleration
     assert abs(v["aacc_x"]) < 1e-9
+
+
+def test_the_arm_mode_tracks_the_lever_turned_by_the_attitude():
+    """An IMU on a lever from a joint: the position is p = R L - R0 L; a swing repeats move for move, and a still IMU stays put."""
+    imu = FakeImu(); tr = IT.ImuTrack(imu, sign=-1); tr.set_mode("arm"); tr.set_lever((0.3, 0.0, 0.0)); tr.refresh_ref_frame(); tr.reset(0.0)
+    assert tr.mode == "arm" and tr.lever == [0.3, 0.0, 0.0]
+    v, t = _run(tr, imu, 0.0, 0.5)
+    assert max(abs(v[k]) for k in ("pos_x", "pos_y", "pos_z", "vel_x")) < 1e-9                      # level, still: the origin
+    imu.rpy = (0.0, 10.0, 0.0); R = S.rpy_to_matrix(0, 10, 0); gb = S.apply(S.transpose(R), (0.0, 0.0, G)); imu.accel = [-x for x in gb]
+    v, t = _run(tr, imu, t, t + 0.5)
+    ex = S.apply(R, (0.3, 0.0, 0.0))
+    assert abs(v["pos_x"] - (ex[0] - 0.3)) < 1e-9 and abs(v["pos_z"] - ex[2]) < 1e-9 and v["pos_z"] < -0.05   # nose up 10 deg: the tip rises (z down) by 0.3 sin 10
+    imu.rpy = (0.0, 0.0, 0.0); imu.accel = [0.0, 0.0, -G]; v, t = _run(tr, imu, t, t + 0.5)
+    assert max(abs(v[k]) for k in ("pos_x", "pos_y", "pos_z")) < 1e-9                               # back level: back at the origin - the track repeats
+    tr.reset(t); imu.rpy = (0.0, 10.0, 0.0); imu.accel = [-x for x in gb]; v, t = _run(tr, imu, t, t + 0.3)
+    assert max(abs(v[k]) for k in ("pos_x", "pos_y", "pos_z")) < 1e-9                               # a Reset makes the attitude now the origin
+    tr.set_mode("shaker"); assert tr.pos == [0.0, 0.0, 0.0] and tr.mode == "shaker"

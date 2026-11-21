@@ -24,7 +24,7 @@ class TestPagesMixin:
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
         self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test,
-                                 imu_track_clear=self._imu_track_clear_from_test)
+                                 imu_track_clear=self._imu_track_clear_from_test, metrics=self._metrics_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
@@ -202,10 +202,54 @@ class TestPagesMixin:
         if missing:
             messagebox.showerror("Run", "This test names motors that are not in the system configuration it runs with: %s" % ", ".join(missing), parent=self); return
         if not self.engine.start(t, self.moves, serial):
-            self.lbl_test_outcome.configure(text="not started", foreground=BAD)
+            self.lbl_test_outcome.configure(text="not started", foreground=BAD); return
+        self._imu_capture_start()
 
     def _stop_test(self):
         self.engine.stop()
+
+    # ---- the IMU log of a test run (0.8.77): every sample the open IMU view records while the test runs, written when it ends as
+    # imu_data/<date_time>-<test_id>-<name>.ulg (ULog: QGroundControl / Flight Review / PlotJuggler / pyulog) and .csv
+    def _imu_capture_start(self):
+        self._imu_capture = []; self._imu_capture_t0 = time.monotonic(); self._imu_capture_wall = time.time(); self._imu_capture_tracks = []; self._imu_capture_imu = ""
+        for panel in self._imu_panels():
+            tr = panel.track
+            if tr is not None:
+                tr.taps.append(self._imu_tap); self._imu_capture_tracks.append(tr); self._imu_capture_imu = panel.v_imu.get(); self._imu_capture_mode = tr.mode
+                break
+        if not self._imu_capture_tracks:
+            self.log("test: no IMU view is recording - no IMU log for this run (open Analyze > IMU, or Monitor > IMU ... in the Test window)")
+
+    def _imu_tap(self, v):
+        self._imu_capture.append(dict(v))
+
+    def _imu_capture_stop(self):
+        for tr in getattr(self, "_imu_capture_tracks", []):
+            try:
+                tr.taps.remove(self._imu_tap)
+            except ValueError:
+                pass
+        self._imu_capture_tracks = []
+
+    def _imu_log_write(self, eng):
+        """Write the run's IMU log beside the results, off the Tk thread; nothing when no IMU was recorded."""
+        samples = list(getattr(self, "_imu_capture", []) or [])
+        if not samples or not eng.csv_path:
+            return
+        from . import ulog as UL
+        stem = os.path.basename(os.path.splitext(eng.csv_path)[0])
+        folder = self._data_dir("imu_data"); path = os.path.join(folder, stem + ".ulg"); csv_path = os.path.join(folder, stem + ".csv")
+        t0 = self._imu_capture_t0; wall = self._imu_capture_wall
+        info = {"test_id": eng.test.test_id if eng.test else "", "test_name": eng.test.name if eng.test else "", "outcome": eng.outcome, "imu": getattr(self, "_imu_capture_imu", ""),
+                "track_mode": getattr(self, "_imu_capture_mode", ""), "ver_sw": __import__("src").__version__}
+        steps = [(r.label, r.status, r.t_start, r.t_end) for r in eng.results]
+        def work():
+            try:
+                n = UL.write_imu_log(path, samples, t0, wall, info=info, steps=steps); UL.write_imu_csv(csv_path, samples, t0)
+                self.ui_call(lambda: self.log("IMU log of the run: %d samples, %.1f s -> %s (and .csv)" % (n, samples[-1]["t"] - samples[0]["t"], path)))
+            except Exception as e:
+                self.ui_call(lambda: self.log("IMU log not written: %s" % e))
+        threading.Thread(target=work, daemon=True).start()
 
     def _refresh_test_progress(self):
         if hasattr(self, "btn_test_stop"):
@@ -236,6 +280,7 @@ class TestPagesMixin:
             self.lbl_test_outcome.configure(text=self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
                 self._results_shown_for = self.engine.result_path
+                self._imu_capture_stop(); self._imu_log_write(self.engine)
                 self._show_result_screen()
                 fl = getattr(self, "fleet", None)
                 if fl is not None:                                               # the result and the Monitor's recording go to the fleet, off the Tk thread
@@ -384,6 +429,21 @@ class TestPagesMixin:
             ts = ("%9.2f" % (r.t_start - t0)) if r.t_start else "%9s" % "-"
             te = ("%9.2f" % (r.t_end - t0)) if r.t_end else "%9s" % "-"
             lines.append("%-3d %-44s %-8s %s %s  %s" % (r.index + 1, r.label[:44], r.status.upper(), ts, te, r.detail))
+        if getattr(eng, "metrics", None):
+            from . import imu_analysis as IA
+            lines.append("")
+            lines.append("IMU analysis (over %.1f s, %d samples)" % (eng.metrics.get("imu.span_s", 0.0), int(eng.metrics.get("imu.samples", 0))))
+            lines.extend(IA.g_table_lines(eng.metrics))
+            resp = eng.metrics.get("step.responses") or []
+            if resp:
+                lines.append("Step response of the IMU's attitude, per step move")
+                lines.append("  %-5s %-9s %8s %8s %10s %9s %9s %9s" % ("step", "channel", "rise s", "peak s", "overshoot %", "settle s", "peak deg", "final deg"))
+                for r in resp:
+                    lines.append("  %-5s %-9s %8.3f %8.3f %10.1f %9.3f %9.2f %9.2f" % (r.get("step", "-"), r.get("channel", "-").replace("att_", ""), r.get("rise_s", float("nan")),
+                                                                                r.get("peak_s", float("nan")), r.get("overshoot_pct", float("nan")), r.get("settle_s", float("nan")),
+                                                                                r.get("peak_deg", float("nan")), r.get("final_deg", float("nan"))))
+                lines.append("  over the %d step moves: %s" % (len(resp), "; ".join("%s max %.3g min %.3g mean %.3g" % (k, eng.metrics.get("step.%s.max" % k, float("nan")), eng.metrics.get("step.%s.min" % k, float("nan")),
+                                                                                       eng.metrics.get("step.%s.mean" % k, float("nan"))) for k, _, _ in IA.STEP_METRICS[:4])))
         lines.append("")
         lines.append("Report files : %s (.csv/.json/.txt)" % os.path.splitext(eng.csv_path)[0])
         text = "\n".join(lines)
@@ -540,6 +600,49 @@ class TestPagesMixin:
         v_type = tk.StringVar(value=t.type)
         for tt_, txt in (("sequential", "Sequential - steps run one after another"), ("timed", "Timed - each step starts at its start time"), ("parallel", "Parallel - one step list per actuator, lists run at the same time")):
             ttk.Radiobutton(tr, text=txt, value=tt_, variable=v_type).pack(side="left", padx=10)
+        # ---- pass / fail criteria on the analysis at the end (0.8.76): metric, min, max
+        from . import imu_analysis as IA
+        criteria = [dict(c) for c in t.criteria]
+        cf = ttk.LabelFrame(w, text="Pass / fail criteria - judged on the IMU analysis when the test ends (the g-force table, the attitude, the step response over the step moves)", padding=6)
+        cf.pack(fill="x", padx=8)
+        tv_crit = ttk.Treeview(cf, columns=("metric", "min", "max"), show="headings", height=3, selectmode="browse")
+        for c_, head, wid in (("metric", "METRIC", 520), ("min", "MIN", 90), ("max", "MAX", 90)):
+            tv_crit.heading(c_, text=head); tv_crit.column(c_, width=wid, anchor="w" if c_ == "metric" else "e", stretch=(c_ == "metric"))
+        tv_crit.pack(side="left", fill="x", expand=True)
+        def redraw_crit():
+            for i in tv_crit.get_children():
+                tv_crit.delete(i)
+            for k, c in enumerate(criteria):
+                tv_crit.insert("", "end", iid=str(k), values=("%s   [%s]   %s" % (c["metric"], IA.UNITS.get(c["metric"], ""), IA.LABELS.get(c["metric"], "")),
+                                                              "" if c.get("min") is None else "%g" % c["min"], "" if c.get("max") is None else "%g" % c["max"]))
+        cr = ttk.Frame(cf); cr.pack(side="left", fill="y", padx=(8, 0))
+        ttk.Label(cr, text="Metric").grid(row=0, column=0, sticky="w")
+        v_cmetric = tk.StringVar(value=IA.CATALOG[0][0])
+        cmb_metric = ttk.Combobox(cr, textvariable=v_cmetric, state="readonly", width=34, values=[k for k, _, _ in IA.CATALOG]); cmb_metric.grid(row=0, column=1, columnspan=4, sticky="w")
+        lbl_cunit = ttk.Label(cr, text="", foreground=MUTED); lbl_cunit.grid(row=1, column=1, columnspan=4, sticky="w")
+        def crit_info(*a):
+            lbl_cunit.configure(text="%s   [%s]" % (IA.LABELS.get(v_cmetric.get(), ""), IA.UNITS.get(v_cmetric.get(), "")))
+        cmb_metric.bind("<<ComboboxSelected>>", crit_info); crit_info()
+        ttk.Label(cr, text="min").grid(row=2, column=0, sticky="w", pady=(4, 0)); v_cmin = tk.StringVar(); ttk.Entry(cr, textvariable=v_cmin, width=8).grid(row=2, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(cr, text="max").grid(row=2, column=2, sticky="w", padx=(8, 2), pady=(4, 0)); v_cmax = tk.StringVar(); ttk.Entry(cr, textvariable=v_cmax, width=8).grid(row=2, column=3, sticky="w", pady=(4, 0))
+        def num(v):
+            s_ = v.get().strip()
+            return float(s_) if s_ else None
+        def add_crit():
+            try:
+                lo, hi = num(v_cmin), num(v_cmax)
+            except ValueError:
+                self._error("Criterion", "min and max must be numbers (or empty)"); return
+            if lo is None and hi is None:
+                self._error("Criterion", "give a min, a max or both"); return
+            criteria.append({"metric": v_cmetric.get(), "min": lo, "max": hi}); redraw_crit()
+        def remove_crit():
+            sel = tv_crit.selection()
+            if sel:
+                del criteria[int(sel[0])]; redraw_crit()
+        ttk.Button(cr, text="Add criterion", width=14, command=add_crit).grid(row=2, column=4, padx=(10, 2), pady=(4, 0))
+        ttk.Button(cr, text="Remove criterion", width=16, command=remove_crit).grid(row=2, column=5, pady=(4, 0))
+        redraw_crit()
         # ---- body: palette | arrows | step lists
         body = ttk.Frame(w, padding=8); body.pack(fill="both", expand=True)
         pal = ttk.LabelFrame(body, text="Available: actions, dwell, saved moves", padding=6); pal.pack(side="left", fill="y")
@@ -789,6 +892,7 @@ class TestPagesMixin:
         def save():
             t.name, t.type, t.description, t.steps = v_name.get(), v_type.get(), txt_desc.get("1.0", "end").strip(), steps
             t.dut = Dut(name=v_dut.get().strip(), part_number=v_pn.get().strip(), require_serial=bool(v_sn.get()))
+            t.criteria = [dict(c) for c in criteria]
             if not t.description:                                               # a default description, editable later: what the test does in one line
                 kinds = [st.op for st in steps]
                 t.description = "%s: %d step%s (%s)%s." % (t.name or t.test_id, len(steps), "" if len(steps) == 1 else "s", ", ".join(dict.fromkeys(kinds)),
@@ -1156,31 +1260,93 @@ class TestPagesMixin:
                             page._mark("zero", {"before": info["before"], "after": info["after"], "by": "test step"})
                         finally:
                             page.cur = keep
-                    panel = getattr(self, "mon_imu_panel", None)
-                    if panel is not None and panel.track is not None and panel.imu is imu:
-                        panel._new_track(keep=bool(panel.var_keep.get()))  # the track so far kept or dropped, as the box says
-                        panel.track.reset()                                # the Analyze track: velocity, position and the g-force statistics from the origin
+                    for panel in self._imu_panels():                       # every IMU view open (the Analyze page's, the Monitor window's)
+                        if panel.track is not None and panel.imu is imu:
+                            panel._new_track(keep=bool(panel.var_keep.get()))  # the track so far kept or dropped, as the box says
+                            panel.track.reset()                            # the Analyze track: velocity, position and the g-force statistics from the origin
                 except Exception as e:
                     self.log("imu_zero: bookkeeping: %s" % e)
             self.ui_call(put)
         return ok, detail
 
+    def _metrics_from_test(self, eng):
+        """The analysis at the end of a test, for its pass / fail criteria (imu_analysis): the IMU recorded in an open IMU view, over
+        the window from the last imu_track_clear / imu_zero step that passed (else the test's start) to the end; the step response of
+        the IMU's attitude over every move step whose move is a step. {} when no IMU was recorded."""
+        from . import imu_analysis as IA
+        panels = [p for p in self._imu_panels() if p.track is not None]
+        if not panels or not eng.results:
+            return {}
+        hist = panels[0].track.hist
+        cap = list(getattr(self, "_imu_capture", []) or [])
+        if cap:
+            class _Cap:                                                            # the run's own samples, with the history's rows() interface
+                def rows(self_, t_from=None, t_to=None, names=None):
+                    sel = [s for s in cap if (t_from is None or s["t"] >= t_from) and (t_to is None or s["t"] <= t_to)]
+                    keys = names or [k for k in (sel[0] if sel else cap[0]) if k not in ("t",)]
+                    return [s["t"] for s in sel], {k: [s.get(k, float("nan")) for s in sel] for k in keys}
+            hist = _Cap()
+        starts = [r.t_start for r in eng.results if r.t_start]
+        t_from = min(starts) if starts else None
+        for r in eng.results:
+            if r.status == "pass" and r.label.startswith(("imu_track_clear", "imu_zero")) and r.t_end:
+                t_from = r.t_end                                                  # the statistics start over there, as the Analyze window's do
+        t, cols = hist.rows(t_from, None)
+        metrics = IA.imu_metrics(t, cols)
+        responses = []
+        for r in eng.results:
+            if r.index >= len(eng.test.steps):
+                continue
+            s = eng.test.steps[r.index]
+            mv = eng.moves.get(s.move_id) if s.op in ("move", "coupled_move") else None
+            if mv is None or getattr(mv, "kind", "") != "step" or not r.t_start or not r.t_end:
+                continue
+            ts, cs = hist.rows(r.t_start - 0.3, r.t_end)
+            idx = [i for i, ti in enumerate(ts) if ti >= r.t_start]
+            if len(idx) < 6:
+                continue
+            ch = IA.pick_attitude_channel(cs, idx)
+            resp = IA.step_response(ts, cs.get(ch, []), r.t_start)
+            if resp:
+                resp["channel"] = ch; resp["step"] = r.index + 1; responses.append(resp)
+        if responses:
+            metrics.update(IA.step_metrics(responses))
+            metrics["step.responses"] = responses                                  # kept for the report (not a criterion)
+        return metrics
+
+    def _imu_panels(self):
+        """Every IMU view that is up: the Analyze page's (developer mode) and the Monitor window's IMU window (user mode)."""
+        out = []
+        p = getattr(self, "mon_imu_panel", None)
+        if p is not None:
+            out.append(p)
+        mw = getattr(self, "monitor_window", None)
+        iw = getattr(mw, "imu_window", None) if mw is not None else None
+        if iw is not None:
+            try:
+                if iw.winfo_exists():
+                    out.extend(k for k in iw.winfo_children() if hasattr(k, "clear_tracks"))
+            except Exception:
+                pass
+        return out
+
     def _imu_track_clear_from_test(self, node, params):
-        """The `imu_track_clear` test step, run from the engine thread: the Analyze window's IMU tracks are cleared (the kept ones too)
-        and its velocity / position and g-force statistics start over. Nothing to do when no IMU is being recorded."""
-        panel = getattr(self, "mon_imu_panel", None)
-        if panel is None or panel.track is None:
-            return True, "no IMU is being recorded in the Analyze window: nothing to clear"
+        """The `imu_track_clear` test step, run from the engine thread: every IMU view's tracks are cleared (the kept ones too) and
+        its velocity / position and g-force statistics start over. Nothing to do when no IMU is being recorded."""
+        panels = [p for p in self._imu_panels() if p.track is not None]
+        if not panels:
+            return True, "no IMU is being recorded (open Analyze > IMU, or Monitor > IMU ... in the Test window): nothing to clear"
         done = threading.Event()
         def put():
             try:
-                panel.clear_tracks(reset=True)
+                for panel in panels:
+                    panel.clear_tracks(reset=True)
             finally:
                 done.set()
         self.ui_call(put)
         if not done.wait(5.0):
             return False, "the Analyze window did not answer"
-        return True, "IMU tracks cleared; velocity, position and g-force statistics start over (%s)" % panel.v_imu.get()
+        return True, "IMU tracks cleared; velocity, position and g-force statistics start over (%s)" % ", ".join(p.v_imu.get() for p in panels)
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked

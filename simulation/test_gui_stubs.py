@@ -2022,13 +2022,41 @@ def test_the_imu_orientation_is_remembered_per_sensor():
             assert os.path.exists(GSn.records_path()) and json.load(open(GSn.records_path()))["serial:100426"]["mount"] == [180, 0, 90]
             page._run(page._do_read, "Read from IMU"); assert _drain(app, 6.0, lambda: not page._busy)
             assert page.v_yaw.get() == "90" and page.v_roll.get() == "180"                                  # a read does not throw it away (the IMU holds No rotation)
-            assert "remembered for this IMU" in page.lbl_mount_stored.opts["text"]
+            assert "remembered" in page.lbl_mount_stored.opts["text"]
             page.cur.imu_pose = [10.0, -20.0, 30.0]; page._start_zero(); assert _drain(app, 15.0, lambda: page._cal is None and not page._busy)   # a zero: the frame is no quarter turn
             assert page.v_yaw.get() == "90" and page.v_roll.get() == "180" and page._stored == (180, 0, 90)
             # a fresh page (a new session) reads the records: the drop-downs come back
             page2 = GSn.SensorsPage(W(), app)                                                               # its own refresh runs at construction (--sim)
             assert _drain(app, 6.0, lambda: not page2._busy and page2.cur is not None and page2.v_yaw.get() == "90")
             assert page2.v_roll.get() == "180" and page2.v_mount.get() == "ROTATION_ROLL_180_YAW_90"
+            # 0.8.75: the system configuration carries it too - Save System Config on the page, as on the Motors page; the file's entry wins on load
+            assert app.syscfg.imus["serial:100426"]["mount"] == [180, 0, 90] and app.syscfg.dirty
+            assert app.btn_save_cfg_sensors.opts.get("state") == "disabled" or "disabled" in getattr(app.btn_save_cfg_sensors, "states", [])   # no motors: nothing to save
+            page2._save_syscfg(); assert "no motors selected" in app.lbl_cfg_saved_sensors.opts["text"]
+            app.syscfg.path = os.path.join(G.SYSCFG_DIR, "zz_imu_test_bench.json")
+            from src.master import AxonMaster, SimBackend
+            mm = AxonMaster(SimBackend(linear=False)); mm.open_and_scan(); mm.select(0); assert mm.start()
+            try:
+                time.sleep(0.3)
+                from src import syscfg as SC
+                app.syscfg = SC.SystemConfig.from_discovery([("rotary", "RB430")]); app.syscfg.path = os.path.join(G.SYSCFG_DIR, "zz_imu_test_bench.json")
+                app.motors = [{"master": mm, "cfg": app.syscfg.motors[0], "node": 1, "bus": {"ifname": "sim"}, "frame": W(), "label": "M1"}]; app.master_ = mm
+                page2.v_pitch.set("90"); page2._mount_chosen()                                             # chosen with motors about: the configuration is dirty
+                assert app.syscfg.imus["serial:100426"]["mount"] == [180, 90, 90] and app.syscfg.dirty
+                page2._save_syscfg(); assert os.path.exists(app.syscfg.path)
+                assert json.load(open(app.syscfg.path))["imus"]["serial:100426"]["mount"] == [180, 90, 90]
+                assert app.lbl_cfg_saved_sensors.opts["text"].startswith("saved ") and not app.syscfg.dirty
+                # the file's entry wins over the per-IMU record on load
+                page2.v_pitch.set("0"); page2._mount_chosen(); assert page2.records["serial:100426"]["mount"] == [180, 0, 90]
+                page2.cur = page.cur
+                app.page_widgets[CP.PAGE["sensors"]] = page2
+                assert app._try_load_syscfg(app.syscfg.path, quiet=True) and page2.v_pitch.get() == "90" and page2._remembered_mount() == (180, 90, 90)
+            finally:
+                mm.stop()
+                try:
+                    os.remove(app.syscfg.path)
+                except OSError:
+                    pass
         finally:
             try:
                 app.estop()
@@ -2036,6 +2064,102 @@ def test_the_imu_orientation_is_remembered_per_sensor():
                 pass
     finally:
         M.settings_path = old; GSn.records_path = old_rec
+
+
+def test_criteria_in_the_editor_and_the_analysis_callback():
+    """0.8.76: the test editor's Pass / fail criteria panel adds and removes criteria and saves them; the GUI's analysis callback reads
+    the recorded IMU over the window after the last clear and the step response over the step moves."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    from src import gui_sensors as GSn, imu_analysis as IA
+    old_rec = GSn.records_path; GSn.records_path = lambda: os.path.join(tmp, "imu_calibrations.json")
+    from src import testplan as TP
+    old_tests = TP.tests_dir; TP.tests_dir = lambda: tmp
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        try:
+            from src.testplan import Test, Step
+            from src.motion import Move
+            app.moves = {"mS_T01": Move("mS_T01", "step 10", kind="step", amplitude=10.0, timeout_s=3, tolerance=0.3)}
+            t = Test("tS_T01", "step test", steps=[Step("imu_zero", 1, params={"imu": "sim"}), Step("move", 1, move_id="mS_T01"), Step("move", 1, move_id="mS_T01")],
+                     criteria=[{"metric": "step.overshoot_pct.max", "max": 30.0}])
+            app.tests = {t.test_id: t}
+            app._test_editor(t)
+            ed = [k for k in app.kids if any(c[0] == "title" and c[1] and str(c[1][0]).startswith("Test editor") for c in k.calls)][-1]
+            tv = _find_kind(ed, "crit")                                                                   # the criteria tree: one row from the file
+            assert tv is not None and len(tv.get_children()) == 1 and "step.overshoot_pct.max" in tv.items["0"]["values"][0] and tv.items["0"]["values"][2] == "30"
+            btn_add = _find(ed, "Add criterion"); btn_rm = _find(ed, "Remove criterion"); assert btn_add is not None and btn_rm is not None
+            cmb = next(k for k in _walk(ed) if "imu.g.x.max" in (k.opts.get("values") or ()))
+            cmb.opts["textvariable"].set("imu.gl.vec.max")
+            mins = [k for k in _walk(ed) if k.opts.get("width") == 8 and "textvariable" in k.opts]
+            mins[0].opts["textvariable"].set("1.0"); btn_add.opts["command"]()
+            assert len(tv.get_children()) == 2 and tv.items["1"]["values"][1] == "1" and tv.items["1"]["values"][2] == ""
+            tv.selection_set("0"); btn_rm.opts["command"](); assert len(tv.get_children()) == 1 and "imu.gl.vec.max" in tv.items["0"]["values"][0], (tv.items, tv.sel)
+            _find(ed, "Save test").opts["command"]()
+            back = Test.load(os.path.join(tmp, "tS_T01.json")); assert back.criteria == [{"metric": "imu.gl.vec.max", "min": 1.0, "max": None}]
+            # the analysis callback over a recorded simulated IMU: a step of the sim's pitch during a "move" of a step move
+            page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
+            assert _drain(app, 6.0, lambda: not page._busy and page.cur is not None and page.cur.kind == "vn100_sim")
+            sim = page.cur
+            app.var_mon_view.set("imu"); app._mon_view_changed(); panel = app.mon_imu_panel
+            assert _drain(app, 3.0, lambda: panel.track is not None and panel.track.samples > 10)
+            class R:
+                def __init__(self, i, label, status, t0, t1): self.index, self.label, self.status, self.t_start, self.t_end, self.detail = i, label, status, t0, t1, ""
+            class E:
+                pass
+            eng = E(); eng.test = t; eng.moves = {"mS_T01": Move("mS_T01", "step 10", kind="step", amplitude=10.0, timeout_s=3, tolerance=0.3)}   # (the save reloaded app.moves from disk)
+            t_a = time.monotonic(); time.sleep(0.4); t_b = time.monotonic()
+            sim.imu_pose = [0.0, 10.0, 0.0]; time.sleep(1.0); t_c = time.monotonic()
+            sim.imu_pose = [0.0, 0.0, 0.0]; time.sleep(0.4); t_d = time.monotonic()
+            sim.imu_pose = [0.0, 10.0, 0.0]; time.sleep(1.0); t_e = time.monotonic()
+            eng.results = [R(0, "imu_zero: reset the IMU to the origin (sim, node 1)", "pass", t_a, t_a + 0.2), R(1, "move mS_T01 (node 1)", "pass", t_b, t_c), R(2, "move mS_T01 (node 1)", "pass", t_d, t_e)]
+            m = app._metrics_from_test(eng)
+            assert abs(m["imu.att.pitch.max"] - 10.0) < 0.5 and m["imu.att.pitch.min"] < 1.0 and m["imu.g.vec.max"] > 0.9                   # the window after the zero step
+            assert m["step.count"] == 2 and abs(m["step.final_deg.mean"] - 10.0) < 0.5 and m["step.overshoot_pct.max"] < 5.0 and m["step.responses"][0]["channel"] == "att_pitch"
+            assert m["step.settle_s.max"] < 0.3                                                             # the simulated sensor settles at once
+            rows = IA.evaluate([{"metric": "step.overshoot_pct.max", "max": 30.0}, {"metric": "imu.gl.vec.max", "min": 1.0}], m)
+            assert rows[0]["ok"] and not rows[1]["ok"]                                                      # no overshoot; no 1 g shake on a still bench
+            # 0.8.77: the run's IMU log - every sample while the test runs, written as imu_data/<stem>.ulg and .csv when it ends
+            old_dd = G.AxonGui._data_dir; G.AxonGui._data_dir = staticmethod(lambda sub: os.path.join(tmp, sub))
+            try:
+                app._imu_capture_start(); assert app._imu_capture_tracks == [panel.track] and app._imu_tap in panel.track.taps
+                assert _drain(app, 1.5, lambda: len(app._imu_capture) > 50)
+                eng.csv_path = os.path.join(tmp, "20261120_080000-tS_T01-step test.csv"); eng.outcome = "PASS"
+                app._imu_capture_stop(); assert app._imu_tap not in panel.track.taps
+                n_cap = len(app._imu_capture); app._imu_log_write(eng)
+                ulg = os.path.join(tmp, "imu_data", "20261120_080000-tS_T01-step test.ulg")
+                assert _drain(app, 5.0, lambda: os.path.exists(ulg) and any("IMU log of the run" in l for l in _log_lines(app)))
+                from src import ulog as UL
+                d = UL.read_ulog(ulg)
+                assert d["info"]["test_id"] == "tS_T01" and d["info"]["imu"] == panel.v_imu.get() and len(d["topics"]["axondrive_imu"]) == n_cap
+                assert abs(d["topics"]["axondrive_imu"][-1]["att_pitch"] - 10.0) < 0.5 and len(d["lines"]) == 6                       # three steps: start and end lines
+                assert os.path.exists(ulg[:-4] + ".csv")
+                m2 = app._metrics_from_test(eng); assert m2["imu.samples"] <= n_cap                                                  # the analysis reads the capture
+            finally:
+                G.AxonGui._data_dir = old_dd
+            panel.close(); assert app._metrics_from_test(eng) == {}                                         # no IMU recorded: nothing to judge on
+        finally:
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old; GSn.records_path = old_rec; TP.tests_dir = old_tests
+
+
+def _walk(widget):
+    yield widget
+    for k in widget.kids:
+        yield from _walk(k)
+
+
+def _find_kind(widget, what):
+    """The criteria Treeview: the one whose columns are metric / min / max."""
+    for k in _walk(widget):
+        if isinstance(k, TK.ttk.Treeview) and tuple(k.opts.get("columns", ())) == ("metric", "min", "max"):
+            return k
+    return None
 
 
 if __name__ == "__main__":
