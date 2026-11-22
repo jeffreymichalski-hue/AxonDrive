@@ -41,6 +41,7 @@ def catalog() -> List[Tuple[str, str, str]]:
     for key, label, unit in STEP_METRICS:
         for st in STATS3:
             out.append(("step.%s.%s" % (key, st), "Step response: %s, %s over the step moves" % (label, st), unit))
+    out.append(("step.count", "Step moves analyzed (how many step responses were measured)", "")); out.append(("imu.samples", "IMU samples analyzed", ""))
     return out
 
 

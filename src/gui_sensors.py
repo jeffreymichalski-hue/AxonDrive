@@ -206,6 +206,8 @@ class SensorsPage(ttk.Frame):
         self.btn_ser_off = ttk.Button(ser, text="Disconnect", command=self._serial_disconnect); self.btn_ser_off.pack(side="left", padx=4)
         ttk.Button(ser, text="Set rate", command=lambda: self._run(self._do_stream, "Set rate")).pack(side="left")
         self.lbl_busy = ttk.Label(ser, text="", foreground=WARN); self.lbl_busy.pack(side="left", padx=(12, 0))
+        self.btn_monitor = ttk.Button(ser, text="Monitor this IMU", style="BigSel.TButton", command=self._open_monitor)     # the Monitor on this IMU (0.8.79)
+        self.btn_monitor.pack(side="right")
         self.serial_imus = []
         self._auto_tried = False
         # one tab per IMU, as the Move page has one per motor: the tab names the IMU and its interface; the line under it is its status
@@ -539,6 +541,15 @@ class SensorsPage(ttk.Frame):
     @staticmethod
     def _imu_name(imu):
         return {"vn100": "VectorNav VN100", "vn100_serial": "VectorNav VN-100", "vn100_sim": "Simulated VN100", "spi_imu": "SPI IMU"}.get(getattr(imu, "kind", ""), "IMU")
+
+    def _open_monitor(self):
+        """Monitor this IMU: the Monitor (the page in developer mode, the window in user mode) showing the IMU of the tab, recording it."""
+        if self.cur is None:
+            self.lbl_status.configure(text="no IMU on this page to monitor", foreground=WARN); return
+        try:
+            self.app.open_monitor_for(self.cur)
+        except Exception as e:
+            self.app.log("sensors: Monitor: %s" % e)
 
     def _rescan(self):
         """The Rescan button: the boards, and the USB ports again (the automatic scan runs once, when the page is first shown)."""

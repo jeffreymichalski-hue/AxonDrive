@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.77.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.79.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -282,6 +282,7 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | `dut` | What is under test (see 4.2a); optional |
 | `steps` | Ordered list of step objects |
 | `criteria` | Pass / fail criteria judged on the IMU analysis when the test ends (see 4.5); optional |
+| `monitor` | The Monitor selection the test applies when it runs (see 4.6); optional |
 
 ### 4.2a DUT block
 
@@ -324,8 +325,8 @@ rather than a tracked unit leave `require_serial` false.
 | `hold` | Locks the joint at its current position. | `kp`, `kd` (default: last used, or 150 / 1.25) |
 | `halt` | Stops any running generator and holds. | — |
 | `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
-| `imu_zero` | Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Analyze window's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
-| `imu_track_clear` | Clears the Analyze window's IMU tracks (the kept ones too) and starts its velocity / position and g-force statistics over; the IMU's own zero is not touched. A lane step: it runs where it is put - after the home, before the moves under test (in a parallel test put it after the sync that follows both homes). Passes with nothing to do when no IMU is being recorded. | — |
+| `imu_zero` | Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Monitor's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
+| `imu_track_clear` | Clears the Monitor's IMU tracks (the kept ones too) and starts its velocity / position and g-force statistics over; the IMU's own zero is not touched. A lane step: it runs where it is put - after the home, before the moves under test (in a parallel test put it after the sync that follows both homes). Passes with nothing to do when no IMU is being recorded. | — |
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
 Steps run against whichever master is current: a test that starts with `connect` and `select` is
@@ -335,7 +336,7 @@ selects the motors; **Disconnect** stops a running test). For User mode write se
 ### 4.5 Pass / fail criteria on the analysis
 
 A test can carry `criteria`: a list of `{"metric": name, "min": number or null, "max": number or null}`. When the test ends (not when it
-is aborted), AxonDrive analyzes the IMU recorded in the open IMU view (Analyze > IMU, or Monitor > IMU ... in the Test window) over the
+is aborted), AxonDrive analyzes the IMU the Monitor is recording (its tab picked on the Monitor, or named in the test's `monitor` selection) over the
 window from the last `imu_track_clear` / `imu_zero` step that passed to the end, and the step response of the IMU's attitude over every
 `move` / `coupled_move` whose move is a `step`. Each criterion becomes a result row after the steps - `criterion: <label>`, pass or
 fail, with the value and the bound in its detail - and a failing criterion fails the test. A criterion whose metric could not be
@@ -357,6 +358,7 @@ The metrics (`src/imu_analysis.py`, `catalog()`):
 | `step.settle_s.{...}` | settling time: the last time the attitude leaves a +-2 % band around its final value | s |
 | `step.sse_deg.{...}` | the peak-to-peak of the last 0.3 s (how quiet it is at the end) | deg |
 | `step.peak_deg.{...}`, `step.final_deg.{...}` | the peak and the final value of the attitude | deg |
+| `step.count`, `imu.samples` | how many step responses / IMU samples were measured (a test can require them) | - |
 
 The `step.*` figures are taken over every step move of the test - max is the worst repeat, min the best, mean the average - so a test with
 three or six repeated steps is judged on all of them. The attitude channel is the one that swings most during the move (pitch for the
@@ -365,6 +367,23 @@ RCM fixture's rotary). A step move for this analysis should hold its target for 
 (rotary) and `tS_L001` (coupled linears) run three +5 / -5 pairs after `imu_zero`, home and `imu_track_clear`, with criteria on the
 overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
 linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar).
+
+### 4.6 The Monitor selection of a test
+
+A test can carry `monitor`: the Monitor's selection as the editor's **Monitor while the test runs** panel takes it from the Monitor
+(**Take the Monitor's selection**; **None** drops it). When the test is run, every Monitor open shows that source and those signals
+in place of the system configuration's selection, and the IMU it names is recorded even with no Monitor open - the run's IMU log
+and criteria then have their recording. The object is what the Monitor's **Save Config** writes into the system configuration:
+
+```json
+"monitor": {"source": "imu:serial:100426", "group": "G force", "signals": ["g_x", "g_y", "g_z", "g_vec"], "window_s": 10.0,
+            "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true}
+```
+
+`source` is `motor:<motor id>` (the id in the system configuration, `R1`, `L2` ...), `all` (every motor overlaid) or `imu:<key>`
+(`serial:<serial number>` for a VN-100 and the simulated IMU, `host:<node>` for a board IMU without one); `group` is the group button
+(`""` for All); `signals` are the history keys (a motor's PDO field names, an IMU's channel names: `att_pitch`, `rate_x`, `g_vec`,
+`pos_x` ...). The last four are an IMU's. A source that is not connected when the test starts is shown when it appears.
 
 ### 4.3 Test types
 
@@ -531,7 +550,7 @@ of the same content beside it (the text shown in the Results dialog).
 }
 ```
 
-When an IMU view is recording during the run (Analyze > IMU, or Monitor > IMU ... in the Test window), the run's IMU samples are written as `imu_data/<same stem>.ulg` (ULog: QGroundControl, Flight Review, PlotJuggler, pyulog; topics vehicle_attitude, vehicle_angular_velocity, sensor_combined, vehicle_local_position and axondrive_imu with every recorder channel; the steps as logged lines) and `.csv` beside it. `outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`. A test with `criteria` has one result row per criterion after the steps (`criterion: ...`) and `criteria` / `metrics` objects beside `steps`; a failing criterion makes the outcome `FAIL`.
+When an IMU is being recorded during the run (its tab picked on the Monitor, or named in the test's `monitor` selection), the run's IMU samples are written as `imu_data/<same stem>.ulg` (ULog: QGroundControl, Flight Review, PlotJuggler, pyulog; topics vehicle_attitude, vehicle_angular_velocity, sensor_combined, vehicle_local_position and axondrive_imu with every recorder channel; the steps as logged lines) and `.csv` beside it. `outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`. A test with `criteria` has one result row per criterion after the steps (`criterion: ...`) and `criteria` / `metrics` objects beside `steps`; a failing criterion makes the outcome `FAIL`.
 Step `status` is one of `pass`, `fail`, `skipped`, `aborted`. Details for moves report positions in
 radians (the master's unit); the degree equivalent is radians × 57.3.
 

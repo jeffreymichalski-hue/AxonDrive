@@ -109,3 +109,74 @@ def test_the_engine_judges_the_criteria_at_the_end():
             os.remove(p)
         except OSError:
             pass
+
+
+def test_a_step_test_in_the_simulator_is_judged_on_the_imu():
+    """End to end without Tk: the simulated rotary runs +5 / -5 deg steps (held 3 s, continuous), its board IMU pitches with the motor
+    (imu_follow_motor, as the Test page sets it for a run), an ImuTrack records it, the engine's analysis callback computes the step
+    response over the repeats and judges the criteria, and the run's ULog is written."""
+    import tempfile
+    from src.master import AxonMaster, SimBackend
+    from src.motion import Move
+    from src.runner import MotionRunner
+    from src import imu_track as IT, ulog as UL
+    logs = []; state = {"m": None}
+    def make():
+        state["m"] = AxonMaster(SimBackend(linear=False), log=logs.append); return state["m"]
+    runner = MotionRunner(lambda: state["m"], make, logs.append)
+    moves = {m.move_id: m for m in (Move("mF", "find center", kind="find_center", speed=20.0, timeout_s=60),
+                                    Move("mS+", "step +5", kind="step", amplitude=5.0, completion="continuous", timeout_s=2.5, tolerance=1.0, kp=600.0, kd=20.0),
+                                    Move("mS-", "step -5", kind="step", amplitude=-5.0, completion="continuous", timeout_s=2.5, tolerance=1.0, kp=600.0, kd=20.0))}
+    t = Test("t908", "sim step", steps=[Step("connect"), Step("select", 1), Step("enable"), Step("move", move_id="mF"), Step("imu_track_clear", 1),
+                                        Step("move", move_id="mS+"), Step("dwell", duration_s=0.5), Step("move", move_id="mS-"), Step("dwell", duration_s=0.5),
+                                        Step("move", move_id="mS+"), Step("move", move_id="mS-"), Step("hold"), Step("disable")],
+             criteria=[{"metric": "step.overshoot_pct.max", "max": 60.0}, {"metric": "step.final_deg.mean", "min": -6.0, "max": 6.0}, {"metric": "step.count", "min": 4}])
+    cap = []; track = {"tr": None}
+    def clear(node, params):
+        if track["tr"] is not None:
+            track["tr"].reset()
+        return True, "cleared"
+    def metrics(eng):
+        tr = track["tr"]
+        if tr is None:
+            return {}
+        t_, cols = tr.hist.rows(None, None); m = IA.imu_metrics(t_, cols); resp = []
+        for r in eng.results:
+            s = eng.test.steps[r.index] if r.index < len(eng.test.steps) else None
+            mv = eng.moves.get(s.move_id) if s is not None and s.op == "move" else None
+            if mv is None or mv.kind != "step" or not r.t_start or not r.t_end:
+                continue
+            ts, cs = tr.hist.rows(r.t_start - 0.3, r.t_end); idx = [i for i, ti in enumerate(ts) if ti >= r.t_start]
+            if len(idx) >= 6:
+                ch = IA.pick_attitude_channel(cs, idx); rr = IA.step_response(ts, cs[ch], r.t_start)
+                if rr:
+                    rr["channel"] = ch; resp.append(rr)
+        m.update(IA.step_metrics(resp)); m["step.responses"] = resp
+        return m
+    eng = TestEngine(lambda: state["m"], runner, logs.append, imu_track_clear=clear, metrics=metrics)
+    assert eng.start(t, moves)
+    # the IMU: the board's, recorded once the master is up; the body pitches with the rotary from where it stood at the start
+    t0 = time.time()
+    while state["m"] is None or not state["m"].running:
+        time.sleep(0.05); assert time.time() - t0 < 20
+    time.sleep(0.3)
+    b = state["m"].b; b.imu_follow_base = b.pos; b.imu_follow_motor = True
+    imu = S.find_imus([{"master": state["m"], "cfg": None, "node": 1}])[0]
+    tr = IT.ImuTrack(imu, rate_hz=200.0); tr.set_mode("free"); tr.taps.append(lambda v: cap.append(dict(v))); tr.start(); track["tr"] = tr
+    try:
+        while eng.running and time.time() - t0 < 120:
+            time.sleep(0.1)
+    finally:
+        tr.stop(); b.imu_follow_motor = False; state["m"].stop()
+    rows = [(r.label, r.status, r.detail) for r in eng.results]
+    assert eng.outcome == "PASS", rows
+    m = eng.metrics; resp = m["step.responses"]
+    assert m["step.count"] == 4 and len({r["channel"] for r in resp}) == 1, [(r["channel"], r.get("change_deg")) for r in resp]   # one channel: roll here (the board's IMU is mounted turned 90, nothing stored)
+    assert all(abs(abs(r["change_deg"]) - 5.0) < 1.0 for r in resp), [r["change_deg"] for r in resp]          # each step moved the IMU by 5 deg
+    assert 0.0 <= m["step.overshoot_pct.max"] < 60.0 and m["step.rise_s.max"] < 1.5 and m["step.settle_s.max"] < 2.5, m
+    crit = [r for r in eng.results if r.label.startswith("criterion")]; assert len(crit) == 3 and all(r.status == "pass" for r in crit), rows
+    # the ULog of the run, as the Test page writes it
+    tmp = tempfile.mkdtemp(); path = os.path.join(tmp, "imu_data", "run.ulg")
+    n = UL.write_imu_log(path, cap, cap[0]["t"], time.time(), info={"test_id": "t908"}, steps=[(r.label, r.status, r.t_start, r.t_end) for r in eng.results])
+    d = UL.read_ulog(path); assert n == len(cap) > 500 and len(d["topics"]["axondrive_imu"]) == n and any("step pass: move mS+" in l[2] for l in d["lines"])
+    ch = resp[0]["channel"]; sw = [r[ch] for r in d["topics"]["axondrive_imu"]]; assert max(sw) - min(sw) > 4.0     # the steps are in the log

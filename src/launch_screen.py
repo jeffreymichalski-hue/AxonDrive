@@ -19,8 +19,8 @@ from . import launcher as L
 from . import theme as T
 from . import winframe as W
 
-COMING_SOON = ("work",)
-TITLES = {"configure": "Configure", "test": "Test", "analyze": "Analyze"}
+COMING_SOON = ("work", "analyze")
+TITLES = {"configure": "Configure", "test": "Test", "monitor": "Monitor"}
 POLL_MS = 250
 GRIP, CORNER, TITLE_H = 5, 14, 32
 MIN_W, MIN_H = 960, 680
@@ -213,7 +213,7 @@ class LaunchOverlay:
         self.menu_open = False
         self.window.set_title(TITLES.get(page, "AxonDrive"))
         if page in TITLES:
-            self.app.set_banner_title(TITLES[page])              # the banner inside the window names it: AxonDrive Configure / Test / Analyze
+            self.app.set_banner_title(TITLES[page])              # the banner inside the window names it: AxonDrive Configure / Test / Monitor
         self.window.refit()
         self._redraw()
         self.window.body.focus_set()
@@ -280,7 +280,7 @@ class LaunchOverlay:
                 lbl.bind("<Leave>", lambda e, lbl=lbl: lbl.configure(bg=T.TITLE_BG))
                 self._min_labels[which] = lbl
             try:
-                icon = ImageTk.PhotoImage(L._icon(kinds[which] if kinds[which] in ("configure", "test", "analyze", "help", "settings", "work") else "work", 22, (255, 255, 255, 255), 8))
+                icon = ImageTk.PhotoImage(L._icon(kinds[which] if kinds[which] in ("configure", "test", "monitor", "analyze", "help", "settings", "work") else "work", 22, (255, 255, 255, 255), 8))
                 self._min_icons[which] = icon
                 lbl.configure(image=icon, text="  " + names[which])
             except Exception:
@@ -362,7 +362,7 @@ class LaunchOverlay:
 
     def mode_changed(self, mode):
         """The Mode button inside the application: the title and the top bar follow it."""
-        if self.window_open and self.page != "analyze":
+        if self.window_open and self.page != "monitor":
             self.page = "configure" if mode == "developer" else "test"
             self.window.set_title(TITLES[self.page])
             self.app.set_banner_title(TITLES[self.page])
@@ -379,7 +379,7 @@ class LaunchOverlay:
             self.app.open_settings()
         elif key == "help":
             self.app.open_help()
-        elif key == "analyze":
+        elif key == "monitor":
             self.app.open_monitor()
         elif key == "configure":
             self.app.open_app("developer", CP.PAGE["robots"])      # Configure opens on the Robots page: the robot first
@@ -460,7 +460,7 @@ class LaunchOverlay:
 
     def _draw_status(self):
         """The bottom-right panel: the bus state, cycle counts, position and the E-STOP. It is always shown, also while the Configure,
-        Test, Analyze or Help window is open (the windows keep clear of its strip)."""
+        Test, Monitor or Help window is open (the windows keep clear of its strip)."""
         if self._base is None:
             self.status_lbl.place_forget()
             return

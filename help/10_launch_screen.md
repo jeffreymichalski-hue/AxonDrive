@@ -32,7 +32,8 @@ The bar stays in view whichever page or window is showing.
 |---|---|
 | **Work** | the Apollo robots page - coming soon |
 | **Test** | opens the application in **user mode**: the Test and Monitor pages, for running tests |
-| **Analyze** | opens the application window on the **Monitor** page: the motors' signals plotted live |
+| **Monitor** | opens the application window on the **Monitor** page: the motors' and the IMUs' signals plotted live (one Monitor for every source since 0.8.79) |
+| **Analyze** | coming soon: the analysis of the signals, the joint movements and the gains |
 | **Configure** | opens the application in **developer mode**, on the **Robots** page (the robot first): the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
 | **Settings** | opens the **Settings** window: the default mode, the units and the color theme (how AxonDrive starts and looks on this computer; not robot parameters) |
 | **Close** | shuts AxonDrive down in order: every motor is brought to a stop and de-energized first |
@@ -48,7 +49,7 @@ The bottom right of the launch frame holds a small panel, in a strip of its own 
 
 ## 5. The application window
 
-Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Analyze, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
+Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Monitor, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
 
 Every window carries the banner (logo, "AxonDrive <window>", the running figure) at half the height it once had, so the page under it gets the room.
 
@@ -59,7 +60,7 @@ Every window carries the banner (logo, "AxonDrive <window>", the running figure)
 - **Move** the window by dragging its title bar.
 - **Resize** it by dragging any edge or corner. The window always stays inside the frame and never gets smaller than its minimum size.
 - The **square icon** in the title bar (or a double-click on the title bar) shrinks the window to three quarters of the frame, centered; click it again to fill the frame once more. When you resize the main window, a window that you have not moved follows it.
-- The **bar icon** (minimize) takes the window down to an icon at the bottom left of the frame, named for the window - Configure, Test, Analyze, Help or Settings; click the icon to bring the window back as it was. With nothing left open the menu shows.
+- The **bar icon** (minimize) takes the window down to an icon at the bottom left of the frame, named for the window - Configure, Test, Monitore, Help or Settings; click the icon to bring the window back as it was. With nothing left open the menu shows.
 - The **house icon** returns to the launch screen. The application keeps running behind it: an open bus stays open, a running test keeps running, and the connection banner stays live.
 - Pause the mouse over an icon and its name appears in the title bar.
 

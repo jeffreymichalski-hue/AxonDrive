@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 
 from . import launcher as L
 
-_REUSE = {"robots": "work", "home": "home", "test": "test", "monitor": "analyze", "parameters": "configure"}
+_REUSE = {"robots": "work", "home": "home", "test": "test", "monitor": "monitor", "parameters": "configure"}
 KINDS = ("overview", "robots", "ports", "select", "battery", "collision", "failsafes", "failure", "drive_modes", "joystick", "motors", "move", "joint", "radio",
          "home", "sensors", "parameters", "firmware", "test", "monitor")
 _cache = {}

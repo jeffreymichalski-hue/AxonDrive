@@ -114,6 +114,18 @@ PRESETS = {"Attitude": ("att_pitch", "att_roll", "att_yaw", "raw_pitch", "raw_ro
 STAT_AXES = (("x", "X"), ("y", "Y"), ("z", "Z"), ("vec", "Vector"))
 
 
+def thin(points, max_points=1500):
+    """Every n-th point of a path (the first and the last kept): the samples a canvas can draw without zigzags."""
+    n = len(points)
+    if n <= max_points:
+        return list(points)
+    step = max(1, n // max_points)
+    out = list(points[::step])
+    if out[-1] is not points[-1]:
+        out.append(points[-1])
+    return out
+
+
 def describe(name):
     return BY_NAME.get(name, {"name": name, "label": name, "unit": "", "group": "Other"})
 
@@ -479,9 +491,14 @@ class ImuTrack:
         return {"g": {ax: self.stats["g_" + ax].as_dict() for ax, _ in STAT_AXES}, "gl": {ax: self.stats["gl_" + ax].as_dict() for ax, _ in STAT_AXES}}
 
     def track(self, seconds):
-        """The position estimate over the last seconds: [(x, y, z), ...], at most a few hundred points."""
-        tr, ser = self.hist.window(["pos_x", "pos_y", "pos_z"], 0.0, seconds, max_points=600)
-        return [(x, y, z) for x, y, z in zip(ser["pos_x"], ser["pos_y"], ser["pos_z"]) if x == x and y == y and z == z]
+        """The position estimate over the last seconds: [(x, y, z), ...], every sample (thin() for drawing). The chart's min / max
+        decimation is not used here: min and max of x, y and z fall on different samples, and a path drawn through them zigzags
+        (the jagged tracks of 0.8.74-0.8.78)."""
+        newest = self.hist.newest_t()
+        if newest is None:
+            return []
+        _, cols = self.hist.rows(newest - seconds, None, ["pos_x", "pos_y", "pos_z"])
+        return [(x, y, z) for x, y, z in zip(cols["pos_x"], cols["pos_y"], cols["pos_z"]) if x == x and y == y and z == z]
 
     def track_since(self, t0=None):
         """The position estimate since time t0 (monotonic seconds; None: all that is kept), at most a few hundred points."""

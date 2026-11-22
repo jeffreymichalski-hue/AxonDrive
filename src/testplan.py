@@ -109,6 +109,7 @@ class Test:
     notes: str = ""               # kept for files written by 0.2.0
     version: str = ""             # the test's own version, set by its author ("1.2"); shown by AxonFleet beside the result
     criteria: List[Dict] = field(default_factory=list)   # pass / fail criteria on the analysis at the end: [{"metric", "min", "max"}] (imu_analysis.catalog)
+    monitor: Dict = field(default_factory=dict)          # the Monitor selection applied when the test runs (gui_monitor_panel.MonitorPanel.selection; 0.8.79)
 
     def __post_init__(self):
         if self.notes and not self.description:
@@ -135,6 +136,8 @@ class Test:
                  "dut": asdict(self.dut), "steps": [asdict(s) for s in self.steps]}
             if self.criteria:
                 d["criteria"] = [dict(c) for c in self.criteria]
+            if self.monitor:
+                d["monitor"] = dict(self.monitor)
             json.dump(d, fh, indent=2)
 
     @classmethod
@@ -145,7 +148,8 @@ class Test:
         return cls(test_id=d["test_id"], name=d.get("name", d["test_id"]), type=d.get("type", "sequential"),
                    description=d.get("description", d.get("notes", "")), version=str(d.get("version", "")), steps=[Step(**s) for s in d.get("steps", [])],
                    dut=Dut(name=dd.get("name", ""), part_number=dd.get("part_number", ""), require_serial=bool(dd.get("require_serial", False))),
-                   criteria=[dict(c) for c in (d.get("criteria") or []) if isinstance(c, dict) and c.get("metric")])
+                   criteria=[dict(c) for c in (d.get("criteria") or []) if isinstance(c, dict) and c.get("metric")],
+                   monitor=dict(d.get("monitor")) if isinstance(d.get("monitor"), dict) else {})
 
     @classmethod
     def load_all(cls) -> Dict[str, "Test"]:
@@ -366,13 +370,13 @@ class TestEngine:
             if self.abort.is_set():
                 self._release_nodes({x.node for x in t.steps}, "test stopped")
             self._judge_criteria(t)
-            self.running = False
             fails = [r for r in self.results if r.status == "fail"]
             aborted = any(r.status == "aborted" for r in self.results) or self.abort.is_set()
             self.outcome = "ABORTED" if aborted else ("FAIL" if fails else "PASS")
             self.duration_s = time.monotonic() - t0
             self.log("TEST %s %s in %.1f s" % (t.test_id, self.outcome, time.monotonic() - t0))
             self._write_result(t, t0)
+            self.running = False                                 # last: whoever sees the run end finds the outcome and the result file written (0.8.79)
 
     def _judge_criteria(self, t: Test):
         """The test's pass / fail criteria, judged on the analysis at the end of the run: each becomes a result row of its own after the

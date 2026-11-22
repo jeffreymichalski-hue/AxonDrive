@@ -192,6 +192,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.gens = {}             # id(master) -> (master, gen) for the other motors when "All motors" is on
         self.buses = []                 # one entry per opened NIC: {"ifname", "master", "slaves"}
         self.motors = []                # one entry per selected motor: {"node", "bus", "pos", "master", "layout", "frame"}
+        self.imu_recorders = {}         # IMU key -> gui_monitor_panel.ImuRecorder: the IMUs recorded for the Monitor and the tests (0.8.79)
+        self.monitor_window = None
         self.active_node = 1
         self.syscfg = SystemConfig()
         from . import params as _P
@@ -268,7 +270,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         style.configure("Big.TLabel", font=("TkDefaultFont", 13, "bold"))
 
         # banner first: the logo, "AxonDrive <window>" and the running figure (banner.py draws it from images/axondrive_banner*.png), scaled
-        # to the window width; the title is the window it is in: Configure, Test or Analyze (set_banner_title)
+        # to the window width; the title is the window it is in: Configure, Test or Monitor (set_banner_title)
         self.banner_src = None
         self.banner_img = None
         self.lbl_banner = None
@@ -413,7 +415,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._apply_banner(w)
 
     def set_banner_title(self, title):
-        """The banner names the window it is in (Configure, Test, Analyze): the launch frame calls this when it opens one."""
+        """The banner names the window it is in (Configure, Test, Monitor): the launch frame calls this when it opens one."""
         if title == self.banner_title:
             return
         self.banner_title = title
@@ -961,10 +963,56 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return self.monitor_window
 
     def open_monitor(self):
-        """Analyze in the launch menu: the Monitor page in the application window."""
+        """Monitor in the launch menu: the Monitor page in the application window."""
         if self.launch is not None:
-            self.launch.show_window("analyze")
+            self.launch.show_window("monitor")
         self.goto(CP.PAGE["monitor"])
+        if getattr(self, "mon_panel", None) is not None:
+            self.mon_panel.refresh()
+
+    def open_monitor_for(self, imu=None):
+        """The Sensors page's Monitor button: the Monitor showing this IMU - the page in developer mode, the window in user mode."""
+        if self.app_mode == "developer":
+            self.open_monitor(); panel = getattr(self, "mon_panel", None)
+        else:
+            panel = self.open_monitor_window().panel
+        if panel is not None and imu is not None:
+            panel.show_imu(imu)
+        return panel
+
+    def monitor_panels(self):
+        """Every Monitor up: the page's and the window's."""
+        out = [p for p in (getattr(self, "mon_panel", None),) if p is not None]
+        w = getattr(self, "monitor_window", None)
+        try:
+            if w is not None and w.winfo_exists() and getattr(w, "panel", None) is not None:
+                out.append(w.panel)
+        except Exception:
+            pass
+        return out
+
+    def apply_monitor_selection(self, d, why=""):
+        """A selection (the system configuration's, a test's) goes to every Monitor up; an IMU source is recorded even with no Monitor
+        open (the test's IMU log and criteria need the recording)."""
+        if not d or not isinstance(d, dict):
+            return
+        src = str(d.get("source", ""))
+        if src.startswith("imu:"):
+            from .gui_monitor_panel import recorder_for, imu_key
+            try:
+                from . import sensors as S
+                page = self.page_widgets.get(CP.PAGE["sensors"])
+                imus = list(getattr(page, "imus", []) or []) or S.find_imus(self.motors)
+                imu = next((i for i in imus if "imu:" + imu_key(i) == src), None)
+                if imu is not None:
+                    recorder_for(self, imu)
+            except Exception as e:
+                self.log("monitor: the IMU of the selection: %s" % e)
+        for p in self.monitor_panels():
+            try:
+                p.apply_selection(d)
+            except Exception as e:
+                self.log("monitor: selection%s: %s" % ((" (%s)" % why) if why else "", e))
 
     def param_changed(self, motor=None):
         """The parameter manager changed a value: show it on the pages. The page set of the active motor is reloaded from the
@@ -1191,6 +1239,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 sp.apply_syscfg()                                   # the IMU orientation the configuration carries (0.8.75)
         except Exception as e2:
             self.log("sensors after load: %s" % e2)
+        if getattr(self.syscfg, "monitor", None):
+            self.apply_monitor_selection(self.syscfg.monitor, "system configuration")   # the Monitor's source and signals (0.8.79)
         # the Move page shows the active motor's gains, home set and group strip: refresh them for the new file
         try:
             if hasattr(self, "tv"):
@@ -1274,12 +1324,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 return False
         if not self.syscfg.path or not os.path.abspath(self.syscfg.path).startswith(os.path.abspath(SYSCFG_DIR)):
             self._save_syscfg_as(); return False           # a new configuration gets a name first
+        if getattr(self, "mon_panel", None) is not None and hasattr(self.syscfg, "monitor"):
+            self.syscfg.monitor = self.mon_panel.selection()         # the Monitor's selection travels with the configuration (0.8.79)
         try:
             self.syscfg.save()
         except Exception as e:
             self._error("System configuration", "could not write %s: %s" % (self.syscfg.path, e)); return False
         self.log("system config saved to %s" % self.syscfg.path)
-        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors"):
+        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors", "row_cfg_monitor"):
             self._saved_note(getattr(self, r, None), self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
@@ -1338,11 +1390,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     strip.forget(t)
                 for mo in self.motors:
                     strip.add(ttk.Frame(strip), text=(mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]))
-                if strip is getattr(self, "mon_strip", None) and len(self.motors) > 1:
-                    strip.add(ttk.Frame(strip), text="All motors")          # the mixed view, last
-            self.mon_all = False
         finally:
             self._syncing_tabs = False
+        if getattr(self, "mon_panel", None) is not None:
+            self.mon_panel.refresh_sources()                        # the Monitor's tabs: the motors, All motors, the IMUs
 
     def _on_strip_tab(self, strip):
         if getattr(self, "_syncing_tabs", False) or not self.motors:
@@ -1352,10 +1403,6 @@ class AxonGui(TestPagesMixin, tk.Tk):
             idx = strip.index(strip.select())
         except Exception:
             return
-        if strip is getattr(self, "mon_strip", None):
-            self.mon_all = idx >= len(self.motors)                 # the Monitor's last tab: every motor together
-            if self.mon_all:
-                self._redraw_chart(); return
         if 0 <= idx < len(self.motors) and self.motors[idx]["master"] is not self.master_:
             self.node_tabs.select(idx)
 
@@ -1363,12 +1410,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self._syncing_tabs = True
         try:
             for strip in getattr(self, "motor_strips", []):
-                if strip is getattr(self, "mon_strip", None) and getattr(self, "mon_all", False):
-                    continue                                        # the mixed view stays put while the active motor changes
                 if idx < len(strip.tabs()):
                     strip.select(idx)
         finally:
             self._syncing_tabs = False
+        if getattr(self, "mon_panel", None) is not None:
+            self.mon_panel.active_motor_changed(idx)                # the Monitor follows a motor; All motors and an IMU stay put
 
     # per-unit travel override: the specification stroke replaced for this motor's master
     def _apply_travel_override(self, mo):
@@ -1837,50 +1884,14 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _p_monitor(self):
         f = self._panel("7  Monitor")
-        # the Analyze window shows either the motors (the strip chart below) or an IMU (gui_imu_analysis, built on first use): 0.8.69
-        sw = ttk.Frame(f); sw.pack(anchor="w", fill="x", pady=(0, 4))
-        ttk.Label(sw, text="Show:").pack(side="left", padx=(0, 6))
-        self.var_mon_view = tk.StringVar(value="motors")
-        for text, val in (("Motors", "motors"), ("IMU", "imu")):
-            ttk.Radiobutton(sw, text=text, value=val, variable=self.var_mon_view, command=self._mon_view_changed).pack(side="left", padx=(0, 10))
-        ttk.Label(sw, text="IMU: the attitude as reported, calibrated and raw, the g forces and the velocity / position estimates of the IMU chosen on the Sensors page", foreground=MUTED).pack(side="left")
-        self.mon_motor_frame = ttk.Frame(f); self.mon_motor_frame.pack(fill="both", expand=True)
-        self.mon_imu_panel = None
-        f = self.mon_motor_frame
-        self.mon_strip = self._motor_strip(f); self.mon_strip.pack(anchor="w", fill="x", pady=(0, 4))
-        row = ttk.Frame(f); row.pack(anchor="w", fill="x")
-        self.mb_signals = ttk.Button(row, text="Signals to plot  \u25be", width=20, command=self._toggle_signal_panel)
-        self.mb_signals.pack(side="left")
-        self.signal_panel = None        # a stay-open panel of checkboxes, built on first use
-        ttk.Button(row, text="Clear plots", command=self._clear_plots).pack(side="left", padx=6)
-        ttk.Button(row, text="Default set", command=lambda: self._set_plots(self.DEFAULT_PLOTS)).pack(side="left")
-        ttk.Button(row, text="Save CSV ...", command=self._save_csv).pack(side="left", padx=6)
-        self.row_monitor_save = row
-        ttk.Label(row, text="   Motion mode:").pack(side="left")
-        ttk.Entry(row, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
-        row2 = ttk.Frame(f); row2.pack(anchor="w", fill="x", pady=(4, 0))
-        self.btn_run = ttk.Button(row2, text="\u25a0 Stop plot", width=12, command=self._toggle_plot); self.btn_run.pack(side="left")
-        self.plot_running = True
-        ttk.Label(row2, text="   X window (s):").pack(side="left")
-        self.var_win = tk.DoubleVar(value=10.0)
-        e = ttk.Entry(row2, textvariable=self.var_win, width=7); e.pack(side="left", padx=2)
-        e.bind("<Return>", lambda ev: self._window_changed())
-        ttk.Button(row2, text="Zoom in", width=8, command=lambda: self._zoom(0.5)).pack(side="left", padx=2)
-        ttk.Button(row2, text="Zoom out", width=9, command=lambda: self._zoom(2.0)).pack(side="left", padx=2)
-        ttk.Button(row2, text="Newest", width=7, command=self._go_live).pack(side="left", padx=6)
-        self.var_live = tk.BooleanVar(value=True)
-        self.lbl_rate = ttk.Label(row2, text="sampled at 400 Hz, drawn at 20 Hz; 120 s kept", foreground=MUTED); self.lbl_rate.pack(side="left", padx=10)
-        self.plot_vars = {}          # signal name -> BooleanVar
-        self.plot_selected = list(self.DEFAULT_PLOTS)
-        self.lbl_values = ttk.Label(f, text="", font=("TkFixedFont", 9), justify="left")
-        self.lbl_values.pack(anchor="w", pady=4)
-        self.chart = TimeChart(f)
-        self.chart.set_names(self.plot_selected)
-        self.chart.pack(fill="both", expand=True)
-        self.xscroll = ttk.Scrollbar(f, orient="horizontal", command=self._xscroll)
-        self.xscroll.pack(fill="x")
-        self.t_end_offset = 0.0      # seconds behind the newest sample (0 = live edge)
-        self.frozen_newest = None
+        # one Monitor for every source (gui_monitor_panel, 0.8.79): the motors, every motor together and the IMUs the Sensors page knows
+        top = ttk.Frame(f); top.pack(anchor="w", fill="x", pady=(0, 4))
+        ttk.Label(top, text="Motion mode:").pack(side="left")
+        ttk.Entry(top, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
+        from .gui_monitor_panel import MonitorPanel
+        self.mon_panel = MonitorPanel(f, self, follow_active=True)
+        self.mon_panel.pack(fill="both", expand=True)
+        self.row_cfg_monitor = self.mon_panel.row_save                 # Save Config here notes the file on this row too
         pr = ttk.LabelFrame(f, text="Read or write a parameter or service by name (SDO)", padding=6); pr.pack(fill="x", pady=6)
         r1 = ttk.Frame(pr); r1.pack(anchor="w", fill="x")
         self.var_pname = tk.StringVar(value="Sensing__Joint__Pos__value_ro")
@@ -1896,274 +1907,6 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Label(r2, text="writes need the drive disabled; the value takes effect at parameters_updated and is lost at power-off unless saved", foreground=MUTED).pack(side="left", padx=6)
         self.dev_only_monitor_row = r2                 # hidden in user mode (see gui_test._apply_mode)
         return f
-
-    def _sync_signal_menu(self, keys):
-        """Register any new telemetry field (sticky, sorted); the panel is rebuilt when it is next opened."""
-        new = [k for k in keys if k not in self.plot_vars]
-        if not new:
-            return
-        for k in new:
-            self.plot_vars[k] = tk.BooleanVar(value=k in self.plot_selected)
-        self._signal_panel_dirty = True
-        if self.signal_panel is not None and self.signal_panel.winfo_exists():
-            self._fill_signal_panel()
-
-    def _toggle_signal_panel(self):
-        """Open a panel of checkboxes under the button that stays open until Done (or the button again)."""
-        if self.signal_panel is not None and self.signal_panel.winfo_exists():
-            self.signal_panel.destroy(); self.signal_panel = None; return
-        p = tk.Toplevel(self)
-        p.overrideredirect(True)
-        p.transient(self)
-        x = self.mb_signals.winfo_rootx(); yy = self.mb_signals.winfo_rooty() + self.mb_signals.winfo_height()
-        p.geometry("+%d+%d" % (x, yy))
-        outer = ttk.Frame(p, padding=6, relief="solid", borderwidth=1); outer.pack(fill="both", expand=True)
-        bar = ttk.Frame(outer); bar.pack(fill="x")
-        ttk.Label(bar, text="tick the signals to plot (hover a name for the raw field)").pack(side="left")
-        ttk.Label(bar, text="   Search").pack(side="left")
-        self.var_signal_q = tk.StringVar()                                  # filters the grid below; the ticks of hidden signals are kept
-        sent = ttk.Entry(bar, textvariable=self.var_signal_q, width=20); sent.pack(side="left", padx=4)
-        sent.bind("<Escape>", lambda e: self.var_signal_q.set(""))
-        self.var_signal_q.trace_add("write", lambda *a: self._fill_signal_panel())
-        self.lbl_signal_count = ttk.Label(bar, text="", foreground=MUTED); self.lbl_signal_count.pack(side="left", padx=6)
-        self.after(60, lambda: sent.winfo_exists() and sent.focus_force())
-        ttk.Button(bar, text="All off", width=7, command=lambda: self._set_plots([]) or self._fill_signal_panel()).pack(side="right", padx=2)
-        ttk.Button(bar, text="Done", width=7, command=lambda: (p.destroy(), setattr(self, "signal_panel", None))).pack(side="right", padx=2)
-        # the checkbox grid lives in a Canvas (for the scrollbar), and a Canvas clips its embedded
-        # window to its own width - a fixed width here cut the third column off. The Canvas is sized
-        # to the grid's requested width in _fill_signal_panel instead, with a horizontal scrollbar
-        # as the fallback for a screen too narrow for the full grid.
-        canvas = tk.Canvas(outer, height=420, highlightthickness=0)
-        sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        hsb = ttk.Scrollbar(outer, orient="horizontal", command=canvas.xview)
-        canvas.configure(yscrollcommand=sb.set, xscrollcommand=hsb.set)
-        sb.pack(side="right", fill="y"); hsb.pack(side="bottom", fill="x"); canvas.pack(side="left", fill="both", expand=True)
-        self.signal_inner = ttk.Frame(canvas)
-        canvas.create_window((0, 0), window=self.signal_inner, anchor="nw")
-        self.signal_inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        self.signal_canvas = canvas
-        self.signal_panel_x = x
-        # wheel scrolling only while the pointer is over this panel: a global bind_all kept firing after the
-        # window was closed (TclError: invalid command name) and hijacked the main window's wheel
-        def _wheel(e, c=canvas):
-            try:
-                if not c.winfo_exists():
-                    return
-                if getattr(e, "num", None) == 4:
-                    c.yview_scroll(-1, "units")
-                elif getattr(e, "num", None) == 5:
-                    c.yview_scroll(1, "units")
-                elif getattr(e, "delta", 0):
-                    c.yview_scroll(-1 * (e.delta // 120), "units")
-            except tk.TclError:
-                pass
-        for w in (canvas, self.signal_inner):
-            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                w.bind(ev, _wheel)
-        self.signal_panel = p
-        self._fill_signal_panel()
-
-    def _fill_signal_panel(self):
-        """The signals by category (Motion, Electrical, Control, Status) and group, with plain names and the unit of this drive; rotary-only
-        signals are left out for a linear drive and the other way round. Presets tick a sensible set in one click."""
-        if self.signal_panel is None or not self.signal_panel.winfo_exists():
-            return
-        for w in self.signal_inner.winfo_children():
-            w.destroy()
-        from . import signals as SIG
-        q = self.var_signal_q.get() if getattr(self, "var_signal_q", None) is not None else ""
-        drive = "linear" if self._linear() else "rotary"
-        cat = SIG.catalog(self.plot_vars.keys(), drive, q)
-        shown = sum(len(v) for g in cat.values() for v in g.values())
-        if getattr(self, "lbl_signal_count", None) is not None:
-            self.lbl_signal_count.configure(text=("%d of %d signals" % (shown, len(self.plot_vars))) if q else "%d signals for this %s drive" % (shown, drive))
-        pre = ttk.Frame(self.signal_inner); pre.grid(row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 4))
-        ttk.Label(pre, text="Presets:", foreground=MUTED).pack(side="left")
-        for name in ("Physical", "Mechanical", "Electrical", "Temperature", "IMU", "Faults"):
-            ttk.Button(pre, text=name, width=11, command=lambda n=name: (self._set_plots(SIG.preset(n, self.plot_vars)), self._fill_signal_panel())).pack(side="left", padx=2)
-        if getattr(self, "var_raw_names", None) is None:
-            self.var_raw_names = tk.BooleanVar(value=False)
-        ttk.Checkbutton(pre, text="raw field names", variable=self.var_raw_names, command=self._fill_signal_panel).pack(side="left", padx=(12, 0))
-        col = 0
-        for c, groups in cat.items():
-            box = ttk.LabelFrame(self.signal_inner, text=c, padding=4)
-            box.grid(row=1 + col // 4, column=col % 4, sticky="nw", padx=4, pady=2); col += 1
-            for g, items in groups.items():
-                ttk.Label(box, text=g, foreground=MUTED, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(4, 0))
-                raw = bool(getattr(self, "var_raw_names", None) is not None and self.var_raw_names.get())
-                for d in items:
-                    text = d["name"] if raw else d["label"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
-                    cb = ttk.Checkbutton(box, text=text, variable=self.plot_vars[d["name"]], command=self._plots_changed)
-                    cb.pack(anchor="w", padx=(8, 0))
-                    self._tip(cb, d["label"] if raw else d["name"])
-        if not shown:
-            ttk.Label(self.signal_inner, text="No signals match.", foreground=MUTED).grid(row=1, column=0, sticky="w", padx=8, pady=8)
-        self.signal_inner.update_idletasks()
-        p = self.signal_panel
-        screen_w = p.winfo_screenwidth(); avail = screen_w - 60
-        need_w, need_h = self.signal_inner.winfo_reqwidth(), self.signal_inner.winfo_reqheight()
-        c = getattr(self, "signal_canvas", None)
-        if c is not None and c.winfo_exists():
-            c.configure(width=min(need_w, avail), height=min(need_h, 520))
-            c.configure(scrollregion=(0, 0, need_w, need_h))
-            x = min(getattr(self, "signal_panel_x", p.winfo_rootx()), max(0, screen_w - min(need_w, avail) - 40))
-            yy = self.mb_signals.winfo_rooty() + self.mb_signals.winfo_height()
-            p.geometry("+%d+%d" % (x, yy))
-        self._signal_panel_dirty = False
-
-    def _tip(self, widget, text):
-        """The raw field name as a tooltip, for the developer who needs it."""
-        def show(e):
-            try:
-                t = tk.Toplevel(widget); t.overrideredirect(True); t.geometry("+%d+%d" % (e.x_root + 12, e.y_root + 12))
-                ttk.Label(t, text=text, relief="solid", borderwidth=1, padding=3).pack(); widget._tip = t
-            except Exception:
-                pass
-        def hide(e):
-            t = getattr(widget, "_tip", None)
-            if t is not None:
-                try:
-                    t.destroy()
-                except Exception:
-                    pass
-                widget._tip = None
-        widget.bind("<Enter>", show); widget.bind("<Leave>", hide)
-
-    def _plots_changed(self):
-        self.plot_selected = [k for k in sorted(self.plot_vars) if self.plot_vars[k].get()]
-        self.chart.set_names(self.plot_selected)
-
-    def _set_plots(self, names):
-        for k, v in self.plot_vars.items():
-            v.set(k in names)
-        self.plot_selected = [n for n in names if n in self.plot_vars] or list(names)
-        self.chart.set_names(self.plot_selected)
-
-    def _clear_plots(self):
-        self._set_plots([])
-
-    def _window_changed(self):
-        try:
-            float(self.var_win.get())
-        except Exception:
-            self.var_win.set(10.0)
-        self._redraw_chart()
-
-    def _mon_view_changed(self):
-        """Motors or IMU on the Monitor (Analyze) page."""
-        if self.var_mon_view.get() == "imu":
-            if self.mon_imu_panel is None:
-                try:
-                    from .gui_imu_analysis import ImuAnalysisPanel
-                    self.mon_imu_panel = ImuAnalysisPanel(self.mon_motor_frame.master, self)
-                except Exception as e:
-                    self.log("analyze: the IMU view could not be built: %s" % e); self.var_mon_view.set("motors"); return
-            self.mon_motor_frame.pack_forget()
-            self.mon_imu_panel.pack(fill="both", expand=True)
-            self.mon_imu_panel.refresh()
-        else:
-            if self.mon_imu_panel is not None:
-                self.mon_imu_panel.pack_forget()
-            self.mon_motor_frame.pack(fill="both", expand=True)
-
-    def _toggle_plot(self):
-        """Stop freezes the display (recording continues at 400 Hz); the scrollbar then pans
-        through everything recorded, including what has scrolled off. Run returns to the live edge."""
-        self.plot_running = not self.plot_running
-        self.chart.stopped = not self.plot_running
-        self.btn_run.configure(text="\u25a0 Stop plot" if self.plot_running else "\u25b6 Run plot")
-        if self.plot_running:
-            self._go_live()
-        else:
-            m = self.master_
-            self.frozen_newest = m.hist_t[-1] if (m and m.hist_t) else None   # anchor so the view does not drift
-            self._redraw_chart()
-
-    def _go_live(self):
-        self.var_live.set(True)
-        self.t_end_offset = 0.0
-        self._redraw_chart()
-
-    def _zoom(self, factor):
-        """Zoom the X axis about the right edge of the current view (newest sample when live)."""
-        win = max(0.05, min(120.0, float(self.var_win.get()) * factor))
-        self.var_win.set(round(win, 3))
-        self._redraw_chart()
-
-    def _xscroll(self, *args):
-        """Scrollbar drives the window's position inside the recorded history (newest at the right)."""
-        m = self.master_
-        if not m:
-            return
-        span = max(m.history_span_s(), 1e-6)
-        win = float(self.var_win.get())
-        if args[0] == "moveto":
-            frac = float(args[1])
-        else:
-            cur = self.xscroll.get()[0]
-            frac = cur + float(args[1]) * (win / span) * (0.1 if args[2] == "units" else 1.0)
-        frac = max(0.0, min(1.0 - win / span if span > win else 0.0, frac))
-        self.t_end_offset = max(0.0, span - win - frac * span)
-        self.var_live.set(False)
-        self._redraw_chart()
-
-    def _redraw_chart(self):
-        m = self.master_
-        if not m or not m.running:
-            return
-        win = max(0.05, float(self.var_win.get()))
-        if self.var_live.get() and self.plot_running:
-            self.t_end_offset = 0.0
-        offset = self.t_end_offset
-        if not self.plot_running and getattr(self, "frozen_newest", None) is not None and m.hist_t:
-            offset += max(0.0, m.hist_t[-1] - self.frozen_newest)   # recording keeps going; keep the frozen view still
-        if getattr(self, "mon_all", False) and len(self.motors) > 1:
-            # every motor's selected signals, overlaid by name: one band per (motor, signal), each series on its
-            # own clock (the newest sample of each bus is the right edge; the buses are not phase-locked)
-            names, series, disp = [], {}, {}
-            for mo in self.motors:
-                mm = mo["master"]
-                if not mm.running:
-                    continue
-                lab = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
-                wanted = [k for k in self.plot_selected if k in mm.hist or k in mm.telemetry]
-                tr, ser = mm.history_window(wanted, offset, win)
-                for k in wanted:
-                    key = "%s: %s" % (lab, k)
-                    names.append(key)
-                    series[key] = (tr, [self._disp_value_for(mm, k, v) for v in ser.get(k, [])])
-                    disp[key] = "%s  %s" % (lab, self._disp_name_for(mm, k))
-            if self.chart.names != names:
-                self.chart.set_names(names)
-            self.chart.display_names = disp
-            self.chart.draw([], series, win, offset)
-        else:
-            if self.chart.names != self.plot_selected:
-                self.chart.set_names(self.plot_selected)
-            t_rel, series = m.history_window(self.plot_selected, offset, win)
-            series = {k: [self.disp_value(k, v) for v in vals] for k, vals in series.items()}
-            self.chart.display_names = {k: self.disp_name(k) for k in self.plot_selected}
-            self.chart.draw(t_rel, series, win, offset)
-        span = max(m.history_span_s(), 1e-6)
-        if span > win:
-            lo = (span - win - self.t_end_offset) / span
-            self.xscroll.set(lo, lo + win / span)
-        else:
-            self.xscroll.set(0.0, 1.0)
-
-    def _save_csv(self):
-        from tkinter import filedialog
-        if not self.master_:
-            return
-        path = filedialog.asksaveasfilename(defaultextension=".csv", initialdir=self._data_dir("monitor_data"),
-                                            initialfile="axondrive_%s.csv" % time.strftime("%Y%m%d_%H%M%S"))
-        if path:
-            m = self.master_
-            def work():
-                n = m.save_history_csv(path)
-                self.ui_call(lambda: self.log("saved %d samples (%.1f s at 400 Hz) to %s (angles in radians, absolute; the display conversion is not applied to the CSV)" % (n, n * D.CYCLE_PERIOD_S, path)))
-                self.ui_call(lambda: self._saved_note(getattr(self, "row_monitor_save", None), path))
-            threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------- actions
     def _backend_for(self, name):
@@ -3518,12 +3261,6 @@ class AxonGui(TestPagesMixin, tk.Tk):
                     (r("slow:bus_voltage__fxp_v", "%.1f") if m.ctrl_profile != "sdo_mode" else "?"),
                     ("%.3f" % self.u_ang(w.get("cmd__actuator__position__rad", 0) - t.get("position_rad", 0))) if "position_rad" in t else "-",
                     ("%.2f" % (w.get("gain__actuator_impedance_kp__fxp_nmprad", 0) * (w.get("cmd__actuator__position__rad", 0) - t.get("position_rad", 0)))) if "position_rad" in t else "-"))
-        # monitor: dropdown of signals (sticky), live values of the selected ones, time chart from the 400 Hz history
-        self._sync_signal_menu([k for k in m.hist.keys()])
-        if self.step == 6:
-            self.lbl_values.configure(text="   ".join("%s = %s" % (self.disp_name(k), ("%.4f" % self.disp_value(k, t[k])) if isinstance(t.get(k), float) else str(t.get(k, "-"))) for k in self.plot_selected))
-            if self.plot_running:
-                self._redraw_chart()
 
     # ---------------------------------------------------------------- launch screen hooks
     def start_fleet_link(self):
@@ -3784,6 +3521,11 @@ class AxonGui(TestPagesMixin, tk.Tk):
             except Exception:
                 pass
         self._close_sim_window(destroy=True)
+        try:
+            from .gui_monitor_panel import stop_recorders
+            stop_recorders(self)                                     # the IMU recordings (0.8.79)
+        except Exception:
+            pass
         self.deenergize("application closing")
         try:
             self.destroy()

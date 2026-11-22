@@ -308,7 +308,7 @@ class App(W):
     def goto(self, page): self.gotos.append(page)
     def auto_select_motors(self): self.auto_calls += 1; return self.auto_result
     def set_banner_title(self, title): self.titles.append(title)
-    def open_monitor(self): self.monitors += 1; self.overlay.show_window("analyze")
+    def open_monitor(self): self.monitors += 1; self.overlay.show_window("monitor")
     def _on_close(self): self.closed = True
     def _set_cfg_dirty(self, d=True): self.dirty_calls += 1
     def param_changed(self, motor=None): self.changed.append(motor)
@@ -418,13 +418,13 @@ def test_overlay_pages_windows_and_stacking():
     assert ov.page == "home" and ov.menu_open and not ov.window_open
     STACK.clear(); ov._stack()
     assert STACK[STACK.index(ov.window) + 1] is ov.backdrop           # hidden again: the backdrop covers the window
-    for key in ("work",):
+    for key in ("work", "analyze"):                                   # the Coming soon pages (Analyze since 0.8.79: the Monitor took its display)
         ov._select(key)
         assert ov.page == key and not ov.window_open and not ov.help_open and not ov.menu_open
-    ov._select("analyze")                                             # Analyze opens the Monitor page in the window
-    assert app.monitors == 1 and ov.window_open and ov.page == "analyze" and ov.window.lbl_title.opts["text"].endswith("Analyze")
-    assert app.titles[-1] == "Analyze"
-    ov.mode_changed("user"); assert ov.page == "analyze"              # the Mode button does not turn it into Test
+    ov._select("monitor")                                             # Monitor opens the Monitor page in the window
+    assert app.monitors == 1 and ov.window_open and ov.page == "monitor" and ov.window.lbl_title.opts["text"].endswith("Monitor")
+    assert app.titles[-1] == "Monitor"
+    ov.mode_changed("user"); assert ov.page == "monitor"              # the Mode button does not turn it into Test
     ov._select("configure"); assert app.opened == ["developer"] and ov.window_open
     assert app.opened_pages == [CP.PAGE["robots"]]                          # the menu's Configure opens on the Robots page
     ov._select("test"); assert app.opened == ["developer", "user"] and ov.page == "test" and app.opened_pages[-1] is None
@@ -943,41 +943,48 @@ def test_test_page_and_monitor_search():
         app.tests_before = dict(app.tests)
         app.var_test_q.set("x"); app.var_test_q.set("")
         assert app.tests == app.tests_before                                  # typing does not reload the files
-        # Monitor: the signal panel, by category and group with plain names
+        # Monitor: the signal list, by category and group with plain names, kept short by the group buttons (0.8.79)
         keys = ["actuator__position__fxp_rad", "actuator__velocity__fxp_radps", "diag__faults_0__x", "A1339_angle", "cmd:cmd__actuator__position__rad"]
-        app._sync_signal_menu(keys)
-        app.plot_vars["diag__faults_0__x"].set(True)
+        panel = app.mon_panel
+        class FM:                                                                 # a motor whose history has these keys
+            running = True; motor_type = "rotary"; drive_kind = None
+            def __init__(self): self.hist = {k: [] for k in keys}; self.telemetry = {}; self.hist_t = []
+            def history_window(self, names, off, win): return [], {k: [] for k in names}
+            def history_span_s(self): return 0.0
+        fm = FM()
+        app.motors = [{"master": fm, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
+        panel.refresh_sources(); assert panel.kind == "motor" and panel.group_motor == "Physical" and panel.src[1]["master"] is fm
+        app.motors = []
+        panel.motor_vars["diag__faults_0__x"].set(True); panel._changed()
         def checks():
-            out = []
-            def walk(w):
-                for k in getattr(w, "kids", []):
-                    if "variable" in getattr(k, "opts", {}) and "text" in k.opts and k.opts["text"] != "raw field names":      # the signal checkbuttons
-                        out.append(k.opts["text"])
-                    walk(k)
-            walk(app.signal_inner); return out
-        app._toggle_signal_panel()
-        assert app.signal_panel is not None and app.lbl_signal_count.opts["text"] == "5 signals for this rotary drive"
+            return [k.opts["text"] for k in _walk(panel.inner) if "variable" in getattr(k, "opts", {}) and "text" in k.opts]
+        panel.set_group("")                                                       # All: every signal of this drive
         texts = checks()
         assert "Output position  [rad]" in texts and "Commanded position  [rad]" in texts and "Faults" in texts and "Encoder angle (A1339)  [deg]" in texts and len(texts) == 5
-        app.var_signal_q.set("position")
-        assert sorted(checks()) == ["Commanded position  [rad]", "Output position  [rad]"] and app.lbl_signal_count.opts["text"] == "2 of 5 signals"
-        app.var_signal_q.set("zzzz")
-        assert checks() == [] and app.lbl_signal_count.opts["text"] == "0 of 5 signals"
-        assert app.plot_vars["diag__faults_0__x"].get() is True                 # the tick of a hidden signal is kept
-        app.var_signal_q.set(""); assert len(checks()) == 5
-        app._sync_signal_menu(keys + ["motor__voltage__fxp_v"])                 # a new signal appears while the panel is open
+        assert panel.lbl_count.opts["text"] == "5 signals, rotary drive"
+        panel.set_group("Physical")                                               # the group button: that group's signals listed, its preset ticked
+        assert sorted(checks()) == ["Output position  [rad]", "Output velocity  [rad/s]"] and panel.group_buttons["Physical"] is not None
+        assert panel.sel_motor == ["actuator__position__fxp_rad", "actuator__velocity__fxp_radps", "cmd:cmd__actuator__position__rad"]
+        panel.set_group("Status"); assert checks() == ["Faults"] and "diag__faults_0__x" in panel.sel_motor
+        panel.set_group("")
+        panel.var_q.set("position")
+        assert sorted(checks()) == ["Commanded position  [rad]", "Output position  [rad]"] and panel.lbl_count.opts["text"] == "2 of 5"
+        panel.var_q.set("zzzz")
+        assert checks() == [] and panel.lbl_count.opts["text"] == "0 of 5"
+        panel.var_q.set(""); assert len(checks()) == 5
+        panel.register_signals(keys + ["motor__voltage__fxp_v"]); panel._fill_signals()   # a new signal appears
         assert "Motor voltage  [V]" in checks() and len(checks()) == 6
         app.units_linear, app.units = "mm", "deg"
-        app._linear = lambda: True                                              # a linear drive: the rotary-only encoder signal is left out, units are linear
-        app._fill_signal_panel()
-        t = checks(); assert "Encoder angle (A1339)  [deg]" not in t and "Output position  [m]" in t and app.lbl_signal_count.opts["text"] == "5 signals for this linear drive"
-        app._linear = lambda: False
+        fm.motor_type = "linear"; panel._fill_signals()                           # a linear drive: the rotary-only encoder signal is left out, units are linear
+        t = checks(); assert "Encoder angle (A1339)  [deg]" not in t and "Output position  [m]" in t and panel.lbl_count.opts["text"] == "5 signals, linear drive"
+        fm.motor_type = "rotary"
         from src import signals as SIG
-        assert SIG.preset("Physical", app.plot_vars) == ["actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"]
-        app.var_raw_names.set(True); app._fill_signal_panel()
+        assert SIG.preset("Physical", panel.motor_vars) == ["actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"]
+        panel.var_raw.set(True); panel._fill_signals()
         assert "actuator__position__fxp_rad" in checks() and "Output position  [rad]" not in checks()           # the raw names, on request
-        app.var_raw_names.set(False)
-        app._toggle_signal_panel()                                            # the button again closes the panel
+        panel.var_raw.set(False); panel._fill_signals()
+        panel.set_plots([]); assert panel.sel_motor == [] and panel.chart.names == []                        # Clear plots
+        sel = panel.selection(); assert sel["source"] == "motor:node 1" and sel["group"] == "" and sel["signals"] == []
     finally:
         M.settings_path = old
 
@@ -1167,17 +1174,23 @@ def test_monitor_window_reads_bounded_history_on_its_own():
         try:
             time.sleep(0.4)
             app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
-            w = app.open_monitor_window()
-            assert app.monitor_window is w and w.v_motor.get() == "node 1" and len(w.vars) > 20
-            w._preset("Physical"); assert "actuator__position__fxp_rad" in w.selected
-            w._tick()                                                                             # draws from a bounded window copy
-            assert "samples in view" in w.lbl.opts["text"]
-            assert app.open_monitor_window() is w                                                 # one window, raised
-            iw = w.open_imu(); assert w.open_imu() is iw                                          # the IMU view in its own window (0.8.69): one, raised
-            ip = iw.kids[0]; assert ip.imu is not None and ip.track is not None and any(i.kind == "vn100" for i in ip.imus)   # the simulated rotary's board IMU is listed with the simulated VN100
-            ip.v_imu.set(ip._label(next(i for i in ip.imus if i.kind == "vn100"))); ip._pick(); assert ip.imu.kind == "vn100" and ip.track.running
-            ip.close()
-            w.close(); assert app.monitor_window is None
+            w = app.open_monitor_window(); p = w.panel
+            assert app.monitor_window is w and p.kind == "motor" and p.source_label() == "node 1" and not p.follow_active
+            p.set_group("Physical"); assert "actuator__position__fxp_rad" in p.sel_motor and len(p.motor_vars) > 20
+            p._tick()                                                                                # draws from a bounded window copy
+            assert p.chart.called("create_line") and "node 1: 3 signal(s)" in p.lbl_status.opts["text"]
+            assert app.open_monitor_window() is w                                                  # one window, raised
+            # the IMU sources are tabs of the same Monitor (0.8.79): the simulated rotary's board IMU and the simulated VN100
+            imus = [s_ for s_ in p.sources if s_[0] == "imu"]
+            assert imus and any(i.kind == "vn100" for _, i in imus)
+            p._show(next(k for k, s_ in enumerate(p.sources) if s_[0] == "imu" and s_[1].kind == "vn100"))
+            assert p.is_imu and p.imu.kind == "vn100" and p.rec is not None and p.rec.running and p.rec is app.imu_recorders[p.rec.key]
+            assert p._row_imu_shown and p._right_shown
+            p._show(0); assert p.kind == "motor" and not p._row_imu_shown and not p._right_shown and p.rec is None
+            assert app.imu_recorders and all(r.running for r in app.imu_recorders.values())        # the recording goes on behind the motor
+            w.close(); assert app.monitor_window is None and p._closed
+            from src.gui_monitor_panel import stop_recorders
+            stop_recorders(app); assert not any(r.running for r in app.imu_recorders.values())
             # the result panel's modality is a blocker frame, not a grab
             src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui_test.py")).read()
             body = src[src.index("    def _show_result_screen(self):"):src.index("    def _next_dut(self):")]
@@ -1856,7 +1869,7 @@ def test_whole_application_builds_and_navigates():
         assert app.launch.help_open and app.launch.help_frame.current == helpsys.load().find("configure", "battery")
         app.launch.go_home()
         app.open_monitor()
-        assert app.step == 6 and app.launch.window_open and app.launch.page == "analyze" and app.banner_title == "Analyze"
+        assert app.step == 6 and app.launch.window_open and app.launch.page == "monitor" and app.banner_title == "Monitor"
         src_a = app.banner_src
         app.launch.show_window("test"); assert app.banner_title == "Test" and app.banner_src is not src_a and app.banner_src.size == (1400, 105)
         app.launch.show_window("configure"); assert app.banner_title == "Configure"
@@ -1877,10 +1890,18 @@ def _log_lines(app):
     return app.txt_log.buf.splitlines()
 
 
-def test_analyze_imu_view_records_the_simulated_vn100():
-    """The Monitor (Analyze) page's IMU switch: the simulated VN100 is listed and recorded the moment the view is shown with --sim,
-    the channels are ticked and plotted, the g-force table fills (1 g on z at rest, 0 g linear), the 3-D track draws, Reset clears the
-    statistics, Save CSV writes every channel."""
+def _show_sim_imu(app):
+    """The Monitor on the simulated VN100 (the page's panel): its tab picked, the recording running."""
+    panel = app.mon_panel; panel.refresh()
+    sim = next(s_[1] for s_ in panel.sources if s_[0] == "imu" and s_[1].kind == "vn100_sim")
+    assert panel.show_imu(sim) and panel.is_imu and panel.imu is sim
+    return panel
+
+
+def test_the_monitor_records_the_simulated_vn100():
+    """The Monitor's IMU tab (0.8.79, the Analyze window's IMU view before): the simulated VN100 is listed and recorded the moment its
+    tab is picked with --sim, the channels are ticked and plotted, the g-force table fills (1 g on z at rest, 0 g linear), the 3-D
+    track draws, Reset clears the statistics, Save CSV writes every channel; the recording goes on when a motor is shown."""
     G = _gui()
     tmp = tempfile.mkdtemp(); old = M.settings_path
     M.settings_path = lambda: os.path.join(tmp, "s.json")
@@ -1889,14 +1910,15 @@ def test_analyze_imu_view_records_the_simulated_vn100():
     try:
         app = G.AxonGui(simulate=True, launcher=True)
         try:
-            assert app.var_mon_view.get() == "motors" and app.mon_imu_panel is None
-            app.var_mon_view.set("imu"); app._mon_view_changed()
-            panel = app.mon_imu_panel; assert panel is not None and panel.calls[-1][0] == "pack"             # built on first use, the motor frame hidden
-            assert app.mon_motor_frame.calls[-1][0] == "pack_forget"
-            assert panel.imus and panel.imu is not None and panel.imu.kind == "vn100_sim" and panel.track is not None and panel.track.running
-            assert "Simulated VN100" in panel.v_imu.get() and "serial 100426" in panel.v_imu.get()
+            panel = _show_sim_imu(app)
+            assert panel.rec is not None and panel.rec.running and panel.track is panel.rec.track and panel.rec is app.imu_recorders["serial:100426"]
+            assert "Simulated VN100" in panel.source_label() and "serial 100426" in panel.source_label()
+            assert panel._row_imu_shown and panel._right_shown and panel.row_imu.calls[-1][0] == "pack"
             from src import imu_track as IT
-            assert panel.selected == list(IT.preset("G force")) and set(panel.vars) == set(IT.NAMES)        # every channel has its checkbox
+            assert panel.sel_imu == list(IT.preset("G force")) and panel.group_imu == "G force"
+            assert set(panel.checks) == {"g_x", "g_y", "g_z", "g_vec", "gl_x", "gl_y", "gl_z", "gl_vec"}     # the G force group button: its channels listed
+            panel.set_group(""); assert set(panel.checks) == set(IT.NAMES)                                 # All: every channel
+            panel.set_group("G force"); assert panel.sel_imu == list(IT.preset("G force"))
             assert _drain(app, 3.0, lambda: panel.track.samples > 20)
             panel._tick()
             g = panel.track.stat_table()
@@ -1904,20 +1926,20 @@ def test_analyze_imu_view_records_the_simulated_vn100():
             assert abs(g["gl"]["vec"]["max"]) < 0.05                                                         # the linear part: nothing
             assert abs(float(panel.stat_labels[("g", "z", "now")].opts["text"]) - 1.0) < 0.02 and panel.stat_labels[("gl", "vec", "mean")].opts["text"] != "-"
             assert panel.chart.called("create_line") and panel.track3d.called("create_oval")                 # the strip chart and the 3-D track drew
-            assert "recording, streaming" in panel.lbl_status.opts["text"]
+            assert "recording, streaming" in panel.lbl_rec.opts["text"]
             last = panel.track.hist.last(["att_roll", "raw_roll", "cal_roll", "att_yaw"])
             assert abs(last["att_roll"] - 1.5) < 0.3 and abs(last["raw_roll"] - 1.5) < 0.3                   # nothing stored: reported = raw
-            assert panel.checks["rate_x"].opts["text"] == "Angular velocity x [deg/s]" and panel.checks["pos_x"].opts["text"].endswith("[mm]")
+            panel.set_group("Rates"); assert panel.checks["rate_x"].opts["text"] == "Angular velocity x [deg/s]"
+            panel.set_group("Track"); assert panel.checks["pos_x"].opts["text"].endswith("[mm]")
             app.units = "rad"; app.units_linear = "in"; panel._tick()                                        # the Settings page's units: the captions, the bands and the CSV follow
-            assert panel.checks["rate_x"].opts["text"] == "Angular velocity x [rad/s]" and panel.checks["pos_x"].opts["text"].endswith("[in]")
-            panel._set(["att_roll"]); panel._redraw(); assert panel.chart.display_names["att_roll"].endswith("[rad]")
-            app.units = "deg"; app.units_linear = "mm"; panel._tick(); assert panel.checks["rate_x"].opts["text"].endswith("[deg/s]")
-            panel._show_stats(True); assert panel._bottom_shown and panel.bottom.calls[-1][0] == "pack"            # the table is up with the G force preset
-            panel._set(IT.preset("Attitude")); assert panel.chart.names == list(IT.preset("Attitude"))
+            assert panel.checks["pos_x"].opts["text"].endswith("[in]")
+            panel.set_group("Attitude"); panel.set_plots(["att_roll"]); panel._redraw(); assert panel.chart.display_names["att_roll"].endswith("[rad]")
+            app.units = "deg"; app.units_linear = "mm"; panel._tick(); assert panel.checks["att_roll"].opts["text"].endswith("[deg]")
             assert not panel._bottom_shown and panel.bottom.calls[-1][0] == "pack_forget"                           # no g-force channel plotted: no table
-            panel._set(["gl_vec"]); assert panel._bottom_shown and panel.bottom.calls[-1][0] == "pack"
-            panel._set(IT.preset("Track")); panel._zoom(0.5); assert panel.var_win.get() == 5.0; panel._go_live()
-            panel._toggle_plot(); assert not panel.plot_running and panel.chart.stopped; panel._toggle_plot(); assert panel.plot_running
+            panel.set_plots(["gl_vec"]); assert panel._bottom_shown and panel.bottom.calls[-1][0] == "pack"
+            panel.set_group("Track"); panel._zoom(0.5); assert panel.var_win.get() == 5.0; panel._go_live()
+            panel._toggle_plot(); assert not panel.plot_running and panel.chart.stopped and panel.ibuttons["run"][1].opts["text"] == "Run plot"
+            panel._toggle_plot(); assert panel.plot_running and panel.ibuttons["run"][1].opts["text"] == "Stop plot"
             n0 = panel.track.stats["g_vec"].n; panel._reset(); assert panel.track.stats["g_vec"].n == 0 and panel.track.pos == [0.0, 0.0, 0.0]
             assert _drain(app, 2.0, lambda: panel.track.stats["g_vec"].n > 5) and panel.track.stats["g_vec"].n < n0
             # Save CSV: every channel, readable by the analysis module
@@ -1926,11 +1948,23 @@ def test_analyze_imu_view_records_the_simulated_vn100():
             from src import analysis as AN
             t, cols = AN.read_csv(TK.filedialog.save_to)
             assert len(t) > 20 and set(cols) == set("%s [%s]" % (k, IT.unit_of(k)) for k in IT.NAMES) and abs(cols["g_z [g]"][-1] - 1.0) < 0.02
-            # Stop recording / Start recording; back to the motors
-            panel._toggle_record(); assert not panel.track.running and panel.btn_rec.opts["text"] == "Start recording"
-            panel._toggle_record(); assert panel.track.running
-            app.var_mon_view.set("motors"); app._mon_view_changed(); assert panel.calls[-1][0] == "pack_forget" and app.mon_motor_frame.calls[-1][0] == "pack"
-            panel.close(); assert panel.track is None
+            # Stop recording / Start recording (the button's icon and caption follow)
+            panel._toggle_record(); assert not panel.track.running and panel.ibuttons["rec"][1].opts["text"] == "Start recording"
+            panel._toggle_record(); assert panel.track.running and panel.ibuttons["rec"][1].opts["text"] == "Stop recording"
+            # the selection: what the system configuration and a test carry
+            sel = panel.selection()
+            assert sel["source"] == "imu:serial:100426" and sel["group"] == "Track" and sel["signals"] == ["pos_x", "pos_y", "pos_z"] and sel["window_s"] == 5.0 and sel["track_mode"] == "shaker"
+            app.motors = []; panel.refresh_sources()
+            # no motor: only the IMU is listed; the recording goes on when the Monitor has no IMU tab shown
+            rec = panel.rec; panel.src = None; panel.rec = None; panel._show_imu_widgets(False); assert rec.running
+            assert not panel._row_imu_shown and not panel._right_shown and not panel._bottom_shown
+            panel.apply_selection(sel); assert panel.is_imu and panel.sel_imu == ["pos_x", "pos_y", "pos_z"] and panel.group_imu == "Track" and panel.rec is rec
+            # Save System Config from the Monitor: without motors nothing to write, the selection is remembered in the configuration
+            panel._save_syscfg(); assert app.syscfg.monitor == sel and "no motors" in panel.lbl_status.opts["text"]
+            d = app.syscfg.to_dict(); assert d["monitor"]["source"] == "imu:serial:100426"
+            from src.syscfg import SystemConfig
+            cfg = SystemConfig(); cfg.monitor = {"source": "all", "signals": ["x"]}; cfg.adopt(app.syscfg); assert cfg.monitor == sel
+            panel.close()
         finally:
             try:
                 app.estop()
@@ -1954,7 +1988,7 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
             assert _drain(app, 6.0, lambda: not page._busy and page.cur is not None and page.cur.kind == "vn100_sim")
             sim = page.cur; sim.imu_pose = [5.0, -8.0, 40.0]
-            app.var_mon_view.set("imu"); app._mon_view_changed(); panel = app.mon_imu_panel
+            panel = _show_sim_imu(app)
             assert _drain(app, 3.0, lambda: panel.track is not None and panel.track.samples > 10)
             panel.track.pos = [0.1, 0.2, 0.3]
             import threading
@@ -1970,19 +2004,20 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             assert "stored in the IMU" in page.lbl_mount_stored.opts["text"]
             # keep / clear tracks (0.8.74): Reset keeps the track drawn so far when the box is ticked; Clear tracks drops them all;
             # the imu_track_clear step clears and starts the statistics over without touching the IMU's zero
-            assert panel.kept == [] and panel._track_t0 is not None                                              # the zero step started a new track
-            assert _drain(app, 3.0, lambda: len(panel.track.track_since(panel._track_t0)) >= 2)
-            panel.var_keep.set(True); panel._reset(); assert len(panel.kept) == 1 and len(panel.kept[0]) >= 2
+            rec = panel.rec
+            assert rec.kept == [] and rec.t0 is not None                                                        # the zero step started a new track
+            assert _drain(app, 3.0, lambda: len(rec.points()) >= 2)
+            panel.var_keep.set(True); panel._reset(); assert len(rec.kept) == 1 and len(rec.kept[0]) >= 2
             panel._tick(); assert panel.track3d.called("create_line")
-            assert _drain(app, 3.0, lambda: len(panel.track.track_since(panel._track_t0)) >= 2)
-            panel.var_keep.set(False); panel._reset(); assert panel.kept == []                                    # not kept: dropped
-            panel.var_keep.set(True); assert _drain(app, 3.0, lambda: len(panel.track.track_since(panel._track_t0)) >= 2); panel._reset(); assert len(panel.kept) == 1
+            assert _drain(app, 3.0, lambda: len(rec.points()) >= 2)
+            panel.var_keep.set(False); panel._reset(); assert rec.kept == []                                    # not kept: dropped
+            panel.var_keep.set(True); assert _drain(app, 3.0, lambda: len(rec.points()) >= 2); panel._reset(); assert len(rec.kept) == 1
             n0 = panel.track.stats["g_vec"].n
             out2 = {}
             th2 = threading.Thread(target=lambda: out2.setdefault("r", app._imu_track_clear_from_test(3, {})), daemon=True); th2.start()   # from the engine thread, as in a test
             assert _drain(app, 5.0, lambda: "r" in out2)
             ok, detail = out2["r"]; assert ok, detail
-            assert "cleared" in detail and panel.kept == [] and panel.track.stats["g_vec"].n < 20, (detail, panel.kept, panel.track.stats["g_vec"].n, n0)   # the statistics started over (a few samples since)
+            assert "cleared" in detail and rec.kept == [] and panel.track.stats["g_vec"].n < 20, (detail, rec.kept, panel.track.stats["g_vec"].n, n0)   # the statistics started over (a few samples since)
             r2 = sim.read(); assert all(abs(v) < 0.5 for v in r2["rpy"])                                          # the IMU's zero untouched
             ok, detail = app._imu_zero_from_test(3, {"imu": "usb"}, threading.Event()); assert not ok and "no IMU for 'usb'" in detail
             ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail
@@ -1990,7 +2025,9 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             from src.testplan import Test, Step, OPS
             from dataclasses import asdict
             assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero" and app.PALETTE_ORDER[2] == "imu_track_clear"
-            panel.close(); ok, detail = app._imu_track_clear_from_test(3, {}); assert ok and "nothing to clear" in detail
+            from src.gui_monitor_panel import stop_recorders
+            panel.close(); stop_recorders(app); app.imu_recorders.clear()                                        # no recording left: nothing to clear
+            ok, detail = app._imu_track_clear_from_test(3, {}); assert ok and "nothing to clear" in detail
             t = Test("t902", "zero first", steps=[Step("imu_zero", 3, params={"imu": "any"}), Step("hold", 3)])
             path = os.path.join(tmp, "t902.json"); json.dump({"test_id": "t902", "name": "zero first", "steps": [asdict(st) for st in t.steps]}, open(path, "w")); t2 = Test.load(path)
             assert t2.steps[0].op == "imu_zero" and t2.steps[0].params == {"imu": "any"} and t2.steps[0].label().startswith("imu_zero: reset the IMU to the origin")
@@ -2102,7 +2139,7 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
             page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
             assert _drain(app, 6.0, lambda: not page._busy and page.cur is not None and page.cur.kind == "vn100_sim")
             sim = page.cur
-            app.var_mon_view.set("imu"); app._mon_view_changed(); panel = app.mon_imu_panel
+            panel = _show_sim_imu(app)
             assert _drain(app, 3.0, lambda: panel.track is not None and panel.track.samples > 10)
             class R:
                 def __init__(self, i, label, status, t0, t1): self.index, self.label, self.status, self.t_start, self.t_end, self.detail = i, label, status, t0, t1, ""
@@ -2121,7 +2158,7 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
             rows = IA.evaluate([{"metric": "step.overshoot_pct.max", "max": 30.0}, {"metric": "imu.gl.vec.max", "min": 1.0}], m)
             assert rows[0]["ok"] and not rows[1]["ok"]                                                      # no overshoot; no 1 g shake on a still bench
             # 0.8.77: the run's IMU log - every sample while the test runs, written as imu_data/<stem>.ulg and .csv when it ends
-            old_dd = G.AxonGui._data_dir; G.AxonGui._data_dir = staticmethod(lambda sub: os.path.join(tmp, sub))
+            old_dd = G.AxonGui.__dict__["_data_dir"]; G.AxonGui._data_dir = staticmethod(lambda sub: os.path.join(tmp, sub))   # the staticmethod itself, restored as one
             try:
                 app._imu_capture_start(); assert app._imu_capture_tracks == [panel.track] and app._imu_tap in panel.track.taps
                 assert _drain(app, 1.5, lambda: len(app._imu_capture) > 50)
@@ -2132,13 +2169,75 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
                 assert _drain(app, 5.0, lambda: os.path.exists(ulg) and any("IMU log of the run" in l for l in _log_lines(app)))
                 from src import ulog as UL
                 d = UL.read_ulog(ulg)
-                assert d["info"]["test_id"] == "tS_T01" and d["info"]["imu"] == panel.v_imu.get() and len(d["topics"]["axondrive_imu"]) == n_cap
+                assert d["info"]["test_id"] == "tS_T01" and d["info"]["imu"] == panel.rec.label and len(d["topics"]["axondrive_imu"]) == n_cap
                 assert abs(d["topics"]["axondrive_imu"][-1]["att_pitch"] - 10.0) < 0.5 and len(d["lines"]) == 6                       # three steps: start and end lines
                 assert os.path.exists(ulg[:-4] + ".csv")
                 m2 = app._metrics_from_test(eng); assert m2["imu.samples"] <= n_cap                                                  # the analysis reads the capture
             finally:
                 G.AxonGui._data_dir = old_dd
-            panel.close(); assert app._metrics_from_test(eng) == {}                                         # no IMU recorded: nothing to judge on
+            from src.gui_monitor_panel import stop_recorders
+            panel.close(); stop_recorders(app); app.imu_recorders.clear(); assert app._metrics_from_test(eng) == {}   # no IMU recorded: nothing to judge on
+        finally:
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old; GSn.records_path = old_rec; TP.tests_dir = old_tests
+
+
+def test_the_monitor_selection_travels_with_the_system_configuration_and_a_test():
+    """0.8.79: the Monitor's selection (source, group, signals, window, the IMU's track mode) is written by Save System Config and
+    applied when a configuration loads; a test carries one too (the editor takes it from the Monitor) and applies it when it runs,
+    recording the IMU it names even with no Monitor shown; the Sensors page's Monitor button shows that IMU on the Monitor."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    from src import gui_sensors as GSn
+    old_rec = GSn.records_path; GSn.records_path = lambda: os.path.join(tmp, "imu_calibrations.json")
+    from src import testplan as TP
+    old_tests = TP.tests_dir; TP.tests_dir = lambda: tmp
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        try:
+            from src.testplan import Test, Step
+            from src.syscfg import SystemConfig
+            from src.gui_monitor_panel import stop_recorders
+            panel = app.mon_panel
+            # the Sensors page's button: the Monitor on the IMU of its tab
+            page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh(); assert page.cur is not None and page.cur.kind == "vn100_sim"
+            page._open_monitor(); assert app.step == 6 and panel.is_imu and panel.imu is page.cur and panel.rec.running
+            panel.set_group("G force"); panel.var_win.set(2.0); panel.cmb_mode.set("arm (attitude x lever)"); panel.var_mode.set("arm (attitude x lever)"); panel._mode_changed()
+            sel = panel.selection(); assert sel["track_mode"] == "arm" and sel["window_s"] == 2.0 and panel.track.mode == "arm"
+            # the system configuration: written with the selection, loaded with it applied
+            cfg = SystemConfig(); cfg.monitor = dict(sel); path = os.path.join(tmp, "m.json"); cfg.save(path)
+            back = SystemConfig.load(path); assert back.monitor == sel
+            panel.set_group("Attitude"); panel.var_win.set(10.0); assert panel.sel_imu != sel["signals"]
+            app.apply_monitor_selection(back.monitor, "load")
+            assert panel.sel_imu == sel["signals"] and panel.group_imu == "G force" and panel.var_win.get() == 2.0
+            # a motor not connected yet: the selection waits for it
+            app.apply_monitor_selection({"source": "motor:R1", "signals": ["position_rad"], "group": "Physical"})
+            assert panel.pending and panel.pending["source"] == "motor:R1" and panel.is_imu
+            panel.pending = None
+            # a test with a Monitor selection: the editor takes the Monitor's, the file keeps it, the run applies it
+            t = Test("tM_T01", "monitor test", steps=[Step("hold", 1)])
+            app.tests = {t.test_id: t}
+            app._test_editor(t)
+            ed = [k for k in app.kids if any(c[0] == "title" and c[1] and str(c[1][0]).startswith("Test editor") for c in k.calls)][-1]
+            lbl = next(k for k in _walk(ed) if str(k.opts.get("text", "")).startswith("none: the Monitor keeps"))
+            _find(ed, "Take the Monitor's selection").opts["command"]()
+            assert "Simulated VN100" in lbl.opts["text"] and "g_x" in lbl.opts["text"]
+            _find(ed, "None").opts["command"](); assert lbl.opts["text"].startswith("none")
+            _find(ed, "Take the Monitor's selection").opts["command"]()
+            _find(ed, "Save test").opts["command"]()
+            back_t = Test.load(os.path.join(tmp, "tM_T01.json")); assert back_t.monitor["source"] == "imu:serial:100426" and back_t.monitor["signals"] == sel["signals"]
+            # the run: the selection applied, the IMU recorded even with no Monitor on it
+            stop_recorders(app); app.imu_recorders.clear(); panel.src = None; panel.rec = None; panel._show_imu_widgets(False)
+            assert not app.imu_recorders and not panel.is_imu
+            app.apply_monitor_selection(back_t.monitor, "test tM_T01")
+            assert "serial:100426" in app.imu_recorders and app.imu_recorders["serial:100426"].running and panel.is_imu and panel.sel_imu == sel["signals"]
+            assert app._imu_recorders(running_only=True) == [app.imu_recorders["serial:100426"]]
+            desc = panel.describe_selection(back_t.monitor); assert desc.startswith("Simulated VN100") and "2 s window" in desc
         finally:
             try:
                 app.estop()

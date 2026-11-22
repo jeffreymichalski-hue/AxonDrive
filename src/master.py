@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.77"
+__version__ = "0.8.79"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -434,6 +434,8 @@ class SimBackend(Backend):
             self.imu_nvm = dict(self.imu_params)              # what the IMU itself holds; READ copies it out, WRITE copies it in
             self.imu_cmds = {"imu__ref_frame__rw_cmd": 0, "imu__gyro_cal__rw_cmd": 0}
             self.imu_pose = [0.0, 0.0, 0.0]                   # roll, pitch, yaw (deg) of the simulated body; the page can tilt it
+            self.imu_follow_motor = False                     # True while a test runs: the body pitches with the rotary's output (from imu_follow_base), so
+            self.imu_follow_base = 0.0                        #   a step move shows the simulated plant's own response on the IMU (0.8.78)
             self.imu_packets = 0
             # what the firmware does not know yet: the IMU is really mounted yawed 90 deg with a 1.5 deg roll error, and the gyro has a bias.
             # The six-side calibration finds the mounting, the level trim the residual, the hold-still capture the bias (0.8.53)
@@ -637,6 +639,8 @@ class SimBackend(Backend):
             import random
             from . import sensors as _S
             r, pch, y = self.imu_pose
+            if self.imu_follow_motor and not self.linear:
+                pch += math.degrees(self.pos - self.imu_follow_base)          # the IMU rides on the rotary's output
             Rpose = _S.rpy_to_matrix(r, pch, y)                               # world <- body
             Rstored = _S.unflat([self.imu_nvm[n] for n in _S.REF_FRAME])        # what the IMU applies (sensor -> body, as calibrated)
             Rtrue = self.imu_true_mount                                        # how it is really mounted (sensor -> body)

@@ -12,6 +12,7 @@ from .motion import Move, KINDS, MOTOR_TYPES, ActuatorModel, estimate, load_node
 from .syscfg import default_gains
 from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
+from .gui_monitor_panel import imu_key as IMK
 
 from .theme import OK, BAD, WARN, ACCENT, MUTED, FIELD
 from . import theme as T
@@ -201,9 +202,16 @@ class TestPagesMixin:
         missing = self._resolve_test_nodes(t)
         if missing:
             messagebox.showerror("Run", "This test names motors that are not in the system configuration it runs with: %s" % ", ".join(missing), parent=self); return
+        if getattr(t, "monitor", None):
+            self.apply_monitor_selection(t.monitor, "test %s" % t.test_id)   # the test's Monitor selection overrides the system's while it runs (0.8.79)
+            self.log("monitor: the test's selection applied - %s" % (self.mon_panel.describe_selection(t.monitor) if getattr(self, "mon_panel", None) is not None else t.monitor.get("source", "")))
         if not self.engine.start(t, self.moves, serial):
             self.lbl_test_outcome.configure(text="not started", foreground=BAD); return
         self._imu_capture_start()
+        for mo in self.motors:                                                 # the simulated rotary's IMU follows the motor while the test runs
+            b = getattr(mo["master"], "b", None)
+            if getattr(b, "imu", False) and hasattr(b, "imu_follow_motor"):
+                b.imu_follow_base = float(getattr(b, "pos", 0.0)); b.imu_follow_motor = True
 
     def _stop_test(self):
         self.engine.stop()
@@ -212,18 +220,21 @@ class TestPagesMixin:
     # imu_data/<date_time>-<test_id>-<name>.ulg (ULog: QGroundControl / Flight Review / PlotJuggler / pyulog) and .csv
     def _imu_capture_start(self):
         self._imu_capture = []; self._imu_capture_t0 = time.monotonic(); self._imu_capture_wall = time.time(); self._imu_capture_tracks = []; self._imu_capture_imu = ""
-        for panel in self._imu_panels():
-            tr = panel.track
-            if tr is not None:
-                tr.taps.append(self._imu_tap); self._imu_capture_tracks.append(tr); self._imu_capture_imu = panel.v_imu.get(); self._imu_capture_mode = tr.mode
-                break
+        for rec in self._imu_recorders(running_only=True):
+            tr = rec.track
+            tr.taps.append(self._imu_tap); self._imu_capture_tracks.append(tr); self._imu_capture_imu = rec.label; self._imu_capture_mode = tr.mode
+            break
         if not self._imu_capture_tracks:
-            self.log("test: no IMU view is recording - no IMU log for this run (open Analyze > IMU, or Monitor > IMU ... in the Test window)")
+            self.log("test: no IMU is being recorded - no IMU log for this run (pick the IMU on the Monitor, or give the test a Monitor selection)")
 
     def _imu_tap(self, v):
         self._imu_capture.append(dict(v))
 
     def _imu_capture_stop(self):
+        for mo in self.motors:
+            b = getattr(mo["master"], "b", None)
+            if hasattr(b, "imu_follow_motor"):
+                b.imu_follow_motor = False
         for tr in getattr(self, "_imu_capture_tracks", []):
             try:
                 tr.taps.remove(self._imu_tap)
@@ -643,6 +654,25 @@ class TestPagesMixin:
         ttk.Button(cr, text="Add criterion", width=14, command=add_crit).grid(row=2, column=4, padx=(10, 2), pady=(4, 0))
         ttk.Button(cr, text="Remove criterion", width=16, command=remove_crit).grid(row=2, column=5, pady=(4, 0))
         redraw_crit()
+        # ---- the Monitor selection the test applies when it runs (0.8.79): the source, the signals, the window, the IMU's track mode
+        monitor = dict(getattr(t, "monitor", None) or {})
+        mf = ttk.LabelFrame(w, text="Monitor while the test runs - the source and signals the Monitor shows when the test starts (overrides the system configuration's selection)", padding=6)
+        mf.pack(fill="x", padx=8, pady=(4, 0))
+        lbl_mon = ttk.Label(mf, text="", foreground=MUTED); lbl_mon.pack(side="left", fill="x", expand=True)
+        def show_mon():
+            p = (self.monitor_panels() or [None])[0]
+            lbl_mon.configure(text=(p.describe_selection(monitor) if p is not None else "%s: %s" % (monitor.get("source", ""), ", ".join(monitor.get("signals") or []))) if monitor
+                              else "none: the Monitor keeps its selection (the system configuration's)")
+        def take_mon():
+            p = (self.monitor_panels() or [None])[0]
+            if p is None:
+                self._error("Monitor", "open the Monitor first: its selection is what the test takes"); return
+            monitor.clear(); monitor.update(p.selection()); show_mon()
+        def clear_mon():
+            monitor.clear(); show_mon()
+        ttk.Button(mf, text="Take the Monitor's selection", width=26, command=take_mon).pack(side="left", padx=(8, 2))
+        ttk.Button(mf, text="None", width=7, command=clear_mon).pack(side="left", padx=2)
+        show_mon()
         # ---- body: palette | arrows | step lists
         body = ttk.Frame(w, padding=8); body.pack(fill="both", expand=True)
         pal = ttk.LabelFrame(body, text="Available: actions, dwell, saved moves", padding=6); pal.pack(side="left", fill="y")
@@ -893,6 +923,7 @@ class TestPagesMixin:
             t.name, t.type, t.description, t.steps = v_name.get(), v_type.get(), txt_desc.get("1.0", "end").strip(), steps
             t.dut = Dut(name=v_dut.get().strip(), part_number=v_pn.get().strip(), require_serial=bool(v_sn.get()))
             t.criteria = [dict(c) for c in criteria]
+            t.monitor = dict(monitor)
             if not t.description:                                               # a default description, editable later: what the test does in one line
                 kinds = [st.op for st in steps]
                 t.description = "%s: %d step%s (%s)%s." % (t.name or t.test_id, len(steps), "" if len(steps) == 1 else "s", ", ".join(dict.fromkeys(kinds)),
@@ -961,6 +992,14 @@ class TestPagesMixin:
         if img is not None:
             b.configure(image=img)
 
+    def _home_button(self, b, enabled: bool):
+        """Enable or disable a home button, its icon dimmed with it (a ttk button does not grey its image by itself)."""
+        b.state(["!disabled"] if enabled else ["disabled"])
+        name = getattr(self, "home_icons", {}).get(b)
+        img = self._icon(name, dim=not enabled) if name else None
+        if img is not None:
+            b.configure(image=img)
+
     def _ibutton(self, parent, icon, text, cmd, style="TButton"):
         """Icon button with the text as a tooltip-ish label underneath (keeps the row short)."""
         f = ttk.Frame(parent)
@@ -989,10 +1028,18 @@ class TestPagesMixin:
                                     ("save", "Save", self._save_move_fields, "Green.TButton"), ("cancel", "Cancel", self._load_move_fields, "TButton")):  # noqa
             fr = self._ibutton(row0, icon, text, cmd, st); fr.pack(side="left", padx=3)
             self.move_buttons[icon] = fr.winfo_children()[0]
+        # the home buttons keep their big text and colors; the icon (a magnifier over a house, a runner toward a house; two houses for All)
+        # sits at the left of the text, dimmed with the button (0.8.79)
         self.btn_find_home = ttk.Button(row0, text="Find Home", style="BigSel.TButton", command=self._find_center_now); self.btn_find_home.pack(side="left", padx=(16, 3))
         self.btn_go_home = ttk.Button(row0, text="Go Home", style="BigGreen.TButton", command=self._go_home_now, state="disabled"); self.btn_go_home.pack(side="left", padx=3)
         self.btn_find_home_all = ttk.Button(row0, text="Find Home All", style="BigSel.TButton", command=lambda: self._home_all("find")); self.btn_find_home_all.pack(side="left", padx=(12, 3))
         self.btn_go_home_all = ttk.Button(row0, text="Go Home All", style="BigGreen.TButton", command=lambda: self._home_all("go"), state="disabled"); self.btn_go_home_all.pack(side="left", padx=3)
+        self.home_icons = {self.btn_find_home: "find_home", self.btn_go_home: "go_home", self.btn_find_home_all: "find_home_all", self.btn_go_home_all: "go_home_all"}
+        for b, name in self.home_icons.items():
+            img = self._icon(name)
+            if img is not None:
+                b.configure(image=img, compound="left")
+        self._home_button(self.btn_go_home, False); self._home_button(self.btn_go_home_all, False)
         self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
         self.btn_move_delete.pack(side="left", padx=8)
         self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
@@ -1226,7 +1273,7 @@ class TestPagesMixin:
 
     def _imu_zero_from_test(self, node, params, abort):
         """The `imu_zero` test step, run from the engine thread: pick the IMU (params["imu"]: any / node / usb / sim), zero its attitude
-        where it is now (sensors.zero_imu, the same store as the Sensors page's Set zero) and reset the Analyze window's IMU track and
+        where it is now (sensors.zero_imu, the same store as the Sensors page's Set zero) and reset the Monitor's IMU track and
         g-force statistics, so the test's recording starts from the origin. Returns (ok, detail)."""
         from . import sensors as S, config_pages as CP
         page = self.page_widgets.get(CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
@@ -1260,10 +1307,9 @@ class TestPagesMixin:
                             page._mark("zero", {"before": info["before"], "after": info["after"], "by": "test step"})
                         finally:
                             page.cur = keep
-                    for panel in self._imu_panels():                       # every IMU view open (the Analyze page's, the Monitor window's)
-                        if panel.track is not None and panel.imu is imu:
-                            panel._new_track(keep=bool(panel.var_keep.get()))  # the track so far kept or dropped, as the box says
-                            panel.track.reset()                            # the Analyze track: velocity, position and the g-force statistics from the origin
+                    for rec in self._imu_recorders():                      # the Monitor's recording of this IMU (every Monitor shows it)
+                        if rec.imu is imu or rec.key == IMK(imu):
+                            rec.reset()                                    # the track so far kept or dropped as Keep previous tracks says; velocity, position and the g-force statistics from the origin
                 except Exception as e:
                     self.log("imu_zero: bookkeeping: %s" % e)
             self.ui_call(put)
@@ -1274,10 +1320,10 @@ class TestPagesMixin:
         the window from the last imu_track_clear / imu_zero step that passed (else the test's start) to the end; the step response of
         the IMU's attitude over every move step whose move is a step. {} when no IMU was recorded."""
         from . import imu_analysis as IA
-        panels = [p for p in self._imu_panels() if p.track is not None]
-        if not panels or not eng.results:
+        recs = self._imu_recorders()
+        if not recs or not eng.results:
             return {}
-        hist = panels[0].track.hist
+        hist = recs[0].track.hist
         cap = list(getattr(self, "_imu_capture", []) or [])
         if cap:
             class _Cap:                                                            # the run's own samples, with the history's rows() interface
@@ -1290,7 +1336,7 @@ class TestPagesMixin:
         t_from = min(starts) if starts else None
         for r in eng.results:
             if r.status == "pass" and r.label.startswith(("imu_track_clear", "imu_zero")) and r.t_end:
-                t_from = r.t_end                                                  # the statistics start over there, as the Analyze window's do
+                t_from = r.t_end                                                  # the statistics start over there, as the Monitor's do
         t, cols = hist.rows(t_from, None)
         metrics = IA.imu_metrics(t, cols)
         responses = []
@@ -1314,39 +1360,35 @@ class TestPagesMixin:
             metrics["step.responses"] = responses                                  # kept for the report (not a criterion)
         return metrics
 
-    def _imu_panels(self):
-        """Every IMU view that is up: the Analyze page's (developer mode) and the Monitor window's IMU window (user mode)."""
-        out = []
-        p = getattr(self, "mon_imu_panel", None)
-        if p is not None:
-            out.append(p)
-        mw = getattr(self, "monitor_window", None)
-        iw = getattr(mw, "imu_window", None) if mw is not None else None
-        if iw is not None:
-            try:
-                if iw.winfo_exists():
-                    out.extend(k for k in iw.winfo_children() if hasattr(k, "clear_tracks"))
-            except Exception:
-                pass
-        return out
+    def _imu_recorders(self, running_only=False):
+        """The IMU recordings the application holds (gui_monitor_panel.ImuRecorder): the Monitor's, shared by the page, the window and
+        the test's IMU log, criteria and track steps."""
+        from .gui_monitor_panel import recorders
+        return recorders(self, running_only)
 
     def _imu_track_clear_from_test(self, node, params):
-        """The `imu_track_clear` test step, run from the engine thread: every IMU view's tracks are cleared (the kept ones too) and
+        """The `imu_track_clear` test step, run from the engine thread: every IMU recording's tracks are cleared (the kept ones too) and
         its velocity / position and g-force statistics start over. Nothing to do when no IMU is being recorded."""
-        panels = [p for p in self._imu_panels() if p.track is not None]
-        if not panels:
-            return True, "no IMU is being recorded (open Analyze > IMU, or Monitor > IMU ... in the Test window): nothing to clear"
+        recs = self._imu_recorders()
+        if not recs:
+            return True, "no IMU is being recorded (pick the IMU on the Monitor, or give the test a Monitor selection): nothing to clear"
         done = threading.Event()
         def put():
             try:
-                for panel in panels:
-                    panel.clear_tracks(reset=True)
+                for rec in recs:
+                    rec.clear_tracks(reset=True)
+                for p in self.monitor_panels():
+                    try:
+                        if p.is_imu:
+                            p.track3d.draw([], kept=())
+                    except Exception:
+                        pass
             finally:
                 done.set()
         self.ui_call(put)
         if not done.wait(5.0):
-            return False, "the Analyze window did not answer"
-        return True, "IMU tracks cleared; velocity, position and g-force statistics start over (%s)" % ", ".join(p.v_imu.get() for p in panels)
+            return False, "the Monitor did not answer"
+        return True, "IMU tracks cleared; velocity, position and g-force statistics start over (%s)" % ", ".join(r.label for r in recs)
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked
@@ -1817,7 +1859,7 @@ class TestPagesMixin:
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
         self._homing = True
-        self.btn_find_home.state(["disabled"]); self.btn_go_home.state(["disabled"])
+        self._home_button(self.btn_find_home, False); self._home_button(self.btn_go_home, False)
         self.log("Find Home (%s): searching for both end stops ..." % self._active_label())
         self._set_check_text([("Find Home (%s): starting" % self._active_label(), "info")])
         self._poll_runner_progress("Find Home")
@@ -2042,7 +2084,7 @@ class TestPagesMixin:
             self.log("%s: %s skipped (not enabled%s)" % ("Find Home All" if what == "find" else "Go Home All", mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], " or no center" if what == "go" else ""))
         self._homing = True
         for b in (self.btn_find_home, self.btn_go_home, self.btn_find_home_all, self.btn_go_home_all):
-            b.state(["disabled"])
+            self._home_button(b, False)
         ab = threading.Event(); self._move_abort = ab; self.move_gen = None
         name = "Find Home" if what == "find" else "Go Home"
         scope = why or "All"
@@ -2131,7 +2173,7 @@ class TestPagesMixin:
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
         self._homing = True
-        self.btn_go_home.state(["disabled"]); self.btn_find_home.state(["disabled"])
+        self._home_button(self.btn_go_home, False); self._home_button(self.btn_find_home, False)
         self.log("Go Home (%s): ramping to center" % self._active_label())
         self._set_check_text([("Go Home (%s): ramping to the center" % self._active_label(), "info")])
         self._poll_runner_progress("Go Home")
@@ -2154,13 +2196,13 @@ class TestPagesMixin:
         if hasattr(self, "btn_go_home"):
             if getattr(self, "_homing", False):          # a Find Home / Go Home in progress keeps every home button greyed
                 for b in (self.btn_go_home, self.btn_find_home, self.btn_find_home_all, self.btn_go_home_all):
-                    b.state(["disabled"])
+                    self._home_button(b, False)
                 return
-            self.btn_go_home.state(["!disabled"] if have else ["disabled"])
-            self.btn_find_home.state(["!disabled"])
-            self.btn_find_home_all.state(["!disabled"])
+            self._home_button(self.btn_go_home, bool(have))
+            self._home_button(self.btn_find_home, True)
+            self._home_button(self.btn_find_home_all, True)
             any_cal = any(self.runner._cal_valid(mo["node"]) for mo in self.motors) if self.motors else have
-            self.btn_go_home_all.state(["!disabled"] if any_cal else ["disabled"])
+            self._home_button(self.btn_go_home_all, bool(any_cal))
 
     def _delete_move(self):
         mv = self.moves.get(self._edit_move_id) if self._edit_move_id else None
