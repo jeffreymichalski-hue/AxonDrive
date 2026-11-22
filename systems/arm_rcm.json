@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "robot": "torso_arm",
   "motors": [
     {
       "id": "ML_001",
@@ -165,5 +166,15 @@
     "A": {
       "skew": 5.0
     }
+  },
+  "monitor": {
+    "source": "motor:ML_001",
+    "group": "Physical",
+    "signals": [
+      "position_rad",
+      "actuator__velocity__fxp_radps",
+      "motor__effort__a__fxp"
+    ],
+    "window_s": 10.0
   }
 }

@@ -227,5 +227,15 @@
     "A": {
       "skew": 12.0
     }
+  },
+  "monitor": {
+    "source": "motor:MR_003",
+    "group": "Physical",
+    "signals": [
+      "position_rad",
+      "actuator__velocity__fxp_radps",
+      "motor__effort__a__fxp"
+    ],
+    "window_s": 10.0
   }
 }
