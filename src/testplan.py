@@ -38,7 +38,7 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear")
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear", "monitor")
 SETUP_OPS = ("system", "imu_zero")      # in a parallel or timed test these run first, in file order, before any node's list starts (the IMU is zeroed before anything moves)
 TEST_TYPES = ("sequential", "parallel", "timed")
 
@@ -86,7 +86,10 @@ class Step:
         if self.op == "imu_zero":
             return "imu_zero: reset the IMU to the origin (%s, %s)" % (self.params.get("imu", "any"), self.who())
         if self.op == "imu_track_clear":
-            return "imu_track_clear: clear the Analyze IMU track and statistics (%s)" % self.who()
+            return "imu_track_clear: clear the Monitor's IMU track and statistics (%s)" % self.who()
+        if self.op == "monitor":
+            sel = self.params.get("selection") if isinstance(self.params.get("selection"), dict) else self.params
+            return "monitor: show %s" % (sel.get("source", "the selection") if isinstance(sel, dict) else "the selection")
         return "%s (%s)" % (self.op, self.who())
 
 
@@ -216,14 +219,16 @@ class TestEngine:
     stays independent of Tk."""
 
     def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None,
-                 imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None, metrics: Optional[Callable] = None):
+                 imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None, metrics: Optional[Callable] = None,
+                 monitor: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
         self.group_of = group_of                 # node -> (member nodes, skew SI, offsets) for coupled steps; None = no coupling known
         self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
         self.imu_zero = imu_zero                 # (node, params, abort) -> (ok, detail): zero the IMU's attitude where it is and reset the Analyze track (the GUI's Sensors page)
-        self.imu_track_clear = imu_track_clear   # (node, params) -> (ok, detail): clear the Analyze window's IMU tracks and start its statistics over (the GUI)
+        self.imu_track_clear = imu_track_clear   # (node, params) -> (ok, detail): clear the Monitor's IMU tracks and start its statistics over (the GUI)
+        self.monitor = monitor                   # (node, params) -> (ok, detail): the Monitor shows the step's selection (the GUI, 0.8.81)
         self.metrics_fn = metrics                # (engine) -> {metric: value}: the analysis at the end of the run, for the test's criteria (the GUI)
         self.metrics = {}                        # what it returned
         self.criteria_results = []               # imu_analysis.evaluate's rows
@@ -501,6 +506,12 @@ class TestEngine:
             if self.imu_track_clear is None:
                 return False, "the imu_track_clear step needs the GUI (the Analyze window)"
             return self.imu_track_clear(s.node, dict(s.params))
+        if s.op == "monitor":
+            # the Monitor switches to the step's selection (params["selection"], as the Monitor's Save to Test writes it, or the params
+            # themselves): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81)
+            if self.monitor is None:
+                return False, "the monitor step needs the GUI"
+            return self.monitor(s.node, dict(s.params))
         if s.op == "select":
             return mo.select(s.node)
         if s.op == "limits":

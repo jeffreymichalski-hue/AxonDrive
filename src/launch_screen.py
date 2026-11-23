@@ -19,7 +19,7 @@ from . import launcher as L
 from . import theme as T
 from . import winframe as W
 
-COMING_SOON = ("work", "analyze")
+COMING_SOON = ("work",)
 TITLES = {"configure": "Configure", "test": "Test"}
 POLL_MS = 250
 GRIP, CORNER, TITLE_H = 5, 14, 32
@@ -381,6 +381,8 @@ class LaunchOverlay:
             self.app.open_help()
         elif key == "monitor":
             self.app.open_monitor()
+        elif key == "analyze":
+            self.app.open_analyze()
         elif key == "configure":
             self.app.open_app("developer", CP.PAGE["robots"])      # Configure opens on the Robots page: the robot first
         elif key == "test":

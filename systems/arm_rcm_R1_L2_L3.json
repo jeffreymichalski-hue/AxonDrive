@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "robot": "torso_arm",
   "motors": [
     {
       "id": "MR_003",
@@ -228,7 +229,7 @@
     }
   },
   "monitor": {
-    "source": "imu:serial:100425",
+    "source": "imu:serial:100426",
     "group": "Attitude",
     "signals": [
       "att_pitch",

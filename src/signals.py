@@ -113,7 +113,8 @@ def describe(name, drive="rotary"):
                 lab += " (slow)"
             unit = ul if drive == "linear" else ur
             full = lab + _qualifier(bare, ur != ul)                 # the variants of one field told apart: (rad) / (m), fixed-point, raw (0.8.80)
-            return {"name": name, "label": lab, "full": full, "category": cat, "group": grp, "unit": unit, "applies": kinds in ("both", drive), "source": source}
+            return {"name": name, "label": lab, "full": full, "category": cat, "group": grp, "unit": unit, "applies": kinds in ("both", drive), "source": source,
+                    "unit_kind": _unit_kind(bare), "base": _base(bare)}
     lab = _plain(bare) + (" (slow)" if source == "slow" else "")
     return {"name": name, "label": lab, "full": lab + _qualifier(bare, False), "category": "Status", "group": "Other", "unit": "", "applies": True, "source": source}
 
@@ -125,6 +126,49 @@ def export_rules():
 
 
 _UNIT_WORDS = {"rad": "rad", "radps": "rad/s", "m": "m", "mps": "m/s", "nm": "N m", "n": "N", "deg": "deg", "nmprad": "N m/rad", "npm": "N/m", "nmsprad": "N m s/rad", "nspm": "N s/m"}
+
+
+_ROTARY_TOKENS = {"rad", "radps", "nmprad", "nmsprad", "nm"}
+_LINEAR_TOKENS = {"m", "mps", "npm", "nspm", "n"}
+_UNIT_HEADS = ("actuator", "motor", "joint", "cmd", "gain", "aps")
+
+
+def _tokens(bare):
+    head, _, tail = bare.partition("__")
+    return head, (set(t for t in tail.replace("__", "_").split("_") if t) if tail else set())
+
+
+def _unit_kind(bare):
+    """"rotary" for a field in rad / rad/s / N m, "linear" for one in m / m/s / N (the actuator, motor, joint, command and gain fields
+    carry both copies), None otherwise."""
+    head, tokens = _tokens(bare)
+    if head not in _UNIT_HEADS:
+        return None
+    if tokens & _ROTARY_TOKENS:
+        return "rotary"
+    if tokens & _LINEAR_TOKENS:
+        return "linear"
+    return None
+
+
+def _base(bare):
+    """What is measured, without the unit and the copy: actuator__position for actuator__position__fxp_rad and actuator__position__m__fxp."""
+    parts = [p for p in bare.split("__") if p]
+    n = 3 if parts and parts[0] == "cmd" else 2                   # cmd__actuator__position, actuator__position, gain__actuator_impedance_kp
+    return "__".join(parts[:n]) if len(parts) >= n else bare
+
+
+def _fits_drive(d, drive, bases):
+    """The catalog's rule (0.8.81): a drive lists the copies of a field in its own unit - a linear drive the m / m/s / N ones, a rotary
+    the rad / rad/s / N m ones - when both copies are there (bases: {base: {unit kinds present}}); a field with one copy only is
+    listed whatever its unit. A linear actuator never lists the motor's angle and speed."""
+    bare = d["name"].split(":", 1)[-1]
+    if drive == "linear" and bare.startswith(("motor__position", "motor__velocity", "cmd__motor__position", "cmd__motor__velocity")):
+        return False
+    uk = d.get("unit_kind")
+    if uk and uk != drive and drive in bases.get(d.get("base"), set()):
+        return False
+    return True
 
 
 def _qualifier(bare, unit_varies):
@@ -154,9 +198,14 @@ def catalog(names, drive="rotary", query=""):
     """{category: {group: [describe(...)]}} for the names that apply to the drive and match the query (words in the label or the name)."""
     from .search import matches
     out = {c: {} for c in CATEGORIES}
-    for n in sorted(names):
-        d = describe(n, drive)
-        if not d["applies"] or not matches(query, d["label"] + " " + n + " " + d["group"] + " " + d["category"]):
+    descs = [describe(n, drive) for n in sorted(names)]
+    bases = {}
+    for d in descs:
+        if d.get("unit_kind"):
+            bases.setdefault(d["base"], set()).add(d["unit_kind"])
+    for d in descs:
+        n = d["name"]
+        if not d["applies"] or not _fits_drive(d, drive, bases) or not matches(query, d["label"] + " " + n + " " + d["group"] + " " + d["category"]):
             continue
         out.setdefault(d["category"], {}).setdefault(d["group"], []).append(d)
     for c in list(out):

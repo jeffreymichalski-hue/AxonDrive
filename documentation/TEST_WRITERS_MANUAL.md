@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.80.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.81.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -282,7 +282,7 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | `dut` | What is under test (see 4.2a); optional |
 | `steps` | Ordered list of step objects |
 | `criteria` | Pass / fail criteria judged on the IMU analysis when the test ends (see 4.5); optional |
-| `monitor` | The Monitor selection the test applies when it runs (see 4.6); optional |
+| `monitor` | The Monitor selection the test applies when it runs (see 4.6); optional. A `monitor` step switches it during the run |
 
 ### 4.2a DUT block
 
@@ -326,6 +326,7 @@ rather than a tracked unit leave `require_serial` false.
 | `halt` | Stops any running generator and holds. | — |
 | `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
 | `imu_zero` | Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Monitor's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
+| `monitor` | Switches every Monitor to the step's selection (`params.selection`, as Save to Test writes it): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81). The editor's palette records what the Monitor shows when the step is added | - |
 | `imu_track_clear` | Clears the Monitor's IMU tracks (the kept ones too) and starts its velocity / position and g-force statistics over; the IMU's own zero is not touched. A lane step: it runs where it is put - after the home, before the moves under test (in a parallel test put it after the sync that follows both homes). Passes with nothing to do when no IMU is being recorded. | — |
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
@@ -384,7 +385,7 @@ and criteria then have their recording. The object is what the Monitor's **Save 
             "selection_list": false, "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true}
 ```
 
-`source` is the tab in front: `motor:<motor id>` (the id in the system configuration, `MR_003`, `ML_001` ...), `all` (every motor
+A `monitor` **step** carries the same object in `params.selection` and applies it when it runs (`tD_TORSO_001` uses three: the linear motor for the bow steps, the rotary for the hip steps, All motors at the end). `source` is the tab in front: `motor:<motor id>` (the id in the system configuration, `MR_003`, `ML_001` ...), `all` (every motor
 overlaid) or `imu:<key>` (`serial:<serial number>` for a VN-100 and the simulated IMUs, `host:<node>` for a board IMU without one);
 `group` is the group button (`""` for All); `selections` is every source's selection - `shown` is plotted, `hidden` is kept in the
 Monitor's selection list but off the chart - with the history keys as names (a motor's PDO field names, an IMU's channel names:

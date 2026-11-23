@@ -184,7 +184,7 @@ class TimeChart(tk.Canvas):
 
 
 class AxonGui(TestPagesMixin, tk.Tk):
-    def __init__(self, simulate=False, launcher=False):
+    def __init__(self, simulate=False, launcher=False, board_imu=True):
         """launcher: build the application inside the launch screen's floating window (see launch_screen.py)."""
         super().__init__()
         T.apply(self)                             # dark ttk styles and Tk defaults for every widget built after this
@@ -205,8 +205,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.gens = {}             # id(master) -> (master, gen) for the other motors when "All motors" is on
         self.buses = []                 # one entry per opened NIC: {"ifname", "master", "slaves"}
         self.motors = []                # one entry per selected motor: {"node", "bus", "pos", "master", "layout", "frame"}
+        self.sim_board_imu = bool(board_imu)   # the simulated rotary's board IMU (tests use it; --sim runs with the external VN-100 alone, 0.8.81)
         self.imu_recorders = {}         # IMU key -> gui_monitor_panel.ImuRecorder: the IMUs recorded for the Monitor and the tests (0.8.79)
         self.monitor_window = None      # gui_monitor.MonitorWindow while it is open (mon_panel is its panel)
+        self.analyze_window = None      # gui_analyze.AnalyzeWindow while it is open (0.8.81)
         self.active_node = 1
         self.syscfg = SystemConfig()
         from . import params as _P
@@ -981,6 +983,20 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.launch is not None and not getattr(self.launch, "window_open", False):
             self.launch.show_window("configure" if self.app_mode == "developer" else "test")
         return self.open_monitor_window()
+
+    def open_analyze(self):
+        """Analyze in the launch menu (0.8.81): the Analyze window beside the application window - the step-response analysis of a run."""
+        if self.launch is not None and not getattr(self.launch, "window_open", False):
+            self.launch.show_window("configure" if self.app_mode == "developer" else "test")
+        w = self.__dict__.get("analyze_window")
+        try:
+            if w is not None and w.winfo_exists():
+                w.deiconify(); w.lift(); w.refresh(); return w
+        except Exception:
+            pass
+        from .gui_analyze import AnalyzeWindow
+        self.analyze_window = AnalyzeWindow(self)
+        return self.analyze_window
 
     def open_monitor_for(self, imu=None):
         """The Sensors page's Monitor button: the Monitor window showing this IMU."""
@@ -1932,7 +1948,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
     # ------------------------------------------------------------- actions
     def _backend_for(self, name):
         if name.startswith("sim-"):
-            return SimBackend(linear=name != "sim-rotary", legacy=(name == "sim-linear17"))
+            return SimBackend(linear=name != "sim-rotary", legacy=(name == "sim-linear17"), board_imu=getattr(self, "sim_board_imu", True))
         return PysoemBackend(name)
 
     def _open(self, auto=True):
@@ -2890,15 +2906,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
             held = time.monotonic() - t0
             self.move_gen = None
             others = list(self.gens.values())
-            self._stop_others()
             if held < 0.2:
-                for mm, g in others:                                   # a tap nudges the other motors by one jog-second too
-                    mm.set_targets(position_rad=g[3] + g[2] * 1.0, velocity_radps=0.0)
                 goal = p0 + a * 1.0                                    # tap: one second's worth of jog
                 self.tv["position_rad"].set(round(self.u_pos(goal), 3))
                 self._apply_targets()
+                if getattr(self, "_mirror", None):
+                    time.sleep(0.05)                                   # the coupled followers mirror the leader's targets at 5 ms: let them take the nudge before the mirror stops (0.8.81)
+                self._stop_others()
+                for mm, g in others:                                   # a tap nudges the other motors by one jog-second too
+                    mm.set_targets(position_rad=g[3] + g[2] * 1.0, velocity_radps=0.0)
                 self.log("jog tap: nudged target by %.1f %s to %.2f %s from center" % (self.u_ang(a), self.unit_name, self.u_pos(goal), self.unit_name))
             else:
+                self._stop_others()
                 self._hold_here()
                 p = m.position() or 0.0
                 self.log("jog ended after %.1f s: joint at %.2f %s from center (moved %.2f %s)" % (held, self.u_pos(p), self.unit_name, self.u_ang(p - p0), self.unit_name))
@@ -3618,7 +3637,7 @@ def main(argv=None):
     """Run the GUI behind the launch screen; whatever ends the process, the motor is de-energized on the way out.
     --direct leaves the launch screen out."""
     argv = sys.argv[1:] if argv is None else argv
-    app = AxonGui(simulate="--sim" in argv, launcher="--direct" not in argv)
+    app = AxonGui(simulate="--sim" in argv, launcher="--direct" not in argv, board_imu="--sim-board-imu" in argv)   # --sim: one external VN-100 (the bench's); --sim-board-imu adds the board one
     from .trace import ON as _trace_on, count_configure
     if _trace_on:
         app.bind_all("<Configure>", count_configure, add="+")      # TRACE: which widgets keep re-laying out (a layout that never settles)

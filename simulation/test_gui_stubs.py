@@ -1,7 +1,7 @@
 """Run the Tk window code (floating window, launch overlay, Help, Parameters page) against a stand-in for Tk that remembers
 what it is asked to do. It finds wrong names, wrong arguments and broken logic in code that otherwise needs a display; it does not
 check how anything looks. Run as its own process (python simulation/test_gui_stubs.py): it replaces tkinter for the whole process."""
-import json, os, re, sys, tempfile, time, types
+import json, math, os, re, sys, tempfile, time, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 STACK = []                                         # every Misc.lift(widget), in order
@@ -287,7 +287,7 @@ class App(W):
         self.syscfg = S.SystemConfig.from_discovery([("linear", "PB320"), ("rotary", "RB430")])
         self.dirty_calls, self.changed, self.saved = 0, [], 0
         self.errors, self.save_as_calls, self.save_as_to, self.refreshed = [], 0, "", 0
-        self.gotos, self.buses, self.motors, self.monitors, self.titles = [], [], [], 0, []
+        self.gotos, self.buses, self.motors, self.monitors, self.titles, self.analyzes = [], [], [], 0, [], 0
         self.estop_state, self.cycle_text = ("ESTOP ?", ""), ""
         self.opened_pages = []
         self.settings_opened, self.applied, self.restarts = 0, [], 0
@@ -309,6 +309,7 @@ class App(W):
     def auto_select_motors(self): self.auto_calls += 1; return self.auto_result
     def set_banner_title(self, title): self.titles.append(title)
     def open_monitor(self): self.monitors += 1; self.overlay.show_window("configure")   # 0.8.80: the Monitor is its own window; the application window opens on Configure
+    def open_analyze(self): self.analyzes += 1; self.overlay.show_window("configure")   # 0.8.81: the Analyze window beside the application window
     def _on_close(self): self.closed = True
     def _set_cfg_dirty(self, d=True): self.dirty_calls += 1
     def param_changed(self, motor=None): self.changed.append(motor)
@@ -418,9 +419,11 @@ def test_overlay_pages_windows_and_stacking():
     assert ov.page == "home" and ov.menu_open and not ov.window_open
     STACK.clear(); ov._stack()
     assert STACK[STACK.index(ov.window) + 1] is ov.backdrop           # hidden again: the backdrop covers the window
-    for key in ("work", "analyze"):                                   # the Coming soon pages (Analyze since 0.8.79: the Monitor took its display)
+    for key in ("work",):                                             # the Coming soon page
         ov._select(key)
         assert ov.page == key and not ov.window_open and not ov.help_open and not ov.menu_open
+    ov._select("analyze"); assert app.analyzes == 1 and ov.window_open and ov.page == "configure"   # Analyze opens its window beside the application window (0.8.81)
+    ov.go_home()
     ov._select("monitor")                                             # Monitor opens the Monitor window beside the application window (0.8.80)
     assert app.monitors == 1 and ov.window_open and ov.page == "configure" and ov.window.lbl_title.opts["text"].endswith("Configure")
     assert app.titles[-1] == "Configure"
@@ -961,15 +964,16 @@ def test_test_page_and_monitor_search():
             return [k.opts["text"] for k in _walk(panel.inner) if "variable" in getattr(k, "opts", {}) and "text" in k.opts]
         panel.set_group("")                                                       # All: every signal of this drive
         texts = checks()
-        assert "Output position (rad, fixed-point)  [rad]" in texts and "Commanded position (rad)  [rad]" in texts and "Faults" in texts and "Encoder angle (A1339)  [deg]" in texts and len(texts) == 5
+        assert "Output position (rad, fixed-point)  [deg from ctr]" in texts and "Commanded position (rad)  [deg from ctr]" in texts and "Faults" in texts and "Encoder angle (A1339)  [deg]" in texts and len(texts) == 5   # the Settings page's units (0.8.81)
         assert panel.lbl_count.opts["text"] == "5 signals, rotary drive"
-        panel.set_group("Physical")                                               # the group button: that group's signals listed, its preset ticked in addition
-        assert sorted(checks()) == ["Output position (rad, fixed-point)  [rad]", "Output velocity (rad/s, fixed-point)  [rad/s]"] and panel.group_buttons["Physical"] is not None
-        assert {"actuator__position__fxp_rad", "actuator__velocity__fxp_radps", "cmd:cmd__actuator__position__rad", "diag__faults_0__x"} <= set(panel.sel_motor)
-        panel.set_group("Status"); assert checks() == ["Faults"] and "diag__faults_0__x" in panel.sel_motor and "actuator__position__fxp_rad" in panel.sel_motor   # several groups at once (0.8.80)
+        before = list(panel.sel_motor)
+        panel.set_group("Physical")                                               # the group button lists that group's signals - and ticks nothing (0.8.81)
+        assert sorted(checks()) == ["Output position (rad, fixed-point)  [deg from ctr]", "Output velocity (rad/s, fixed-point)  [deg/s]"] and panel.group_buttons["Physical"] is not None
+        assert panel.sel_motor == before and "diag__faults_0__x" in panel.sel_motor
+        panel.set_group("Status"); assert checks() == ["Faults"] and panel.sel_motor == before
         panel.set_group("")
         panel.var_q.set("position")
-        assert sorted(checks()) == ["Commanded position (rad)  [rad]", "Output position (rad, fixed-point)  [rad]"] and panel.lbl_count.opts["text"] == "2 of 5"
+        assert sorted(checks()) == ["Commanded position (rad)  [deg from ctr]", "Output position (rad, fixed-point)  [deg from ctr]"] and panel.lbl_count.opts["text"] == "2 of 5"
         panel.var_q.set("zzzz")
         assert checks() == [] and panel.lbl_count.opts["text"] == "0 of 5"
         panel.var_q.set(""); assert len(checks()) == 5
@@ -977,12 +981,16 @@ def test_test_page_and_monitor_search():
         assert "Motor voltage (fixed-point)  [V]" in checks() and len(checks()) == 6
         app.units_linear, app.units = "mm", "deg"
         fm.motor_type = "linear"; panel._fill_signals()                           # a linear drive: the rotary-only encoder signal is left out, units are linear
-        t = checks(); assert "Encoder angle (A1339)  [deg]" not in t and "Output position (rad, fixed-point)  [m]" in t and panel.lbl_count.opts["text"] == "5 signals, linear drive"
+        t = checks(); assert "Encoder angle (A1339)  [deg]" not in t and "Output position (rad, fixed-point)  [mm from ctr]" in t and panel.lbl_count.opts["text"] == "5 signals, linear drive"   # the only copy of the field: listed, in mm
+        panel.register_signals(["actuator__position__m__fxp", "actuator__velocity__mps__fxp"]); panel._fill_signals()
+        t = checks(); assert "Output position (m, fixed-point)  [mm from ctr]" in t and not any(x.startswith("Output position (rad") for x in t) and "Commanded position (rad)  [mm from ctr]" in t and panel.lbl_count.opts["text"] == "5 signals, linear drive"   # with the m copies there, the rad ones go; the command has no m copy here, so it stays (0.8.81)
+        for k in ("actuator__position__m__fxp", "actuator__velocity__mps__fxp"):
+            panel.motor_vars.pop(k)
         fm.motor_type = "rotary"
         from src import signals as SIG
         assert SIG.preset("Physical", panel.motor_vars) == ["actuator__position__fxp_rad", "cmd:cmd__actuator__position__rad", "actuator__velocity__fxp_radps"]
         panel.var_raw.set(True); panel._fill_signals()
-        assert "actuator__position__fxp_rad" in checks() and "Output position (rad, fixed-point)  [rad]" not in checks()           # the raw names, on request
+        assert "actuator__position__fxp_rad" in checks() and "Output position (rad, fixed-point)  [deg from ctr]" not in checks()           # the raw names, on request
         panel.var_raw.set(False); panel._fill_signals()
         panel.set_plots(["actuator__position__fxp_rad", "diag__faults_0__x"])
         # the selection list (0.8.80): every source's selection by category; its box hides (kept), its x removes; the selection is per source
@@ -1194,7 +1202,7 @@ def test_monitor_window_reads_bounded_history_on_its_own():
             app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
             w = app.open_monitor_window(); p = w.panel
             assert app.monitor_window is w and p.kind == "motor" and p.source_label() == "node 1" and not p.follow_active
-            p.set_group("Physical"); assert "actuator__position__fxp_rad" in p.sel_motor and len(p.motor_vars) > 20
+            p.set_group("Physical"); assert "actuator__velocity__fxp_radps" in p.sel_motor and len(p.motor_vars) > 20      # the rotary's default plots
             p._tick()                                                                                # draws from a bounded window copy
             assert p.chart.called("create_line") and "node 1: %d signal(s)" % len(p.sel_motor) in p.lbl_status.opts["text"]
             assert app.open_monitor_window() is w                                                  # one window, raised
@@ -1937,7 +1945,7 @@ def test_the_monitor_records_the_simulated_vn100():
             assert panel.sel_imu == list(IT.preset("G force")) and panel.group_imu == "G force"
             assert set(panel.checks) == {"g_x", "g_y", "g_z", "g_vec", "gl_x", "gl_y", "gl_z", "gl_vec"}     # the G force group button: its channels listed
             panel.set_group(""); assert set(panel.checks) == set(IT.NAMES)                                 # All: every channel
-            panel.set_group("G force"); assert panel.sel_imu == list(IT.preset("G force"))
+            panel.set_group("G force"); assert panel.sel_imu == list(IT.preset("G force"))                 # listing a group ticks nothing (0.8.81)
             assert _drain(app, 3.0, lambda: panel.track.samples > 20)
             panel._tick()
             g = panel.track.stat_table()
@@ -1972,12 +1980,12 @@ def test_the_monitor_records_the_simulated_vn100():
             panel._toggle_record(); assert panel.track.running and panel.ibuttons["rec"][1].opts["text"] == "Stop recording"
             # the selection: what the system configuration and a test carry
             sel = panel.selection()
-            assert sel["source"] == "imu:serial:100426" and sel["group"] == "Track" and sel["signals"] == ["gl_vec", "pos_x", "pos_y", "pos_z"] and sel["window_s"] == 5.0 and sel["track_mode"] == "shaker"
+            assert sel["source"] == "imu:serial:100426" and sel["group"] == "Track" and sel["signals"] == ["gl_vec"] and sel["window_s"] == 5.0 and sel["track_mode"] == "shaker"
             app.motors = []; panel.refresh_sources()
             # no motor: only the IMU is listed; the recording goes on when the Monitor has no IMU tab shown
             rec = panel.rec; panel.src = None; panel.rec = None; panel._show_imu_widgets(False); assert rec.running
             assert not panel._row_imu_shown and not panel._right_shown and not panel._bottom_shown
-            panel.apply_selection(sel); assert panel.is_imu and panel.sel_imu == ["gl_vec", "pos_x", "pos_y", "pos_z"] and panel.group_imu == "Track" and panel.rec is rec
+            panel.apply_selection(sel); assert panel.is_imu and panel.sel_imu == ["gl_vec"] and panel.group_imu == "Track" and panel.rec is rec
             # Save System Config from the Monitor: without motors nothing to write, the selection is remembered in the configuration
             panel._save_syscfg(); assert app.syscfg.monitor == sel and "no motors" in panel.lbl_status.opts["text"]
             d = app.syscfg.to_dict(); assert d["monitor"]["source"] == "imu:serial:100426"
@@ -2192,6 +2200,27 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
                 assert abs(d["topics"]["axondrive_imu"][-1]["att_pitch"] - 10.0) < 0.5 and len(d["lines"]) == 6                       # three steps: start and end lines
                 assert os.path.exists(ulg[:-4] + ".csv")
                 m2 = app._metrics_from_test(eng); assert m2["imu.samples"] <= n_cap                                                  # the analysis reads the capture
+                assert all("t_s" in r_ and "hold_s" in r_ for r_ in m2.get("step.responses", []))                                      # on the log's clock (0.8.81)
+                # 0.8.81: the Analyze window reads a result file beside its IMU log - the step table, the criteria, the tuning read-out, the plot
+                import json
+                from src import testplan as TPm
+                old_rd = TPm.results_dir; TPm.results_dir = lambda: os.path.join(tmp, "results"); os.makedirs(TPm.results_dir(), exist_ok=True)
+                try:
+                    res = os.path.join(TPm.results_dir(), "20261120_080000-tS_T01-step test.json")
+                    with open(res, "w") as fh:
+                        json.dump({"test_id": "tS_T01", "name": "step test", "outcome": "PASS", "started": "2026-11-20 08:00:00", "criteria": IA.evaluate([{"metric": "step.overshoot_pct.max", "max": 30.0}], m),
+                                   "metrics": m, "steps": []}, fh)
+                    w = app.open_analyze(); assert app.analyze_window is w and w.current == res
+                    assert w.responses and len(w.responses) == 2                                                                        # two steps in the table (max / min / mean under them)
+                    assert "PASS" in w.txt_crit.get("1.0", "end") and "Second-order fit over 2 steps" in w.txt_tune.get("1.0", "end")
+                    assert w.plot.called("create_line")                                                                                # the IMU log beside the result drew
+                    from src import gui_analyze as GA
+                    fit = GA.second_order_fit(m["step.responses"]); assert fit and fit["peak_s"] > 0 and "kd_over_kp_s" in fit
+                    fit2 = GA.second_order_fit([{"overshoot_pct": 25.0, "peak_s": 0.5}, {"overshoot_pct": 25.0, "peak_s": 0.5}])
+                    assert abs(fit2["zeta"] - 0.4037) < 0.001 and abs(fit2["wd"] - 2 * math.pi) < 1e-9 and "Kd x" in GA.tuning_text(fit2, [{}, {}])
+                    assert app.open_analyze() is w; w.close(); assert app.analyze_window is None
+                finally:
+                    TPm.results_dir = old_rd
             finally:
                 G.AxonGui._data_dir = old_dd
             from src.gui_monitor_panel import stop_recorders
@@ -2232,7 +2261,7 @@ def test_the_monitor_selection_travels_with_the_system_configuration_and_a_test(
             # the system configuration: written with the selection, loaded with it applied
             cfg = SystemConfig(); cfg.monitor = dict(sel); path = os.path.join(tmp, "m.json"); cfg.save(path)
             back = SystemConfig.load(path); assert back.monitor == sel
-            panel.set_group("Attitude"); panel.var_win.set(10.0); assert panel.sel_imu != sel["signals"]
+            panel.set_group("Attitude"); panel.set_plots(["att_pitch"]); panel.var_win.set(10.0); assert panel.sel_imu != sel["signals"]
             app.apply_monitor_selection(back.monitor, "load")
             assert panel.sel_imu == sel["signals"] and panel.group_imu == "G force" and panel.var_win.get() == 2.0
             # a motor not connected yet: the selection waits for it
@@ -2263,8 +2292,8 @@ def test_the_monitor_selection_travels_with_the_system_configuration_and_a_test(
             panel._sync_save_test(); assert panel._test_enabled is False
             app.tests = {t.test_id: t}; app.tree_tests.selection_set(t.test_id)
             panel._sync_save_test(); assert panel._test_enabled is True
-            panel.set_group("Rates"); panel._save_to_test()
-            saved = Test.load(os.path.join(tmp, "tM_T01.json")); assert saved.monitor["group"] == "Rates" and saved.monitor["signals"] == panel.sel_imu
+            panel.set_group("Rates"); panel.set_plots(["rate_x", "rate_y"]); panel._save_to_test()
+            saved = Test.load(os.path.join(tmp, "tM_T01.json")); assert saved.monitor["group"] == "Rates" and saved.monitor["signals"] == ["rate_x", "rate_y"]
             assert "saved into test tM_T01" in panel.lbl_status.opts["text"]
             # Auto zoom (0.8.80): off holds each band's range
             panel._toggle_autozoom(); assert not panel.chart.autoscale and panel.ibuttons["auto_zoom"][1].opts["text"] == "Auto zoom off"
@@ -2285,6 +2314,107 @@ def test_the_monitor_selection_travels_with_the_system_configuration_and_a_test(
                 pass
     finally:
         M.settings_path = old; GSn.records_path = old_rec; TP.tests_dir = old_tests
+
+
+def test_the_monitor_step_and_the_single_external_imu():
+    """0.8.81: with --sim the bench has one IMU, the external simulated VN-100 (no board IMU unless --sim-board-imu); the `monitor` test
+    step switches every Monitor to its selection; the torso demo test and its moves load."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True, board_imu=False)
+        from src.master import AxonMaster, SimBackend
+        from src import sensors as S
+        from src.testplan import Test, Step, Move
+        m = AxonMaster(SimBackend(linear=False, board_imu=False)); m.open_and_scan(); m.select(0); assert m.start()
+        try:
+            time.sleep(0.3)
+            app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
+            assert S.find_imus(app.motors) == []                                                      # the simulated rotary carries no IMU now
+            page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
+            assert [i.kind for i in page.imus] == ["vn100_sim"] and page.sim_imu.state_fn is not None   # one IMU, riding the chain
+            w = app.open_monitor_window(); p = w.panel
+            assert [s_[0] for s_ in p.sources] == ["motor", "imu"]
+            # the monitor step: the Monitor shows the step's selection; without one it fails with a reason
+            import threading
+            out = {}
+            th = threading.Thread(target=lambda: out.update(r=app._monitor_from_test(1, {"selection": {"source": "imu:serial:100426", "signals": ["vel_x", "pos_x"], "group": "Track"}})))
+            th.start(); assert _drain(app, 5.0, lambda: "r" in out); th.join()
+            ok, detail = out["r"]
+            assert ok and p.is_imu and p.sel_imu == ["vel_x", "pos_x"] and "Simulated VN100" in detail
+            ok, detail = app._monitor_from_test(1, {}); assert not ok and "carries no selection" in detail
+            assert Step("monitor", 1, params={"selection": {"source": "all"}}).label() == "monitor: show all"
+            # the torso demo: 37 steps, every move on disk, three Monitor selections, the IMU's lever
+            t = Test.load(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tD_TORSO_001.json")); moves = Move.load_all()
+            assert len(t.steps) == 37 and all(s_.move_id in moves for s_ in t.steps if s_.move_id) and [s_.op for s_ in t.steps].count("monitor") == 3
+            assert t.monitor["source"] == "motor:ML_001" and t.monitor["lever_mm"] == [0.0, 1200.0, 100.0] and t.monitor["track_mode"] == "arm"
+            assert moves["mD_Ltop"].kind == "ramp" and moves["mD_Ltop"].target == 60.0 and moves["mD_R025"].amplitude == 25.0 and moves["mD_L030n"].amplitude == -30.0
+            w.close()
+        finally:
+            m.stop()
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old
+
+
+def test_a_jog_tap_nudges_the_coupled_follower_too():
+    """0.8.81: a jog click shorter than 0.2 s is a nudge of one jog-second; the coupled follower takes it as well (the mirror used to be
+    stopped before the leader's nudged target went out, so a tap on ML_001 left ML_002 where it was)."""
+    import threading
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True)
+        from src.master import AxonMaster, SimBackend
+        from src import axon_defs as D
+        masters = [AxonMaster(SimBackend(linear=True)), AxonMaster(SimBackend(linear=True, legacy=True)), AxonMaster(SimBackend(linear=False))]
+        for m in masters:
+            m.open_and_scan()
+        stop = threading.Event()
+        def kicker():                                                                        # the masters' deadmen, fed as the GUI's tick does
+            while not stop.is_set():
+                for m in masters:
+                    m.kick()
+                time.sleep(0.05)
+        threading.Thread(target=kicker, daemon=True).start()
+        try:
+            app.buses = [{"ifname": n, "master": m, "slaves": m.slaves} for n, m in zip(("sim-linear", "sim-linear17", "sim-rotary"), masters)]
+            app._show_slaves([(b["ifname"], s) for b in app.buses for s in b["slaves"]])
+            assert app._try_load_syscfg(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "systems", "arm_rcm.json"))
+            for iid in app.tree_nodes.get_children():
+                app.tree_nodes.selection_add(iid)
+            app._select(); assert _drain(app, 3.0, lambda: len(app.motors) == 3 and all(mo["master"].running for mo in app.motors))
+            app._enable(); assert _drain(app, 6.0, lambda: all(mo["master"].status_word & D.SW_OPERATION_ENABLED for mo in app.motors[:2]))
+            assert app._an() == 1 and len(app._group_masters()) == 1 and app.var_coupled_move.get()
+            t1 = app.motors[0]["master"].targets.position_rad; t2 = app.motors[1]["master"].targets.position_rad
+            app.var_jog.set("5.0")
+            app._jog(1); app._jog(0)                                                             # a tap
+            d1 = app.motors[0]["master"].targets.position_rad - t1; d2 = app.motors[1]["master"].targets.position_rad - t2
+            assert abs(d1 - 0.005) < 1e-6 and abs(d2 - 0.005) < 1e-6, (d1, d2)                 # both nudged 5 mm
+            assert any("jog tap: nudged target by 5.0 mm" in l for l in _log_lines(app)) and any("1 coupled follower(s) mirror ML_001" in l for l in _log_lines(app))
+            # a held jog: the generator drives the leader, the mirror the follower
+            p1 = app.motors[0]["master"].position(); p2 = app.motors[1]["master"].position()
+            app._jog(1); t0 = time.time()
+            while time.time() - t0 < 0.8:
+                app.move_gen = app._advance_gen(app.master_, app.move_gen); app._drain_ui_calls(); time.sleep(0.05)
+            app._jog(0); _drain(app, 0.5)
+            q1 = app.motors[0]["master"].position() - p1; q2 = app.motors[1]["master"].position() - p2
+            assert q1 > 0.002 and abs(q1 - q2) < 0.0015, (q1, q2)                                 # the follower moved with the leader
+        finally:
+            stop.set()
+            for m in masters:
+                m.stop()
+            try:
+                app.estop()
+            except Exception:
+                pass
+    finally:
+        M.settings_path = old
 
 
 def _walk(widget):

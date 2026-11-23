@@ -148,14 +148,23 @@ def stop_recorders(app):
 
 # ------------------------------------------------------------------------------------------------- the 3-D track
 def _project(p):
+    """A point of the tracker's world frame (x forward, y right, z down) on the canvas, shown in the robot frame (0.8.81): X to the
+    right, Y up the screen, Z (out of the torso) toward you as a short slant - kinematics.track_to_robot, then the Sensors page's
+    oblique projection with its axes reassigned."""
     from .gui_sensors import _project as pr
-    return pr(p)
+    from .kinematics import track_to_robot
+    rx, ry, rz = track_to_robot(p)
+    return pr((rx, rz, -ry))
+
+
+def _robot_mm(p):
+    from .kinematics import track_to_robot
+    return [1000.0 * v for v in track_to_robot(p)]
 
 
 class Track3D(tk.Canvas):
-    """The position estimate as a path in the world frame (x forward, y right, z down), in the same oblique drafting projection as
-    the Sensors page's box: +X to the right, +Z down the screen, +Y toward you as a short slant. Auto-scaled to the path; the newest
-    point marked."""
+    """The position estimate as a path, drawn in the robot frame (X right, Y up, Z out of the torso toward you; 0.8.81) in the same
+    oblique drafting style as the Sensors page's box. Auto-scaled to the path (or held: zoom); the newest point marked."""
 
     def __init__(self, parent, width=300, height=300):
         from .gui_sensors import CANVAS_BG
@@ -181,7 +190,7 @@ class Track3D(tk.Canvas):
             w, h = 300, 300
         cx, cy = w * 0.5, h * 0.5
         self.create_text(8, 6, anchor="nw", text=title or "3-D track (position estimate)", fill="#adb5bd", font=("TkDefaultFont", 9, "bold"))
-        self.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
+        self.create_text(w - 8, 6, anchor="ne", text="robot frame: +X right  +Y up  +Z toward you", fill="#6c7a89", font=("TkFixedFont", 8))
         kept = [k for k in kept if k]
         if not points and not kept:
             self.create_text(cx, cy, text="no track yet", fill="#8a949b"); return
@@ -201,7 +210,8 @@ class Track3D(tk.Canvas):
             self.create_text(w - 8, h - 8, anchor="se", text="%d earlier track%s kept" % (len(kept), "" if len(kept) == 1 else "s"), fill="#8a949b", font=("TkFixedFont", 8))
         if not points:
             return
-        for v, name in (((1, 0, 0), "X"), ((0, 1, 0), "Y"), ((0, 0, 1), "Z")):
+        from .kinematics import robot_to_track
+        for v, name in ((robot_to_track((1, 0, 0)), "X"), (robot_to_track((0, 1, 0)), "Y"), (robot_to_track((0, 0, 1)), "Z")):
             x, y, _ = _project(v); L = min(w, h) * 0.42
             self.create_line(cx, cy, cx + x * L, cy + y * L, fill=AX_COLORS[name], width=2, arrow="last", arrowshape=(8, 10, 3))
             self.create_text(cx + x * L * 1.1, cy + y * L * 1.1, text="+" + name, fill=AX_COLORS[name], font=("TkDefaultFont", 8, "bold"))
@@ -212,7 +222,8 @@ class Track3D(tk.Canvas):
             self.create_line(*coords, fill="#3bc9db", width=2, smooth=False)
         x, y, _ = _project(points[-1]); px, py = cx + x * scale, cy + y * scale
         self.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#ffa94d", outline="")
-        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across%s   now x %+.2f  y %+.2f  z %+.2f mm" % (2000 * ext, "" if self.auto else " (held)", 1000 * points[-1][0], 1000 * points[-1][1], 1000 * points[-1][2]),
+        rx, ry, rz = _robot_mm(points[-1])
+        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across%s   now X %+.2f  Y %+.2f  Z %+.2f mm" % (2000 * ext, "" if self.auto else " (held)", rx, ry, rz),
                          fill="#8a949b", font=("TkFixedFont", 8))
 
 
@@ -380,14 +391,16 @@ class MonitorPanel(ttk.Frame):
         self._ibutton(trow, "t_zoom_out", "zoom_out", "Zoom out", lambda: self._track_zoom(2.0)).pack(side="left", padx=3)
         self._ibutton(trow, "t_auto", "auto_zoom", "Auto zoom on", self._track_autozoom, "Green.TButton").pack(side="left", padx=3)
         lrow = ttk.Frame(self.right); lrow.pack(fill="x", pady=(2, 0))
-        ttk.Label(lrow, text="Lever (mm) x").pack(side="left")
-        self.v_lever = [tk.StringVar(value="%g" % (1000 * v)) for v in IT.LEVER_DEFAULT]
-        for i, lab in enumerate(("", "y", "z")):
+        ttk.Label(lrow, text="IMU mount (mm) X").pack(side="left")
+        from . import kinematics as K
+        mount = K.model_of(self.app)["imu"]["mount_mm"]                                        # the lever of the arm mode: the robot's IMU mount (0.8.81)
+        self.v_lever = [tk.StringVar(value="%g" % float(v)) for v in mount]
+        for i, lab in enumerate(("", "Y", "Z")):
             if lab:
                 ttk.Label(lrow, text=lab).pack(side="left", padx=(4, 0))
             e = ttk.Entry(lrow, textvariable=self.v_lever[i], width=6); e.pack(side="left", padx=2)
             e.bind("<Return>", lambda ev: self._lever_changed()); e.bind("<FocusOut>", lambda ev: self._lever_changed())
-        ttk.Label(lrow, text="(arm mode)", foreground=MUTED).pack(side="left", padx=(4, 0))
+        ttk.Label(lrow, text="(robot frame; the arm mode's lever)", foreground=MUTED).pack(side="left", padx=(4, 0))
         # the g-force table: shown for an IMU while a g-force channel is ticked
         bottom = ttk.Frame(self); self.bottom = bottom; self._bottom_shown = False
         self.stat_labels = {}
@@ -420,7 +433,19 @@ class MonitorPanel(ttk.Frame):
         return self.source_id(self.src) if self.src else None
 
     def _default_for(self, src):
-        return list(IT.preset(DEFAULT_IMU_GROUP)) if src[0] == "imu" else list(getattr(self.app, "DEFAULT_PLOTS", ()) or ())
+        """What a source shows the first time: an IMU its g force, a rotary the default plots, a linear motor the same quantities in
+        its own unit (position and velocity in m, m/s; the motor current)."""
+        if src[0] == "imu":
+            return list(IT.preset(DEFAULT_IMU_GROUP))
+        base = list(getattr(self.app, "DEFAULT_PLOTS", ()) or ())
+        if src[0] == "motor":
+            m = src[1]["master"]
+            if (getattr(m, "drive_kind", None) or getattr(m, "motor_type", "rotary")) == "linear":
+                names = set(getattr(m, "hist", {}).keys()) | set(getattr(m, "telemetry", {}).keys())
+                lin = [n for n in ("actuator__position__m__fxp", "actuator__velocity__mps__fxp", "motor__effort__a__fxp") if n in names]
+                if lin:
+                    return lin
+        return base
 
     def _entry(self, sid=None):
         sid = self._sid() if sid is None else sid
@@ -706,21 +731,13 @@ class MonitorPanel(ttk.Frame):
         if not self.is_imu:
             ttk.Checkbutton(self.groups, text="raw names", variable=self.var_raw, command=self._fill_signals).grid(row=(len(names) + 1) // cols + 1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
-    def set_group(self, group, tick=True):
-        """A group button: the list shows that group's signals of this source ("": every one), and the group's usual set is ticked
-        in addition to what is ticked already (a motor's preset of the same name when there is one; an IMU group's channels) - the
-        signals of several groups stay selected together (0.8.80); Clear plots or the selection list take them off."""
-        want = []
+    def set_group(self, group, tick=False):
+        """A group button lists that group's signals of this source ("": every one) - and nothing else: it never ticks or unticks a
+        signal (0.8.81; the group's usual set was ticked before). The ticks are the selection list's business."""
         if self.is_imu:
             self.group_imu = group
-            if tick and group:
-                want = IT.preset(group) or [n for n in IT.NAMES if n.startswith(dict(IMU_GROUPS).get(group, ()))]
         else:
             self.group_motor = group
-            if tick and group:
-                want = SIG.preset(group, self.motor_vars) if group in SIG.PRESETS else [n for n in self.motor_vars if SIG.describe(n, self._drive())["category"] == group and SIG.describe(n, self._drive())["applies"]]
-        if want:
-            self.set_plots(self.selected + [n for n in want if n not in self.selected])
         self._fill_signals()
 
     def _fill_signals(self):
@@ -750,7 +767,7 @@ class MonitorPanel(ttk.Frame):
             self.lbl_count.configure(text=("%d of %d" % (shown, total)) if q else "%d channels" % shown)
         else:
             self.register_signals(self._motor_names())
-            drive = self._drive(); raw = bool(self.var_raw.get())
+            drive = self._drive(); raw = bool(self.var_raw.get()); mm = self._master()
             cat = SIG.catalog(self.motor_vars.keys(), drive, q)
             if self.group_motor:
                 cat = {c: g for c, g in cat.items() if c == self.group_motor}
@@ -760,7 +777,8 @@ class MonitorPanel(ttk.Frame):
                 for g, items in groups.items():
                     ttk.Label(box, text=g, foreground=MUTED, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(4, 0))
                     for d in items:
-                        text = d["name"] if raw else d["full"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
+                        unit = self._disp_unit(mm, d["name"], d["unit"]) if mm is not None else d["unit"]
+                        text = d["name"] if raw else d["full"] + (("  [%s]" % unit) if unit else "")
                         cb = ttk.Checkbutton(box, text=text, variable=self.motor_vars[d["name"]], command=self._changed); cb.pack(anchor="w", padx=(8, 0))
                         self._tip(cb, d["full"] if raw else d["name"]); self.checks[d["name"]] = cb; shown += 1
             self.lbl_count.configure(text=("%d of %d" % (shown, total)) if q else "%d signals, %s drive" % (shown, drive))
@@ -970,14 +988,20 @@ class MonitorPanel(ttk.Frame):
         if self.rec is not None:
             self.rec.track.set_mode(self._mode()); self._lever_changed()
 
-    def _lever(self):
+    def _lever_mm(self):
+        """The IMU mount as typed, mm in the robot frame."""
         out = []
         for v in self.v_lever:
             try:
-                out.append(float(v.get()) / 1000.0)
+                out.append(float(v.get()))
             except (ValueError, tk.TclError):
                 out.append(0.0)
         return out
+
+    def _lever(self):
+        """The arm mode's lever for the tracker: the mount in the tracker's world frame, m."""
+        from .kinematics import robot_to_track
+        return [v / 1000.0 for v in robot_to_track(self._lever_mm())]
 
     def _lever_changed(self):
         if self.rec is not None and self.rec.track.lever != self._lever():
@@ -999,7 +1023,7 @@ class MonitorPanel(ttk.Frame):
         except (ValueError, tk.TclError):
             pass
         if self.is_imu:
-            d["track_mode"] = self._mode(); d["lever_mm"] = [round(1000 * v, 3) for v in self._lever()]; d["keep_tracks"] = bool(self.var_keep.get()); d["track_3d"] = bool(self.var_track3d.get())
+            d["track_mode"] = self._mode(); d["lever_mm"] = [round(v, 3) for v in self._lever_mm()]; d["keep_tracks"] = bool(self.var_keep.get()); d["track_3d"] = bool(self.var_track3d.get())
         return d
 
     def apply_selection(self, d):
@@ -1240,12 +1264,22 @@ class MonitorPanel(ttk.Frame):
         else:
             self.xscroll.set(0.0, 1.0)
 
+    def _disp_unit(self, m, name, unit):
+        """The unit a motor signal is shown in: the Settings page's (deg / rad, mm / in, "from ctr" for a position) for the converted
+        quantities, the field's own otherwise."""
+        try:
+            disp = self.app._disp_name_for(m, name)                              # "name [unit]" for the converted quantities, the name otherwise
+        except Exception:
+            disp = name
+        if disp.startswith(name) and len(disp) > len(name):
+            return disp[len(name):].strip().strip("[]")
+        return unit or ""
+
     def _caption(self, m, name):
         """A motor signal's caption on the chart and the values line: its full name (the variant told apart) and the display unit."""
         d = SIG.describe(name, getattr(m, "drive_kind", None) or getattr(m, "motor_type", "rotary"))
-        disp = self.app._disp_name_for(m, name)                                  # "name [unit]" for the converted quantities, the name otherwise
-        unit = disp[len(name):].strip() if disp.startswith(name) and len(disp) > len(name) else (("[%s]" % d["unit"]) if d["unit"] else "")
-        return ("%s %s" % (d["full"], unit)).strip()
+        unit = self._disp_unit(m, name, d["unit"])
+        return ("%s %s" % (d["full"], ("[%s]" % unit) if unit else "")).strip()
 
     def _values_line(self):
         kind, obj = self.src or (None, None)

@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.80"
+__version__ = "0.8.81"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -409,7 +409,7 @@ class SimBackend(Backend):
     J = 0.05                   # kg m^2 reflected
     B = 0.6                    # viscous friction Nm s/rad
 
-    def __init__(self, debug_build=True, linear=False, legacy=False):
+    def __init__(self, debug_build=True, linear=False, legacy=False, board_imu=True):
         self.linear = linear
         self.legacy = legacy            # 1.7-style control: 'mode' service instead of a control word
         self.svc_mode = 0
@@ -424,7 +424,7 @@ class SimBackend(Backend):
         if legacy:
             mo = [e for e in mo if e[0] not in ("control_word", "control_mode")]
             mi = [e for e in mi if e[0] not in ("diag__status_0__x", "diag__faults_0__x")] + [("fsm_state", 16, "u"), ("diag__faults__x", 16, "u"), ("diag__warnings__x", 16, "u")]
-        self.imu = (not linear) and (not legacy)            # the simulated rotary carries a VectorNav VN100, as the PMU does
+        self.imu = (not linear) and (not legacy) and bool(board_imu)   # the simulated rotary can carry a VectorNav VN100 on its board, as the PMU does; --sim leaves it out (the bench has one external IMU, 0.8.81)
         if self.imu:
             mi = list(mi) + [(n, 32, "u" if n in ("imu__timestamp__ns", "imu__status__bits", "imu__config_detected", "imu__packets_sent__x",
                                                    "imu__packets_dropped__x", "imu__rx_errors__x") else "f") for n in SIM_IMU_FIELDS]

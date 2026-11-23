@@ -566,6 +566,8 @@ class SensorsPage(ttk.Frame):
         if getattr(self.app, "simulate", False):                 # with --sim a simulated IMU is there as soon as the page opens, no robot needed
             if self.sim_imu is None:
                 self.sim_imu = S.SimImu()
+                from . import kinematics as K
+                self.sim_imu.state_fn = lambda: (K.model_of(self.app), K.positions_from_app(self.app))   # it rides the torso: hip yaw, bow (0.8.81)
             sim_imus = [self.sim_imu]
         self.imus = sim_imus + S.find_imus(getattr(self.app, "motors", []) or []) + list(getattr(self, "serial_imus", []))
         self._syncing_tabs = True

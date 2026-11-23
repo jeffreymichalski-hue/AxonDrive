@@ -24,7 +24,7 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test,
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test, monitor=self._monitor_from_test,
                                  imu_track_clear=self._imu_track_clear_from_test, metrics=self._metrics_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
@@ -587,8 +587,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear")   # no duration of their own
-    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear", "monitor")   # no duration of their own
+    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "monitor", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -775,6 +775,12 @@ class TestPagesMixin:
                 s.params = {"position_window_rad": 6.5}
             if s.op == "find_center":
                 s.params = {"fast": 45.0, "slow": 12.0, "slow_zone": 10.0}
+            if s.op == "monitor":                                                   # the step takes what the Monitor shows now (0.8.81)
+                p_ = (self.monitor_panels() or [None])[0]
+                s.params = {"selection": p_.selection()} if p_ is not None and p_.selection() else {}
+                if not s.params:
+                    self._error("Monitor step", "open the Monitor and pick the source and signals first: the step records what it shows")
+                    return
             if v_type.get() == "timed" and (s.op not in self.ACTIONS or s.op == "sync"):
                 s.start_s = num(v_start, 0.0)
             idx = len(steps) if at is None else at
@@ -1350,11 +1356,33 @@ class TestPagesMixin:
             ch = IA.pick_attitude_channel(cs, idx)
             resp = IA.step_response(ts, cs.get(ch, []), r.t_start)
             if resp:
-                resp["channel"] = ch; resp["step"] = r.index + 1; responses.append(resp)
+                resp["channel"] = ch; resp["step"] = r.index + 1
+                t0c = getattr(self, "_imu_capture_t0", None)
+                if t0c:
+                    resp["t_s"] = round(r.t_start - t0c, 3); resp["hold_s"] = round(r.t_end - r.t_start, 3)   # on the IMU log's clock (the Analyze window's plot)
+                responses.append(resp)
         if responses:
             metrics.update(IA.step_metrics(responses))
             metrics["step.responses"] = responses                                  # kept for the report (not a criterion)
         return metrics
+
+    def _monitor_from_test(self, node, params):
+        """The `monitor` test step, run from the engine thread: every Monitor shows the step's selection (and the IMU it names is
+        recorded), as the test's own selection is applied at the start."""
+        sel = params.get("selection") if isinstance(params.get("selection"), dict) else params
+        if not isinstance(sel, dict) or not sel.get("source"):
+            return False, "monitor: the step carries no selection (add it from the editor's palette with the Monitor open)"
+        done = threading.Event()
+        def put():
+            try:
+                self.apply_monitor_selection(sel, "test step")
+            finally:
+                done.set()
+        self.ui_call(put)
+        if not done.wait(5.0):
+            return False, "the Monitor did not answer"
+        p_ = (self.monitor_panels() or [None])[0]
+        return True, "Monitor: %s" % (p_.describe_selection(sel) if p_ is not None else sel.get("source", ""))
 
     def _imu_recorders(self, running_only=False):
         """The IMU recordings the application holds (gui_monitor_panel.ImuRecorder): the Monitor's, shared by the page, the window and

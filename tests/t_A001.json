@@ -123,7 +123,7 @@
     }
   ],
   "monitor": {
-    "source": "imu:serial:100425",
+    "source": "imu:serial:100426",
     "group": "Attitude",
     "signals": [
       "att_pitch",

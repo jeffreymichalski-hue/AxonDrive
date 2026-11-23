@@ -69,9 +69,7 @@ def test_apollo_picture_is_used_on_home_and_work_only():
 
 
 def test_coming_soon_pages():
-    assert set(L.COMING_SOON_PAGES) == {"analyze"}                                     # Help and Monitor open windows; Analyze is coming (0.8.79)
-    im = L.render(1400, 1000, "analyze", False)
-    assert sum(im.getpixel((700, 500))) > 400                                         # the Coming soon card sits in the middle
+    assert set(L.COMING_SOON_PAGES) == set()                                           # Help, Monitor and Analyze open windows (Analyze live since 0.8.81)
 
 
 def test_status_panel_layout_and_hit_testing():
@@ -289,7 +287,7 @@ def _src(name):
 
 def test_wiring_in_source():
     ls, gui, gt = _src("launch_screen.py"), _src("gui.py"), _src("gui_test.py")
-    assert 'COMING_SOON = ("work", "analyze")' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls
+    assert 'COMING_SOON = ("work",)' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls and "self.app.open_analyze()" in ls
     assert 'self.app.open_app("developer", CP.PAGE["robots"])' in ls and 'self.app.open_app("user")' in ls      # Configure = developer, on the Robots page; Test = user
     assert "self.app._on_close()" in ls and "self.app.estop()" in ls                          # Close and the launch screen's E-STOP
     # Canvas.lift raises canvas items; the widget's own raise is Misc.lift - every lift in the file must be that one

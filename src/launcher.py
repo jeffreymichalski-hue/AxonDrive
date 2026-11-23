@@ -17,7 +17,7 @@ BAR_H = 66
 STATUS_PAGES = ("home", "work", "configure", "test", "monitor", "analyze", "help", "settings")     # every launch page keeps the status panel at the bottom right
 MENU_ITEMS = [("work", "Work"), ("test", "Test"), ("monitor", "Monitor"), ("analyze", "Analyze"), ("configure", "Configure"),
               ("settings", "Settings"), ("close", "Close"), ("help", "Help")]
-COMING_SOON_PAGES = ("analyze",)                              # plain "Coming soon" pages: Analyze (0.8.79: the signals, the joints, the gains - later); "work" has the Apollo picture, "help", "settings" and "monitor" open windows
+COMING_SOON_PAGES = ()                                        # plain "Coming soon" pages: none now; "work" has the Apollo picture, "help", "settings", "monitor" and "analyze" open windows (Analyze: the step-response analysis, 0.8.81)
 
 _PALETTES = {
     "dark": dict(PANEL=(22, 24, 28, 214), PANEL_EDGE=(255, 255, 255, 46), BAR=(16, 18, 21, 208), TILE=(255, 255, 255, 16),

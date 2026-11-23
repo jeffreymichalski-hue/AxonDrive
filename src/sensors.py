@@ -614,11 +614,44 @@ class SimImu:
         self.gyro_gain = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; self.gyro_bias = [0.0, 0.0, 0.0]
         self.writes = 0
         self.last = {}
+        self.state_fn = None                                     # () -> (kinematics model, {motor id: position}) : the IMU rides the robot (0.8.81)
+        self._ride = None                                        # (t, p_track_m, v_track) of the last read, for the linear acceleration
+        self.ride_pos = [0.0, 0.0, 0.0]                          # where the chain puts it, mm in the robot frame (the Sensors page shows it)
+
+    def _ride_pose(self):
+        """The IMU's orientation (tracker world <- IMU link) and its linear acceleration (tracker world, m/s2) from the robot's chain:
+        the hip rotary turns it, the bow pitches it, the mount's offsets swing it on their arcs. Identity and 0 with no chain."""
+        if self.state_fn is None:
+            return None, [0.0, 0.0, 0.0]
+        try:
+            from . import kinematics as K
+            model, positions = self.state_fn()
+            R_link, p_mm = K.imu_pose(model, K.joint_angles(model, positions))
+        except Exception:
+            return None, [0.0, 0.0, 0.0]
+        self.ride_pos = list(p_mm)
+        Rk = _mul(_mul(K.C_ROBOT_TO_TRACK, R_link), K.C_TRACK_TO_ROBOT)
+        p = [v / 1000.0 for v in K.robot_to_track(p_mm)]
+        now = time.monotonic(); acc = [0.0, 0.0, 0.0]
+        if self._ride is not None:
+            t0, p0, v0 = self._ride; dt = now - t0
+            if 1e-4 < dt < 0.5:
+                v = [(a - b) / dt for a, b in zip(p, p0)]
+                acc = [(a - b) / dt for a, b in zip(v, v0)]
+                self._ride = (now, p, v)
+            else:
+                self._ride = (now, p, [0.0, 0.0, 0.0])
+        else:
+            self._ride = (now, p, [0.0, 0.0, 0.0])
+        return Rk, acc
 
     def read(self) -> Dict:
         r, p, y = self.imu_pose
         Rpose = rpy_to_matrix(r, p, y)
-        g_body = apply(transpose(Rpose), (0.0, 0.0, G))
+        Rk, a_world = self._ride_pose()
+        if Rk is not None:
+            Rpose = _mul(Rk, Rpose)                                # the chain's turn, then the page's tilt as a tilt of the mount
+        g_body = apply(transpose(Rpose), (0.0 - a_world[0], 0.0 - a_world[1], G - a_world[2]))   # gravity (+G down) less the motion: the accelerometer feels both
         g_sens = apply(transpose(self.imu_true_mount), g_body)
         g_out = [v + self._random.gauss(0.0, self.imu_noise) for v in apply(self.ref_frame, g_sens)]
         Rrep = _mul(_mul(Rpose, self.imu_true_mount), transpose(self.ref_frame))
