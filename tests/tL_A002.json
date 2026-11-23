@@ -3,6 +3,7 @@
   "name": "RCM tester: coupled linear sine, 30 s (3-motor bench)",
   "description": "RCM tester, coupled linears on the three-motor bench (arm.json): hold, find center, 30 s sine, hold.",
   "type": "sequential",
+  "version": "",
   "dut": {
     "name": "RCM_TEST_001",
     "part_number": "001",
@@ -12,6 +13,7 @@
     {
       "op": "system",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -22,6 +24,7 @@
     {
       "op": "enable",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -32,6 +35,7 @@
     {
       "op": "find_center",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -40,6 +44,7 @@
     {
       "op": "coupled_move",
       "node": 1,
+      "motor": "",
       "move_id": "mL_A001",
       "duration_s": 30.0,
       "start_s": 0.0,
@@ -48,10 +53,21 @@
     {
       "op": "hold",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
       "params": {}
     }
-  ]
+  ],
+  "monitor": {
+    "source": "imu:serial:100425",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0
+  }
 }

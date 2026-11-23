@@ -53,5 +53,15 @@
       "start_s": 0.0,
       "params": {}
     }
-  ]
+  ],
+  "monitor": {
+    "source": "imu:serial:100425",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0
+  }
 }

@@ -3,6 +3,7 @@
   "name": "Linear step check (no center needed)",
   "description": "Linear steps from the current position: +5 mm, -5 mm, 3 mm sine, de-energize. About 25 s.",
   "type": "sequential",
+  "version": "",
   "dut": {
     "name": "Axon linear actuator",
     "part_number": "PB430-02",
@@ -12,6 +13,7 @@
     {
       "op": "connect",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -20,6 +22,7 @@
     {
       "op": "select",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -28,6 +31,7 @@
     {
       "op": "limits",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -44,6 +48,7 @@
     {
       "op": "enable",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -52,6 +57,7 @@
     {
       "op": "hold",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -60,6 +66,7 @@
     {
       "op": "move",
       "node": 1,
+      "motor": "",
       "move_id": "mL_B001",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -68,6 +75,7 @@
     {
       "op": "dwell",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 1.0,
       "start_s": 0.0,
@@ -76,6 +84,7 @@
     {
       "op": "move",
       "node": 1,
+      "motor": "",
       "move_id": "mL_B002",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -84,6 +93,7 @@
     {
       "op": "dwell",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 1.0,
       "start_s": 0.0,
@@ -92,6 +102,7 @@
     {
       "op": "move",
       "node": 1,
+      "motor": "",
       "move_id": "mL_B006",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -100,6 +111,7 @@
     {
       "op": "hold",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -108,10 +120,21 @@
     {
       "op": "deenergize",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
       "params": {}
     }
-  ]
+  ],
+  "monitor": {
+    "source": "imu:serial:100425",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0
+  }
 }

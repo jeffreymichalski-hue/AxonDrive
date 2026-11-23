@@ -1,5 +1,5 @@
 {
-  "test_id": "t_R001_R1L2L3",
+  "test_id": "t_R001_R1_L2_L3",
   "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture) (rotary on NIC 1)",
   "description": "RCM shaker test with the 12 kg fixture (arm_rcm.json): reset the IMU to the origin (zero attitude, the Analyze track from zero, before anything moves), the IMU track cleared once both homes are done, three sines together 30 s, park forward, hold. Node order: rotary = node 1, coupled linears = nodes 2 and 3 (arm_rcm_R1_L2_L3.json). Pass / fail: the IMU's linear g force (vector, gravity removed) must peak at 1 g or more over the sines (0.5 g is the lighter bar: edit the criterion's min).",
   "type": "parallel",
@@ -153,5 +153,15 @@
       "min": 1.0,
       "max": null
     }
-  ]
+  ],
+  "monitor": {
+    "source": "imu:serial:100425",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0
+  }
 }

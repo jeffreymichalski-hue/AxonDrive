@@ -94,7 +94,9 @@ _COMPILED = [(re.compile(p), c, g, l, ur, ul, k) for p, c, g, l, ur, ul, k in _R
 
 
 def describe(name, drive="rotary"):
-    """{"name", "label", "category", "group", "unit", "applies", "source"} for a history key (cmd: and slow: prefixes understood)."""
+    """{"name", "label", "full", "category", "group", "unit", "applies", "source"} for a history key (cmd: and slow: prefixes understood).
+    "label" is the plain name of the quantity; "full" adds what tells the field's variants apart - (rad) / (m), fixed-point, raw - and
+    is unique within a group: the Monitor lists and captions signals by it (0.8.80)."""
     source, bare = "telemetry", name
     if name.startswith("cmd:"):
         source, bare = "command", name[4:]
@@ -110,14 +112,36 @@ def describe(name, drive="rotary"):
             if source == "slow":
                 lab += " (slow)"
             unit = ul if drive == "linear" else ur
-            return {"name": name, "label": lab, "category": cat, "group": grp, "unit": unit, "applies": kinds in ("both", drive), "source": source}
-    return {"name": name, "label": _plain(bare) + (" (slow)" if source == "slow" else ""), "category": "Status", "group": "Other", "unit": "", "applies": True, "source": source}
+            full = lab + _qualifier(bare, ur != ul)                 # the variants of one field told apart: (rad) / (m), fixed-point, raw (0.8.80)
+            return {"name": name, "label": lab, "full": full, "category": cat, "group": grp, "unit": unit, "applies": kinds in ("both", drive), "source": source}
+    lab = _plain(bare) + (" (slow)" if source == "slow" else "")
+    return {"name": name, "label": lab, "full": lab + _qualifier(bare, False), "category": "Status", "group": "Other", "unit": "", "applies": True, "source": source}
 
 
 def export_rules():
     """The catalog as plain data, for AxonFleet's page (web/signal_rules.json): the same rules, so both programs group and name alike."""
     return {"categories": list(CATEGORIES), "group_order": {k: list(v) for k, v in GROUP_ORDER.items()}, "presets": {k: list(v) for k, v in PRESETS.items()},
             "rules": [{"pattern": p, "category": c, "group": g, "label": l, "unit_rotary": ur, "unit_linear": ul, "kinds": k} for p, c, g, l, ur, ul, k in _RULES]}
+
+
+_UNIT_WORDS = {"rad": "rad", "radps": "rad/s", "m": "m", "mps": "m/s", "nm": "N m", "n": "N", "deg": "deg", "nmprad": "N m/rad", "npm": "N/m", "nmsprad": "N m s/rad", "nspm": "N s/m"}
+
+
+def _qualifier(bare, unit_varies):
+    """What tells the variants of one field apart, from the tokens after the field's name: the unit it is in (when the field exists in
+    more than one - rad or m, rad/s or m/s), "fixed-point" for the fxp copy, "raw" for the uncorrected one. Empty for a plain field."""
+    head, _, tail = bare.partition("__")
+    tokens = [t for t in tail.replace("__", "_").split("_") if t][1:] if tail else []
+    parts = []
+    if unit_varies:
+        unit = next((_UNIT_WORDS[t] for t in tokens if t in _UNIT_WORDS), None)
+        if unit:
+            parts.append(unit)
+    if "fxp" in tokens:
+        parts.append("fixed-point")
+    if "raw" in tokens:
+        parts.append("raw")
+    return (" (%s)" % ", ".join(parts)) if parts else ""
 
 
 def _plain(bare):

@@ -20,7 +20,7 @@ from . import theme as T
 from . import winframe as W
 
 COMING_SOON = ("work", "analyze")
-TITLES = {"configure": "Configure", "test": "Test", "monitor": "Monitor"}
+TITLES = {"configure": "Configure", "test": "Test"}
 POLL_MS = 250
 GRIP, CORNER, TITLE_H = 5, 14, 32
 MIN_W, MIN_H = 960, 680
@@ -362,7 +362,7 @@ class LaunchOverlay:
 
     def mode_changed(self, mode):
         """The Mode button inside the application: the title and the top bar follow it."""
-        if self.window_open and self.page != "monitor":
+        if self.window_open:
             self.page = "configure" if mode == "developer" else "test"
             self.window.set_title(TITLES[self.page])
             self.app.set_banner_title(TITLES[self.page])

@@ -133,7 +133,7 @@ class ConfigSidebar(tk.Frame):
             kids.append(badge)
             self._badges[it.id] = badge
             for w in kids:
-                w.bind("<Button-1>", lambda e, it=it: self.app.goto(it.page))
+                w.bind("<Button-1>", lambda e, it=it: (self.app.open_monitor() if it.id == "monitor" else self.app.goto(it.page)))   # Monitor: its own window (0.8.80)
                 w.bind("<Enter>", lambda e, i=it.id: self._paint(i, hover=True))
                 w.bind("<Leave>", lambda e, i=it.id: self._paint(i, hover=False))
             self._rows[it.id] = (row, kids)

@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "robot": "torso_arm",
   "motors": [
     {
       "id": "MR_003",
@@ -229,12 +228,12 @@
     }
   },
   "monitor": {
-    "source": "motor:MR_003",
-    "group": "Physical",
+    "source": "imu:serial:100425",
+    "group": "Attitude",
     "signals": [
-      "position_rad",
-      "actuator__velocity__fxp_radps",
-      "motor__effort__a__fxp"
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
     ],
     "window_s": 10.0
   }

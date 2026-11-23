@@ -204,7 +204,7 @@ class TestPagesMixin:
             messagebox.showerror("Run", "This test names motors that are not in the system configuration it runs with: %s" % ", ".join(missing), parent=self); return
         if getattr(t, "monitor", None):
             self.apply_monitor_selection(t.monitor, "test %s" % t.test_id)   # the test's Monitor selection overrides the system's while it runs (0.8.79)
-            self.log("monitor: the test's selection applied - %s" % (self.mon_panel.describe_selection(t.monitor) if getattr(self, "mon_panel", None) is not None else t.monitor.get("source", "")))
+            self.log("monitor: the test's selection applied - %s" % (self.mon_panel.describe_selection(t.monitor) if self.mon_panel is not None else t.monitor.get("source", "")))
         if not self.engine.start(t, self.moves, serial):
             self.lbl_test_outcome.configure(text="not started", foreground=BAD); return
         self._imu_capture_start()
@@ -1028,17 +1028,13 @@ class TestPagesMixin:
                                     ("save", "Save", self._save_move_fields, "Green.TButton"), ("cancel", "Cancel", self._load_move_fields, "TButton")):  # noqa
             fr = self._ibutton(row0, icon, text, cmd, st); fr.pack(side="left", padx=3)
             self.move_buttons[icon] = fr.winfo_children()[0]
-        # the home buttons keep their big text and colors; the icon (a magnifier over a house, a runner toward a house; two houses for All)
-        # sits at the left of the text, dimmed with the button (0.8.79)
-        self.btn_find_home = ttk.Button(row0, text="Find Home", style="BigSel.TButton", command=self._find_center_now); self.btn_find_home.pack(side="left", padx=(16, 3))
-        self.btn_go_home = ttk.Button(row0, text="Go Home", style="BigGreen.TButton", command=self._go_home_now, state="disabled"); self.btn_go_home.pack(side="left", padx=3)
-        self.btn_find_home_all = ttk.Button(row0, text="Find Home All", style="BigSel.TButton", command=lambda: self._home_all("find")); self.btn_find_home_all.pack(side="left", padx=(12, 3))
-        self.btn_go_home_all = ttk.Button(row0, text="Go Home All", style="BigGreen.TButton", command=lambda: self._home_all("go"), state="disabled"); self.btn_go_home_all.pack(side="left", padx=3)
+        # the home buttons are icon buttons like Cancel - the glyph on the button, the name in small text under it - in the colors they
+        # had (Find: the page's button green, Go: the brighter green); the icon dims with the button (0.8.79)
+        fr = self._ibutton(row0, "find_home", "Find Home", self._find_center_now); fr.pack(side="left", padx=(16, 3)); self.btn_find_home = fr.winfo_children()[0]
+        fr = self._ibutton(row0, "go_home", "Go Home", self._go_home_now, "Green.TButton"); fr.pack(side="left", padx=3); self.btn_go_home = fr.winfo_children()[0]
+        fr = self._ibutton(row0, "find_home_all", "Find Home All", lambda: self._home_all("find")); fr.pack(side="left", padx=(12, 3)); self.btn_find_home_all = fr.winfo_children()[0]
+        fr = self._ibutton(row0, "go_home_all", "Go Home All", lambda: self._home_all("go"), "Green.TButton"); fr.pack(side="left", padx=3); self.btn_go_home_all = fr.winfo_children()[0]
         self.home_icons = {self.btn_find_home: "find_home", self.btn_go_home: "go_home", self.btn_find_home_all: "find_home_all", self.btn_go_home_all: "go_home_all"}
-        for b, name in self.home_icons.items():
-            img = self._icon(name)
-            if img is not None:
-                b.configure(image=img, compound="left")
         self._home_button(self.btn_go_home, False); self._home_button(self.btn_go_home_all, False)
         self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
         self.btn_move_delete.pack(side="left", padx=8)

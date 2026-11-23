@@ -70,7 +70,7 @@ ITEMS: List[Item] = [
          "parameter settings default saved export import", below=True),
     Item("firmware", "Firmware", "firmware", PAGE["firmware"], "The firmware on each actuator.", "version update flash", below=True, help="Firmware"),
     Item("test", "Test", "test", PAGE["test"], "Run, build and edit tests.", "tests run report dut", below=True, dev_only=False),
-    Item("monitor", "Monitor", "monitor", PAGE["monitor"], "Plot the motors' signals live.", "plot chart signals csv", below=True, dev_only=False),
+    Item("monitor", "Monitor", "monitor", PAGE["monitor"], "The Monitor, in its own window beside this one: the motors' and the IMUs' signals live.", "plot chart signals csv imu track", below=True, dev_only=False),
 ]
 BY_ID: Dict[str, Item] = {i.id: i for i in ITEMS}
 

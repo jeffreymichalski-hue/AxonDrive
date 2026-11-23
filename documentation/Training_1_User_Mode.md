@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 1 - Running Tests (User Mode)
 
-*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.79, November 2026.*
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.80, November 2026.*
 
 ## 1. What AxonDrive is
 
@@ -76,9 +76,9 @@ Serial numbers: a test can require a serial. If it does, a prompt asks for it be
 
 Three motors: ML_001 and ML_002 (two coupled linears) and MR_003 (a rotary). The test connects and configures the bench, enables all three, has each find its end stops, waits until all three are ready, then runs a 30-second sine wave on all three at once with the two linears kept in step, and finally turns every drive off. PASS means every motor did every step. The sines are +/-10 mm and +/-10 deg with a 4 s period. See the RCM Test Fixture Script Guide for the details.
 
-## 7. The Monitor page
+## 7. The Monitor window
 
-The Monitor (its own window in user mode, so it never disturbs a running test; also **Monitor** on the launch menu) plots the signals of the source picked on its tabs: each motor at 400 Hz, **All motors** overlaid, and every IMU the bench knows - a board's, a VN-100 on USB. The list on the left is the signals of that source; the buttons above it keep the list short - **Physical**, **Mechanical**, **Electrical** ... for a motor, **Attitude**, **Rates**, **G force**, **Track** ... for an IMU - each listing one group and ticking its usual signals; **All** lists everything and **Search** narrows the list. Use it while a test runs to see the sine waves and the effort they take. The icon buttons work as the Move page's: Stop / Run plot, Newest, Zoom in / out, Clear plots, **Save CSV** (the last two minutes of every signal to `monitor_data/`). An IMU tab adds Stop / Start recording, Reset track and Rescan, the 3-D track beside the chart and, with a g-force channel ticked, the g-force table (per axis and the vector, gravity included and removed, instantaneous / minimum / maximum / average since Reset) under it. A test may carry its own Monitor selection: when it starts, the Monitor shows the source and signals the test's author chose.
+The Monitor (always its own window beside the application window, so it never disturbs a running test; **Monitor** on the launch menu or in the sidebar) plots the signals of the source picked on its tabs: each motor at 400 Hz, **All motors** overlaid, and every IMU the bench knows - a board's, a VN-100 on USB. The list on the left is the signals of that source; the buttons above it keep the list short - **Physical**, **Mechanical**, **Electrical** ... for a motor, **Attitude**, **Rates**, **G force**, **Track** ... for an IMU - each listing one group and ticking its usual signals; **All** lists everything and **Search** narrows the list. Use it while a test runs to see the sine waves and the effort they take. The icon buttons work as the Move page's: Stop / Run plot, Newest, Zoom in / out, Clear plots, **Save CSV** (the last two minutes of every signal to `monitor_data/`). An IMU tab adds Stop / Start recording, Reset track and Rescan, the 3-D track beside the chart and, with a g-force channel ticked, the g-force table (per axis and the vector, gravity included and removed, instantaneous / minimum / maximum / average since Reset) under it. A test may carry its own Monitor selection: when it starts, the Monitor shows the source and signals the test's author chose.
 
 ## 8. If something goes wrong
 

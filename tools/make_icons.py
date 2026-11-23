@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The Monitor's button icons (images/icon_*.png, 22 x 22, white glyphs on transparent, like the Move page's play / stop / save / clear):
-pause, record, zoom_in, zoom_out, newest, rescan, cfg; and the Move page's find_home, go_home, find_home_all, go_home_all (a magnifier
+pause, record, zoom_in, zoom_out, newest, rescan, cfg, save_test, auto_zoom; and the Move page's find_home, go_home, find_home_all, go_home_all (a magnifier
 over a house, a runner toward a house; two houses for all). Drawn with Pillow at 4x and shrunk. Run from the repository root."""
 import math
 import os
@@ -52,6 +52,16 @@ def draw(kind, size=22, S=4):
             d.line([pt(5.3, 13), pt(1.5, 14)], fill=WHITE, width=w2)                                # back arm
             d.line([pt(4.5, 16), pt(8.5, 17.5), pt(9, 21.5)], fill=WHITE, width=w2, joint="curve")   # front leg
             d.line([pt(4.5, 16), pt(2, 19), pt(0.5, 21.5)], fill=WHITE, width=w2, joint="curve")     # back leg
+    elif kind == "auto_zoom":                               # four corner arrows: fit the band to its data
+        for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            cx, cy = 11 - sx * 8, 11 - sy * 8
+            d.line([pt(cx, cy), pt(cx + sx * 5.5, cy + sy * 5.5)], fill=WHITE, width=int(2.2 * k))
+            d.polygon([pt(cx, cy), pt(cx + sx * 4.5, cy), pt(cx, cy + sy * 4.5)], fill=WHITE)
+        d.rectangle([pt(8.5, 8.5), pt(13.5, 13.5)], outline=WHITE, width=int(1.6 * k))
+    elif kind == "save_test":                               # a test sheet with a tick: the selection written into the selected test
+        d.rectangle([pt(4, 2), pt(18, 20)], outline=WHITE, width=lw)
+        d.rectangle([pt(7.5, 1), pt(14.5, 4)], fill=WHITE)
+        d.line([pt(7, 12), pt(10, 15.5), pt(15.5, 8)], fill=WHITE, width=int(2.4 * k), joint="curve")
     elif kind == "cfg":                                     # a gear
         for a in range(8):
             ang = math.radians(a * 45)
@@ -61,6 +71,6 @@ def draw(kind, size=22, S=4):
 
 
 if __name__ == "__main__":
-    for kind in ("pause", "record", "zoom_in", "zoom_out", "newest", "rescan", "cfg", "find_home", "go_home", "find_home_all", "go_home_all"):
+    for kind in ("pause", "record", "zoom_in", "zoom_out", "newest", "rescan", "cfg", "save_test", "auto_zoom", "find_home", "go_home", "find_home_all", "go_home_all"):
         p = os.path.join(HERE, "images", "icon_%s.png" % kind)
         draw(kind).save(p); print("wrote", p)

@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.79.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.80.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -61,7 +61,7 @@ a linear node. Reports use the node's units from its center.
 
 **All motors, mixed view.** On the Move page the All motors box runs every manual move (jog, sine,
 step, ramp, sweep) on every enabled motor at once, the other motors moving the same percentage of
-their travel as the active one. On the Monitor page the last tab, All motors, overlays the selected
+their travel as the active one. On the Monitor the All motors tab overlays the selected
 signals from every motor, one band per motor and signal, each on its own bus clock.
 
 **Several buses.** With more than one NIC ticked on the Connect page, each gets its own EtherCAT
@@ -370,20 +370,26 @@ linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` mi
 
 ### 4.6 The Monitor selection of a test
 
-A test can carry `monitor`: the Monitor's selection as the editor's **Monitor while the test runs** panel takes it from the Monitor
-(**Take the Monitor's selection**; **None** drops it). When the test is run, every Monitor open shows that source and those signals
+A test can carry `monitor`: the Monitor's selection, written by the Monitor's **Save to Test** button (enabled while a test is chosen in
+the Test page's list) or taken by the editor's **Monitor while the test runs** panel (**Take the Monitor's selection**; **None** drops it).
+Every test shipped carries one: the simulated rotary's board IMU (`imu:serial:100425`), the Attitude group and the three zero-corrected
+attitude channels, so a run under `--sim` shows the IMU riding the motor; on a rig without that IMU the selection waits for it. When the test is run, every Monitor open shows that source and those signals
 in place of the system configuration's selection, and the IMU it names is recorded even with no Monitor open - the run's IMU log
 and criteria then have their recording. The object is what the Monitor's **Save Config** writes into the system configuration:
 
 ```json
 "monitor": {"source": "imu:serial:100426", "group": "G force", "signals": ["g_x", "g_y", "g_z", "g_vec"], "window_s": 10.0,
-            "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true}
+            "selections": {"imu:serial:100426": {"shown": ["g_x", "g_y", "g_z", "g_vec"], "hidden": ["att_pitch"]},
+                           "motor:MR_003": {"shown": ["position_rad", "actuator__velocity__fxp_radps"], "hidden": []}},
+            "selection_list": false, "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true}
 ```
 
-`source` is `motor:<motor id>` (the id in the system configuration, `R1`, `L2` ...), `all` (every motor overlaid) or `imu:<key>`
-(`serial:<serial number>` for a VN-100 and the simulated IMU, `host:<node>` for a board IMU without one); `group` is the group button
-(`""` for All); `signals` are the history keys (a motor's PDO field names, an IMU's channel names: `att_pitch`, `rate_x`, `g_vec`,
-`pos_x` ...). The last four are an IMU's. A source that is not connected when the test starts is shown when it appears.
+`source` is the tab in front: `motor:<motor id>` (the id in the system configuration, `MR_003`, `ML_001` ...), `all` (every motor
+overlaid) or `imu:<key>` (`serial:<serial number>` for a VN-100 and the simulated IMUs, `host:<node>` for a board IMU without one);
+`group` is the group button (`""` for All); `selections` is every source's selection - `shown` is plotted, `hidden` is kept in the
+Monitor's selection list but off the chart - with the history keys as names (a motor's PDO field names, an IMU's channel names:
+`att_pitch`, `rate_x`, `g_vec`, `pos_x` ...); `signals` repeats the shown list of `source` (a file with `signals` and no `selections`,
+from 0.8.79, still applies). The last four are an IMU's. A source that is not connected when the test starts is shown when it appears.
 
 ### 4.3 Test types
 

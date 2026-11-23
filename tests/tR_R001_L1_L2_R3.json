@@ -1,5 +1,5 @@
 {
-  "test_id": "tR_R001",
+  "test_id": "tR_R001_L1_L2_R3",
   "name": "RCM fixture: rotary sine, 30 s (12 kg fixture)",
   "description": "Arm with the 12 kg RCM fixture: reset the IMU to the origin (zero attitude, the Analyze track from zero), rotary find center, clear the IMU track, +/-10 deg 8 s sine for 30 s, hold.",
   "type": "sequential",
@@ -72,5 +72,15 @@
       "start_s": 0.0,
       "params": {}
     }
-  ]
+  ],
+  "monitor": {
+    "source": "imu:serial:100425",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0
+  }
 }

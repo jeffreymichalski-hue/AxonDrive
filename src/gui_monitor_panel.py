@@ -160,6 +160,18 @@ class Track3D(tk.Canvas):
     def __init__(self, parent, width=300, height=300):
         from .gui_sensors import CANVAS_BG
         super().__init__(parent, width=width, height=height, bg=CANVAS_BG, highlightthickness=1, highlightbackground=T.EDGE)
+        self.auto = True                                                          # Auto zoom: the view fits the path; off, ext holds the half-width shown (m)
+        self.ext = None
+
+    def zoom(self, factor):
+        """Zoom in (factor 0.5: half the width across, the path twice as large) or out (2.0); Auto zoom goes off."""
+        if self.ext is None:
+            self.ext = 0.01
+        self.auto = False
+        self.ext = max(1e-4, min(10.0, self.ext * factor))
+
+    def set_auto(self, on):
+        self.auto = bool(on)
 
     def draw(self, points, title="", kept=()):
         """points: the track since the last clear; kept: earlier tracks (one list each), drawn dimmer behind it."""
@@ -174,7 +186,10 @@ class Track3D(tk.Canvas):
         if not points and not kept:
             self.create_text(cx, cy, text="no track yet", fill="#8a949b"); return
         allpts = [p for k in kept for p in k] + list(points)
-        ext = max(max(abs(v) for p in allpts for v in p), 5e-4)                   # at least a millimeter across: a still IMU shows a dot, not noise blown up
+        fit = max(max(abs(v) for p in allpts for v in p), 5e-4)                   # at least a millimeter across: a still IMU shows a dot, not noise blown up
+        if self.auto or self.ext is None:
+            self.ext = fit
+        ext = self.ext
         scale = min(w, h) * 0.36 / ext
         for k in kept:                                                            # the tracks kept, dimmer, oldest first
             coords = []
@@ -197,7 +212,7 @@ class Track3D(tk.Canvas):
             self.create_line(*coords, fill="#3bc9db", width=2, smooth=False)
         x, y, _ = _project(points[-1]); px, py = cx + x * scale, cy + y * scale
         self.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#ffa94d", outline="")
-        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across   now x %+.2f  y %+.2f  z %+.2f mm" % (2000 * ext, 1000 * points[-1][0], 1000 * points[-1][1], 1000 * points[-1][2]),
+        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across%s   now x %+.2f  y %+.2f  z %+.2f mm" % (2000 * ext, "" if self.auto else " (held)", 1000 * points[-1][0], 1000 * points[-1][1], 1000 * points[-1][2]),
                          fill="#8a949b", font=("TkFixedFont", 8))
 
 
@@ -212,8 +227,10 @@ class MonitorPanel(ttk.Frame):
         self.sources = []                                       # [("motor", mo) | ("all", None) | ("imu", imu)], the tabs' order
         self.src = None
         self.rec = None                                         # the ImuRecorder of the IMU shown
-        self.motor_vars = {}; self.imu_vars = {}                # signal name -> BooleanVar, sticky across the sources of a kind
-        self.sel_motor = list(getattr(app, "DEFAULT_PLOTS", ()) or ()); self.sel_imu = list(IT.preset(DEFAULT_IMU_GROUP))
+        self.motor_vars = {}; self.imu_vars = {}                # signal name -> BooleanVar of the list: ticked = shown for the source picked
+        self.sel = {}                                           # source id -> {"shown": [names], "hidden": [names]}: the selection, per source (0.8.80)
+        self._seen = set()                                      # the sources shown so far (the first time starts on the default set)
+        self._selpane_shown = False
         self.group_motor = DEFAULT_MOTOR_GROUP; self.group_imu = DEFAULT_IMU_GROUP   # the group button pressed ("": All)
         self.plot_running = True; self.t_end_offset = 0.0; self.frozen_newest = None
         self._closed = False; self._syncing = False; self._motors_key = None; self._imus_seen = None; self._page_key = None
@@ -253,21 +270,30 @@ class MonitorPanel(ttk.Frame):
         self.strip = ttk.Notebook(self, height=1); self.strip.pack(anchor="w", fill="x", pady=(0, 4))
         self.strip.bind("<<NotebookTabChanged>>", lambda e: self._on_tab())
         row = ttk.Frame(self); row.pack(anchor="w", fill="x")
+        self.var_selpane = tk.BooleanVar(value=False)
+        sf = ttk.Frame(row); sf.pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(sf, text="Selection list", variable=self.var_selpane, command=self._toggle_selpane).pack(anchor="w")
+        self.lbl_selcount = ttk.Label(sf, text="", foreground=MUTED, font=("TkDefaultFont", 7)); self.lbl_selcount.pack(anchor="w")
         self._ibutton(row, "run", "pause", "Stop plot", self._toggle_plot).pack(side="left", padx=3)
         self.btn_run = self.ibuttons["run"][0]
         self._ibutton(row, "newest", "newest", "Newest", self._go_live).pack(side="left", padx=3)
         self._ibutton(row, "zoom_in", "zoom_in", "Zoom in", lambda: self._zoom(0.5)).pack(side="left", padx=3)
         self._ibutton(row, "zoom_out", "zoom_out", "Zoom out", lambda: self._zoom(2.0)).pack(side="left", padx=3)
+        self._ibutton(row, "auto_zoom", "auto_zoom", "Auto zoom on", self._toggle_autozoom, "Green.TButton").pack(side="left", padx=3)
+        self.auto_zoom = True
         wf = ttk.Frame(row); wf.pack(side="left", padx=(6, 3))
         self.var_win = tk.DoubleVar(value=10.0)
         e = ttk.Entry(wf, textvariable=self.var_win, width=7, justify="center"); e.pack()
         e.bind("<Return>", lambda ev: self._window_changed())
         ttk.Label(wf, text="X window (s)", font=("TkDefaultFont", 7)).pack()
         self.var_live = tk.BooleanVar(value=True)
-        self._ibutton(row, "clear", "clear", "Clear plots", lambda: self.set_plots([])).pack(side="left", padx=(10, 3))
+        self._ibutton(row, "clear", "clear", "Clear plots", self.clear_all).pack(side="left", padx=(10, 3))
         self._ibutton(row, "save", "save", "Save CSV", self._save_csv, "Green.TButton").pack(side="left", padx=3)
         self._ibutton(row, "cfg", "cfg", "Save Config", self._save_syscfg, "Green.TButton").pack(side="left", padx=(10, 3))
         self.btn_save_cfg = self.ibuttons["cfg"][0]
+        self._ibutton(row, "save_test", "save_test", "Save to Test", self._save_to_test, "Green.TButton").pack(side="left", padx=3)
+        self.btn_save_test = self.ibuttons["save_test"][0]
+        self._test_enabled = None; self._sync_save_test()
         self.row_save = row
         if close_cmd is not None:
             ttk.Button(row, text="Close", width=7, command=close_cmd).pack(side="right")
@@ -290,7 +316,21 @@ class MonitorPanel(ttk.Frame):
         self.lbl_values = ttk.Label(self, text="", font=("TkFixedFont", 9), justify="left"); self.lbl_values.pack(anchor="w", pady=(4, 2))
         # the body: the signal list | the chart (and the 3-D track beside it for an IMU)
         body = ttk.Frame(self); body.pack(fill="both", expand=True)
-        left = ttk.Frame(body, width=300); left.pack(side="left", fill="y"); left.pack_propagate(False)
+        self.split = tk.PanedWindow(body, orient="horizontal", sashwidth=8, sashrelief="raised", bd=0); self.split.pack(fill="both", expand=True)
+        # the selection list (0.8.80): a pane at the far left while its box is ticked - every source's selected signals by category
+        self.selpane = ttk.Frame(self.split, width=300)
+        ttk.Label(self.selpane, text="Selected signals, by source", font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=4, pady=(2, 2))
+        ttk.Label(self.selpane, text="ticked: plotted   unticked: hidden, kept   \u2715: removed", foreground=MUTED, font=("TkDefaultFont", 8)).pack(anchor="w", padx=4)
+        self.selcanvas = tk.Canvas(self.selpane, highlightthickness=0, width=300, bg=T.BG)
+        ssb = ttk.Scrollbar(self.selpane, orient="vertical", command=self.selcanvas.yview); self.selcanvas.configure(yscrollcommand=ssb.set)
+        ssb.pack(side="right", fill="y"); self.selcanvas.pack(side="left", fill="both", expand=True)
+        self.selinner = ttk.Frame(self.selcanvas)
+        self._selwin = self.selcanvas.create_window((0, 0), window=self.selinner, anchor="nw")
+        self.selinner.bind("<Configure>", lambda e: self.selcanvas.configure(scrollregion=self.selcanvas.bbox("all")))
+        self.selcanvas.bind("<Configure>", lambda e: self.selcanvas.itemconfigure(self._selwin, width=e.width))
+        left = ttk.Frame(self.split, width=300)                           # the signal list: a pane, so its sash gives it more room (0.8.80)
+        self.left = left
+        self.split.add(left, minsize=180, width=300, stretch="never")
         srow = ttk.Frame(left); srow.pack(fill="x", padx=4)
         ttk.Label(srow, text="Search").pack(side="left")
         self.var_q = tk.StringVar()
@@ -324,9 +364,8 @@ class MonitorPanel(ttk.Frame):
             for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 w.bind(ev, _wheel)
         from .gui import TimeChart
-        self.split = tk.PanedWindow(body, orient="horizontal", sashwidth=8, sashrelief="raised", bd=0); self.split.pack(side="left", fill="both", expand=True, padx=(6, 0))
         mid = ttk.Frame(self.split)
-        self.chart = TimeChart(mid, width=700, height=360); self.chart.set_names(self.sel_motor)
+        self.chart = TimeChart(mid, width=700, height=360); self.chart.set_names([])
         self.chart.pack(fill="both", expand=True)
         self.xscroll = ttk.Scrollbar(mid, orient="horizontal", command=self._xscroll); self.xscroll.pack(fill="x")
         self.split.add(mid, minsize=300, stretch="always")
@@ -335,7 +374,11 @@ class MonitorPanel(ttk.Frame):
         trow = ttk.Frame(self.right); trow.pack(fill="x", pady=(4, 0))
         self.var_keep = tk.BooleanVar(value=False)
         ttk.Checkbutton(trow, text="Keep previous tracks", variable=self.var_keep, command=self._keep_changed).pack(side="left")
-        ttk.Button(trow, text="Clear tracks", width=11, command=self.clear_tracks).pack(side="left", padx=(8, 0))
+        # the track's own buttons, icon buttons like the toolbar's (0.8.80): Clear tracks, Zoom in / out and Auto zoom of the 3-D view
+        self._ibutton(trow, "t_clear", "clear", "Clear tracks", self.clear_tracks).pack(side="left", padx=(10, 3))
+        self._ibutton(trow, "t_zoom_in", "zoom_in", "Zoom in", lambda: self._track_zoom(0.5)).pack(side="left", padx=3)
+        self._ibutton(trow, "t_zoom_out", "zoom_out", "Zoom out", lambda: self._track_zoom(2.0)).pack(side="left", padx=3)
+        self._ibutton(trow, "t_auto", "auto_zoom", "Auto zoom on", self._track_autozoom, "Green.TButton").pack(side="left", padx=3)
         lrow = ttk.Frame(self.right); lrow.pack(fill="x", pady=(2, 0))
         ttk.Label(lrow, text="Lever (mm) x").pack(side="left")
         self.v_lever = [tk.StringVar(value="%g" % (1000 * v)) for v in IT.LEVER_DEFAULT]
@@ -372,9 +415,64 @@ class MonitorPanel(ttk.Frame):
     def is_imu(self):
         return self.kind == "imu"
 
+    # ---- the selection, per source: {"shown": [...], "hidden": [...]}; the list's ticks are the shown signals of the source picked
+    def _sid(self):
+        return self.source_id(self.src) if self.src else None
+
+    def _default_for(self, src):
+        return list(IT.preset(DEFAULT_IMU_GROUP)) if src[0] == "imu" else list(getattr(self.app, "DEFAULT_PLOTS", ()) or ())
+
+    def _entry(self, sid=None):
+        sid = self._sid() if sid is None else sid
+        if sid is None:
+            return {"shown": [], "hidden": []}
+        e = self.sel.get(sid)
+        if e is None:
+            e = self.sel[sid] = {"shown": [], "hidden": []}
+        return e
+
+    def _order(self, names, sid=None):
+        sid = self._sid() if sid is None else sid
+        if sid and sid.startswith("imu:"):
+            return [k for k in IT.NAMES if k in names] + [k for k in names if k not in IT.NAMES]
+        return sorted(names)
+
     @property
     def selected(self):
-        return self.sel_imu if self.is_imu else self.sel_motor
+        """The signals plotted for the source picked (its shown list)."""
+        return list(self._entry()["shown"]) if self.src else []
+
+    @property
+    def sel_motor(self):
+        return self.selected if self.kind in ("motor", "all") else []
+
+    @property
+    def sel_imu(self):
+        return self.selected if self.is_imu else []
+
+    def shown_for(self, src):
+        """The shown signals of a source (All motors draws every motor's own)."""
+        return list(self.sel.get(self.source_id(src), {}).get("shown", []))
+
+    def _vars(self):
+        return self.imu_vars if self.is_imu else self.motor_vars
+
+    def _load_vars(self):
+        """The list's ticks follow the source picked (a source seen for the first time starts on its default set)."""
+        if self.src is None:
+            return
+        sid = self._sid(); e = self._entry(sid)
+        if sid not in self._seen:
+            self._seen.add(sid)
+            if not e["shown"] and not e["hidden"]:
+                e["shown"] = self._default_for(self.src)
+        shown = e["shown"]
+        for k, v in self._vars().items():
+            v.set(k in shown)
+        if self.is_imu:
+            for k in shown:
+                if k in IT.NAMES and k not in self.imu_vars:
+                    self.imu_vars[k] = tk.BooleanVar(value=True)
 
     @property
     def imu(self):
@@ -521,7 +619,7 @@ class MonitorPanel(ttk.Frame):
         self._show_imu_widgets(src[0] == "imu")
         if not same:
             self.frozen_newest = None; self.t_end_offset = 0.0; self.var_live.set(True)
-            self._fill_signals(); self._changed()
+            self._load_vars(); self._fill_signals(); self._apply_current()
         if self.follow_active and src[0] == "motor" and not from_app:
             try:
                 self.app._motor_chosen = True
@@ -558,7 +656,7 @@ class MonitorPanel(ttk.Frame):
         elif not want_right and self._right_shown:
             self.split.forget(self.right)
         self._right_shown = want_right
-        self._show_stats(bool(on and any(k.startswith(("g_", "gl_")) for k in self.sel_imu)))
+        self._show_stats(bool(on and any(k.startswith(("g_", "gl_")) for k in self.selected)))
 
     # ------------------------------------------------------------------ the signal list
     def units(self):
@@ -584,10 +682,11 @@ class MonitorPanel(ttk.Frame):
         return names
 
     def register_signals(self, names):
-        """New telemetry fields (sticky, in every motor's list); the list is rebuilt when one appears."""
+        """New telemetry fields (in every motor's list); the list is rebuilt when one appears."""
+        shown = self._entry()["shown"] if self.kind in ("motor", "all") else []
         new = [k for k in names if k not in self.motor_vars]
         for k in new:
-            self.motor_vars[k] = tk.BooleanVar(value=k in self.sel_motor)
+            self.motor_vars[k] = tk.BooleanVar(value=k in shown)
         return bool(new)
 
     def _group_buttons(self):
@@ -609,18 +708,19 @@ class MonitorPanel(ttk.Frame):
 
     def set_group(self, group, tick=True):
         """A group button: the list shows that group's signals of this source ("": every one), and the group's usual set is ticked
-        (a motor's preset of the same name when there is one; an IMU group's channels)."""
+        in addition to what is ticked already (a motor's preset of the same name when there is one; an IMU group's channels) - the
+        signals of several groups stay selected together (0.8.80); Clear plots or the selection list take them off."""
+        want = []
         if self.is_imu:
             self.group_imu = group
             if tick and group:
                 want = IT.preset(group) or [n for n in IT.NAMES if n.startswith(dict(IMU_GROUPS).get(group, ()))]
-                self.set_plots(want)
         else:
             self.group_motor = group
             if tick and group:
                 want = SIG.preset(group, self.motor_vars) if group in SIG.PRESETS else [n for n in self.motor_vars if SIG.describe(n, self._drive())["category"] == group and SIG.describe(n, self._drive())["applies"]]
-                if want:
-                    self.set_plots(want)
+        if want:
+            self.set_plots(self.selected + [n for n in want if n not in self.selected])
         self._fill_signals()
 
     def _fill_signals(self):
@@ -643,7 +743,7 @@ class MonitorPanel(ttk.Frame):
                     continue
                 lf = ttk.LabelFrame(self.inner, text=group, padding=(6, 2)); lf.pack(fill="x", padx=4, pady=2)
                 for d in items:
-                    v = self.imu_vars.setdefault(d["name"], tk.BooleanVar(value=d["name"] in self.sel_imu))
+                    v = self.imu_vars.setdefault(d["name"], tk.BooleanVar(value=d["name"] in self.selected))
                     cb = ttk.Checkbutton(lf, text="%s [%s]" % (d["label"], IT.unit_of(d["name"], units)), variable=v, command=self._changed); cb.pack(anchor="w")
                     self.checks[d["name"]] = cb; shown += 1
             self._units_shown = dict(units)
@@ -660,9 +760,9 @@ class MonitorPanel(ttk.Frame):
                 for g, items in groups.items():
                     ttk.Label(box, text=g, foreground=MUTED, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(4, 0))
                     for d in items:
-                        text = d["name"] if raw else d["label"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
+                        text = d["name"] if raw else d["full"] + (("  [%s]" % d["unit"]) if d["unit"] else "")
                         cb = ttk.Checkbutton(box, text=text, variable=self.motor_vars[d["name"]], command=self._changed); cb.pack(anchor="w", padx=(8, 0))
-                        self._tip(cb, d["label"] if raw else d["name"]); self.checks[d["name"]] = cb; shown += 1
+                        self._tip(cb, d["full"] if raw else d["name"]); self.checks[d["name"]] = cb; shown += 1
             self.lbl_count.configure(text=("%d of %d" % (shown, total)) if q else "%d signals, %s drive" % (shown, drive))
             self._names_key = frozenset(self.motor_vars)
         if not shown:
@@ -696,29 +796,122 @@ class MonitorPanel(ttk.Frame):
             cb.configure(text="%s [%s]" % (IT.describe(name)["label"], IT.unit_of(name, units)))
 
     def _changed(self):
-        if self.is_imu:
-            self.sel_imu = [k for k in IT.NAMES if k in self.imu_vars and self.imu_vars[k].get()]
-            self._show_stats(any(k.startswith(("g_", "gl_")) for k in self.sel_imu))
-        else:
-            self.sel_motor = [k for k in sorted(self.motor_vars) if self.motor_vars[k].get()]
+        """A tick in the list: the source's shown list follows (a tick off takes the signal out of the selection; the selection list's
+        box hides it instead, keeping it)."""
+        if self.src is None:
+            return
+        e = self._entry(); vars_ = self._vars()
+        shown = [k for k in vars_ if vars_[k].get()] + [k for k in e["shown"] if k not in vars_]     # a signal not in the list yet (no telemetry) stays
+        e["shown"] = self._order(shown)
+        e["hidden"] = [k for k in e["hidden"] if k not in e["shown"]]
+        self._apply_current()
+
+    def _apply_current(self):
+        """The chart, the g-force table and the selection list follow the selection of the source picked."""
         self.chart.set_names(self.selected)
+        if self.is_imu:
+            self._show_stats(any(k.startswith(("g_", "gl_")) for k in self.selected))
+        self._fill_selpane()
 
     def set_plots(self, names):
-        """Tick exactly these signals of the source shown (a motor signal not seen yet is registered: the default set before telemetry)."""
-        names = list(names)
+        """Exactly these signals shown for the source picked (a signal not in the list yet is kept: the default set before telemetry)."""
+        if self.src is None:
+            return
+        names = [str(n) for n in names]
+        e = self._entry()
+        e["shown"] = self._order(names); e["hidden"] = [k for k in e["hidden"] if k not in names]
+        for k, v in self._vars().items():
+            v.set(k in names)
         if self.is_imu:
-            for k, v in self.imu_vars.items():
-                v.set(k in names)
             for k in names:
                 if k in IT.NAMES and k not in self.imu_vars:
                     self.imu_vars[k] = tk.BooleanVar(value=True)
+        self._apply_current()
+
+    def clear_all(self):
+        """Clear plots: every signal of every source comes off the selection (the list and the chart empty)."""
+        for e in self.sel.values():
+            e["shown"] = []; e["hidden"] = []
+        for d in (self.motor_vars, self.imu_vars):
+            for v in d.values():
+                v.set(False)
+        self._apply_current()
+
+    # ---- the selection list: every source's selected signals, by category, each shown (ticked), hidden (kept, unticked) or removed (x)
+    def _toggle_selpane(self):
+        on = bool(self.var_selpane.get())
+        if on and not self._selpane_shown:
+            self.split.add(self.selpane, before=self.left, minsize=200, width=300, stretch="never")
+        elif not on and self._selpane_shown:
+            self.split.forget(self.selpane)
+        self._selpane_shown = on
+        self._fill_selpane()
+
+    def _category_of(self, sid, name):
+        if sid.startswith("imu:"):
+            return IT.describe(name)["group"] if name in IT.NAMES else "other"
+        src = next((s for s in self.sources if self.source_id(s) == sid), None)
+        drive = "rotary"
+        if src is not None and src[0] == "motor":
+            m = src[1]["master"]; drive = getattr(m, "drive_kind", None) or getattr(m, "motor_type", "rotary")
+        d = SIG.describe(name, drive)
+        return "%s / %s" % (d["category"], d["group"]) if d.get("group") else d["category"]
+
+    def _label_of(self, sid, name):
+        if sid.startswith("imu:"):
+            return IT.describe(name)["label"] if name in IT.NAMES else name
+        return SIG.describe(name, "rotary")["full"] or name
+
+    def _fill_selpane(self):
+        if not self._selpane_shown:
+            return
+        for w in self.selinner.winfo_children():
+            w.destroy()
+        shown_any = False
+        for sid, e in self.sel.items():
+            names = list(e["shown"]) + [k for k in e["hidden"] if k not in e["shown"]]
+            if not names:
+                continue
+            shown_any = True
+            src = next((s for s in self.sources if self.source_id(s) == sid), None)
+            title = self.source_label(src) if src is not None else "%s (not connected)" % sid
+            lf = ttk.LabelFrame(self.selinner, text=title, padding=(6, 2)); lf.pack(fill="x", padx=4, pady=2)
+            cats = {}
+            for n in self._order(names, sid):
+                cats.setdefault(self._category_of(sid, n), []).append(n)
+            for cat, items in cats.items():
+                ttk.Label(lf, text=cat, foreground=MUTED, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(4, 0))
+                for n in items:
+                    row = ttk.Frame(lf); row.pack(fill="x")
+                    v = tk.BooleanVar(value=n in e["shown"])
+                    ttk.Checkbutton(row, text=self._label_of(sid, n), variable=v, command=lambda sid=sid, n=n, v=v: self._sel_toggle(sid, n, bool(v.get()))).pack(side="left", padx=(8, 0))
+                    ttk.Button(row, text="\u2715", width=2, command=lambda sid=sid, n=n: self._sel_remove(sid, n)).pack(side="right", padx=(0, 2))
+        if not shown_any:
+            ttk.Label(self.selinner, text="No signals selected.\nTick signals in the list, or press a group button.", foreground=MUTED, justify="left").pack(anchor="w", padx=8, pady=8)
+        self.lbl_selcount.configure(text="%d shown, %d hidden" % (sum(len(e["shown"]) for e in self.sel.values()), sum(len(e["hidden"]) for e in self.sel.values())))
+
+    def _sel_toggle(self, sid, name, shown):
+        """The selection list's box: ticked, the signal is plotted; unticked, it is hidden - kept in the selection, off the chart."""
+        e = self._entry(sid)
+        if shown:
+            if name not in e["shown"]:
+                e["shown"] = self._order(e["shown"] + [name], sid)
+            e["hidden"] = [k for k in e["hidden"] if k != name]
         else:
-            for k in names:
-                if k not in self.motor_vars:
-                    self.motor_vars[k] = tk.BooleanVar(value=False)
-            for k, v in self.motor_vars.items():
-                v.set(k in names)
-        self._changed()
+            e["shown"] = [k for k in e["shown"] if k != name]
+            if name not in e["hidden"]:
+                e["hidden"].append(name)
+        if sid == self._sid() and name in self._vars():
+            self._vars()[name].set(shown)
+        self._apply_current()
+
+    def _sel_remove(self, sid, name):
+        """The selection list's x: the signal comes off the selection of that source."""
+        e = self._entry(sid)
+        e["shown"] = [k for k in e["shown"] if k != name]; e["hidden"] = [k for k in e["hidden"] if k != name]
+        if sid == self._sid() and name in self._vars():
+            self._vars()[name].set(False)
+        self._apply_current()
 
     def _show_stats(self, on):
         """The g-force table appears with the g-force channels of an IMU and goes when none is plotted."""
@@ -752,6 +945,20 @@ class MonitorPanel(ttk.Frame):
             self.rec.clear_tracks(reset)
         self.track3d.draw([], kept=())
 
+    def _track_zoom(self, factor):
+        """Zoom in / out of the 3-D track: the view holds that width (Auto zoom goes off) until Auto zoom is pressed again."""
+        self.track3d.zoom(factor)
+        self._set_ibutton("t_auto", "auto_zoom", "Auto zoom off", "TButton")
+        if self.rec is not None:
+            self.track3d.draw(self.rec.points(), kept=self.rec.kept)
+
+    def _track_autozoom(self):
+        on = not self.track3d.auto
+        self.track3d.set_auto(on)
+        self._set_ibutton("t_auto", "auto_zoom", "Auto zoom on" if on else "Auto zoom off", "Green.TButton" if on else "TButton")
+        if self.rec is not None:
+            self.track3d.draw(self.rec.points(), kept=self.rec.kept)
+
     def _keep_changed(self):
         if self.rec is not None:
             self.rec.keep = bool(self.var_keep.get())
@@ -784,7 +991,9 @@ class MonitorPanel(ttk.Frame):
         """The Monitor's choices as the system configuration and a test carry them."""
         if self.src is None:
             return {}
-        d = {"source": self.source_id(self.src), "signals": list(self.selected), "group": self.group_imu if self.is_imu else self.group_motor}
+        d = {"source": self.source_id(self.src), "signals": list(self.selected), "group": self.group_imu if self.is_imu else self.group_motor,
+             "selections": {sid: {"shown": list(e["shown"]), "hidden": list(e["hidden"])} for sid, e in self.sel.items() if e["shown"] or e["hidden"]},
+             "selection_list": bool(self.var_selpane.get())}
         try:
             d["window_s"] = float(self.var_win.get())
         except (ValueError, tk.TclError):
@@ -825,9 +1034,17 @@ class MonitorPanel(ttk.Frame):
         group = d.get("group")
         if isinstance(group, str):
             self.set_group(group, tick=False)
+        sels = d.get("selections")
+        if isinstance(sels, dict):                                                  # every source's selection (0.8.80)
+            for sid, e in sels.items():
+                if isinstance(e, dict):
+                    self.sel[str(sid)] = {"shown": [str(k) for k in (e.get("shown") or [])], "hidden": [str(k) for k in (e.get("hidden") or [])]}
+            self._load_vars(); self._apply_current()
         sig = d.get("signals")
-        if isinstance(sig, (list, tuple)):
+        if isinstance(sig, (list, tuple)) and not isinstance(sels, dict):
             self.set_plots([str(s) for s in sig])
+        if "selection_list" in d:
+            self.var_selpane.set(bool(d["selection_list"])); self._toggle_selpane()
         self._redraw()
 
     def describe_selection(self, d=None):
@@ -838,7 +1055,50 @@ class MonitorPanel(ttk.Frame):
         src = d.get("source", "")
         label = next((self.source_label(s) for s in self.sources if self.source_id(s) == src), src)
         sig = d.get("signals") or []
-        return "%s: %s%s" % (label, ", ".join(sig[:6]) + (" ..." if len(sig) > 6 else "") or "no signals", (", %g s window" % d["window_s"]) if d.get("window_s") else "")
+        others = [sid for sid, e in (d.get("selections") or {}).items() if sid != src and (e.get("shown") or e.get("hidden"))]
+        more = ("; +%d other source%s" % (len(others), "" if len(others) == 1 else "s")) if others else ""
+        return "%s: %s%s%s" % (label, ", ".join(sig[:6]) + (" ..." if len(sig) > 6 else "") or "no signals", (", %g s window" % d["window_s"]) if d.get("window_s") else "", more)
+
+    def _selected_test(self):
+        """The test chosen in the Test page's list (None when none is)."""
+        try:
+            return self.app._selected_test()
+        except Exception:
+            return None
+
+    def _sync_save_test(self):
+        """Save to Test is enabled while a test is chosen in the Test page's list, grey otherwise (checked on the tick)."""
+        on = self._selected_test() is not None
+        if on != self._test_enabled:
+            self._test_enabled = on
+            try:
+                self.btn_save_test.state(["!disabled"] if on else ["disabled"])
+                b, lbl, _ = self.ibuttons["save_test"]
+                img = self.app._icon("save_test", dim=not on)
+                if img is not None:
+                    b.configure(image=img)
+            except Exception:
+                pass
+
+    def _save_to_test(self):
+        """Save to Test: the Monitor's selection written into the test chosen in the Test page's list (Test.monitor), so the test
+        applies it when it runs."""
+        t = self._selected_test()
+        if t is None:
+            self.lbl_status.configure(text="no test chosen: pick one in the Test page's list", foreground=MUTED); return
+        sel = self.selection()
+        if not sel:
+            self.lbl_status.configure(text="nothing to save: pick a source", foreground=MUTED); return
+        try:
+            t.monitor = dict(sel); t.save()
+        except Exception as e:
+            self.app.log("monitor: Save to Test %s: %s" % (t.test_id, e)); self.lbl_status.configure(text="Save to Test: %s" % e, foreground=BAD); return
+        self.app.log("monitor: selection saved into test %s - %s" % (t.test_id, self.describe_selection(sel)))
+        self.lbl_status.configure(text="saved into test %s" % t.test_id, foreground=OK)
+        try:
+            self.app._saved_note(self.row_save, t.path())
+        except Exception:
+            pass
 
     def _save_syscfg(self):
         """Save System Config here: the Monitor's selection goes into the configuration, then the whole configuration is written."""
@@ -866,6 +1126,13 @@ class MonitorPanel(ttk.Frame):
             self.frozen_newest = None; self._go_live()
         else:
             self.frozen_newest = self._newest(); self._redraw()
+
+    def _toggle_autozoom(self):
+        """Auto zoom: on (green), every band fits its visible data on each draw; off, each band holds the range it shows now."""
+        self.auto_zoom = not self.auto_zoom
+        self.chart.set_autoscale(self.auto_zoom)
+        self._set_ibutton("auto_zoom", "auto_zoom", "Auto zoom on" if self.auto_zoom else "Auto zoom off", "Green.TButton" if self.auto_zoom else "TButton")
+        self._redraw()
 
     def _go_live(self):
         self.var_live.set(True); self.t_end_offset = 0.0; self._redraw()
@@ -930,11 +1197,12 @@ class MonitorPanel(ttk.Frame):
         if kind == "imu":
             if self.rec is None:
                 self.chart.delete("all"); return
-            if self.chart.names != self.sel_imu:
-                self.chart.set_names(self.sel_imu)
+            sel = self.selected
+            if self.chart.names != sel:
+                self.chart.set_names(sel)
             units = self.units()
-            t_rel, series = self.rec.track.history_window(self.sel_imu, offset, win, units=units)
-            self.chart.display_names = {k: "%s [%s]" % (IT.describe(k)["label"], IT.unit_of(k, units)) for k in self.sel_imu}
+            t_rel, series = self.rec.track.history_window(sel, offset, win, units=units)
+            self.chart.display_names = {k: "%s [%s]" % (IT.describe(k)["label"], IT.unit_of(k, units)) for k in sel}
             self.chart.draw(t_rel, series, win, offset)
         elif kind == "all":
             # every motor's selected signals, overlaid by name: one band per (motor, signal), each series on its own clock
@@ -944,13 +1212,13 @@ class MonitorPanel(ttk.Frame):
                 if not getattr(mm, "running", False):
                     continue
                 lab = self.motor_label(mo)
-                wanted = [k for k in self.sel_motor if k in mm.hist or k in mm.telemetry]
+                wanted = [k for k in self.shown_for(("motor", mo)) if k in mm.hist or k in mm.telemetry]      # each motor's own selection
                 tr, ser = mm.history_window(wanted, offset, win)
                 for k in wanted:
                     key = "%s: %s" % (lab, k)
                     names.append(key)
                     series[key] = (tr, [self.app._disp_value_for(mm, k, v) for v in ser.get(k, [])])
-                    disp[key] = "%s  %s" % (lab, self.app._disp_name_for(mm, k))
+                    disp[key] = "%s  %s" % (lab, self._caption(mm, k))
             if self.chart.names != names:
                 self.chart.set_names(names)
             self.chart.display_names = disp
@@ -959,11 +1227,12 @@ class MonitorPanel(ttk.Frame):
             m = obj["master"]
             if not getattr(m, "running", False):
                 self.chart.delete("all"); self.lbl_status.configure(text="%s is not running" % self.motor_label(obj), foreground=MUTED); return
-            if self.chart.names != self.sel_motor:
-                self.chart.set_names(self.sel_motor)
-            t_rel, series = m.history_window(self.sel_motor, offset, win)
+            sel = self.selected
+            if self.chart.names != sel:
+                self.chart.set_names(sel)
+            t_rel, series = m.history_window(sel, offset, win)
             series = {k: [self.app._disp_value_for(m, k, v) for v in vals] for k, vals in series.items()}
-            self.chart.display_names = {k: self.app._disp_name_for(m, k) for k in self.sel_motor}
+            self.chart.display_names = {k: self._caption(m, k) for k in sel}
             self.chart.draw(t_rel, series, win, offset)
         span = self._span()
         if span > win:
@@ -971,14 +1240,22 @@ class MonitorPanel(ttk.Frame):
         else:
             self.xscroll.set(0.0, 1.0)
 
+    def _caption(self, m, name):
+        """A motor signal's caption on the chart and the values line: its full name (the variant told apart) and the display unit."""
+        d = SIG.describe(name, getattr(m, "drive_kind", None) or getattr(m, "motor_type", "rotary"))
+        disp = self.app._disp_name_for(m, name)                                  # "name [unit]" for the converted quantities, the name otherwise
+        unit = disp[len(name):].strip() if disp.startswith(name) and len(disp) > len(name) else (("[%s]" % d["unit"]) if d["unit"] else "")
+        return ("%s %s" % (d["full"], unit)).strip()
+
     def _values_line(self):
         kind, obj = self.src or (None, None)
         if kind == "motor":
             m = obj["master"]; t = getattr(m, "telemetry", {}) or {}
-            return "   ".join("%s = %s" % (self.app._disp_name_for(m, k), ("%.4f" % self.app._disp_value_for(m, k, t[k])) if isinstance(t.get(k), float) else str(t.get(k, "-"))) for k in self.sel_motor)
-        if kind == "imu" and self.rec is not None and self.sel_imu:
-            units = self.units(); last = self.rec.track.hist.last(self.sel_imu)
-            return "   ".join("%s = %s" % (IT.describe(k)["label"], ("%.4f %s" % (last[k] * IT.factor_of(k, units), IT.unit_of(k, units))) if last[k] == last[k] else "-") for k in self.sel_imu)
+            return "   ".join("%s = %s" % (self._caption(m, k), ("%.4f" % self.app._disp_value_for(m, k, t[k])) if isinstance(t.get(k), float) else str(t.get(k, "-"))) for k in self.selected)
+        if kind == "imu" and self.rec is not None and self.selected:
+            sel = [k for k in self.selected if k in IT.NAMES]
+            units = self.units(); last = self.rec.track.hist.last(sel)
+            return "   ".join("%s = %s" % (IT.describe(k)["label"], ("%.4f %s" % (last[k] * IT.factor_of(k, units), IT.unit_of(k, units))) if last[k] == last[k] else "-") for k in sel)
         return ""
 
     def _tick(self):
@@ -990,6 +1267,7 @@ class MonitorPanel(ttk.Frame):
                 now = time.monotonic()
                 if now - self._last_sources > 1.0:
                     self._last_sources = now
+                    self._sync_save_test()
                     motors = getattr(self.app, "motors", []) or []
                     page = self._sensors_page()
                     imus = tuple(id(i) for i in (getattr(page, "imus", []) or [])) if page is not None else self._imus_seen
@@ -1026,11 +1304,11 @@ class MonitorPanel(ttk.Frame):
                                                  "the lever turned by the attitude (arm)" if tr.mode == "arm" else ("held, the IMU is still" if tr.still else ("leaky (shaker)" if tr.mode == "shaker" else "integrated: they drift"))))
                     st = ("recording" if tr.running else "stopped") + (", streaming" if tr.ok else ", NO DATA") + (", still" if tr.still else ", moving") + ((" - " + tr.error) if tr.error and not tr.ok else "")
                     self.lbl_rec.configure(text=st, foreground=OK if tr.ok else BAD)
-                    self.lbl_status.configure(text="%d channel(s)" % len(self.sel_imu), foreground=MUTED)
+                    self.lbl_status.configure(text="%d channel(s)" % len(self.selected), foreground=MUTED)
                 elif kind in ("motor", "all"):
                     m = self._master()
                     if m is not None and getattr(m, "running", False):
-                        self.lbl_status.configure(text="%s: %d signal(s); 400 Hz, drawn at 20 Hz, 120 s kept" % (self.source_label(), len(self.sel_motor)), foreground=MUTED)
+                        self.lbl_status.configure(text="%s: %d signal(s); 400 Hz, drawn at 20 Hz, 120 s kept" % (self.source_label(), len(self.selected)), foreground=MUTED)
         except Exception as e:
             try:
                 self.lbl_status.configure(text="monitor: %s" % e, foreground=BAD)

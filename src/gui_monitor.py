@@ -12,7 +12,7 @@ class MonitorWindow(tk.Toplevel):
         super().__init__(app)
         self.app = app
         self.title("AxonDrive Monitor")
-        self.geometry("1280x720")
+        self.geometry(self._beside(app))
         self.minsize(900, 500)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._closed = False
@@ -21,10 +21,26 @@ class MonitorWindow(tk.Toplevel):
         self.panel.refresh()                                        # the IMUs of the motors connected since the Sensors page last looked
         try:
             sel = getattr(getattr(app, "syscfg", None), "monitor", None)
-            if sel and getattr(app, "mon_panel", None) is None:
-                self.panel.apply_selection(sel)                     # user mode: the configuration's selection, as the page would show it
+            if sel:
+                self.panel.apply_selection(sel)                     # the configuration's selection, every time the window opens
         except Exception:
             pass
+
+    @staticmethod
+    def _beside(app, width=1280, height=760):
+        """The window's place: at the right of the application window, the same height, pulled back onto the screen when it would not
+        fit (and over the right part of the application window when the screen is too narrow for both)."""
+        try:
+            app.update_idletasks()
+            x = int(app.winfo_x()) + int(app.winfo_width()) + 8; y = int(app.winfo_y())
+            sw = int(app.winfo_screenwidth()); sh = int(app.winfo_screenheight())
+            height = max(500, min(height, int(app.winfo_height()) or height, sh - 80))
+            if x + width > sw:
+                x = max(0, sw - width - 8)
+            y = max(0, min(y, sh - height - 40))
+            return "%dx%d+%d+%d" % (width, height, x, y)
+        except Exception:
+            return "%dx%d" % (width, height)
 
     def show_imu(self, imu):
         return self.panel.show_imu(imu)

@@ -32,7 +32,7 @@ The bar stays in view whichever page or window is showing.
 |---|---|
 | **Work** | the Apollo robots page - coming soon |
 | **Test** | opens the application in **user mode**: the Test and Monitor pages, for running tests |
-| **Monitor** | opens the application window on the **Monitor** page: the motors' and the IMUs' signals plotted live (one Monitor for every source since 0.8.79) |
+| **Monitor** | opens the **Monitor** in its own window beside the application window: the motors' and the IMUs' signals plotted live (one Monitor for every source since 0.8.79; its own window since 0.8.80) |
 | **Analyze** | coming soon: the analysis of the signals, the joint movements and the gains |
 | **Configure** | opens the application in **developer mode**, on the **Robots** page (the robot first): the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
 | **Settings** | opens the **Settings** window: the default mode, the units and the color theme (how AxonDrive starts and looks on this computer; not robot parameters) |

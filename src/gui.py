@@ -125,10 +125,18 @@ class TimeChart(tk.Canvas):
     def __init__(self, parent, width=1000, height=420):
         super().__init__(parent, width=width, height=height, bg=T.PLOT_BG, highlightthickness=1, highlightbackground=T.EDGE)
         self.names = []
+        self.autoscale = True                                # Auto zoom: each band fits its visible data; off, the band keeps the range it had (held)
+        self.held = {}                                       # name -> (lo, hi) while Auto zoom is off
         self.bind("<Configure>", lambda e: None)
 
     def set_names(self, names):
         self.names = list(names)
+
+    def set_autoscale(self, on):
+        """Auto zoom on: every band fits its data again on each draw. Off: each band holds the range it shows now, so a transient or a
+        change of window does not rescale the plot (a value outside the range is drawn at the band's edge)."""
+        self.autoscale = bool(on)
+        self.held = {}
 
     def draw(self, t_rel, series, window_s, t_end_offset_s):
         self.delete("all")
@@ -162,12 +170,17 @@ class TimeChart(tk.Canvas):
             lo, hi = min(v for _, v in pts), max(v for _, v in pts)
             if hi - lo < 1e-9:
                 hi, lo = hi + 0.5, lo - 0.5
+            held = ""
+            if not self.autoscale:
+                if n not in self.held:
+                    self.held[n] = (lo, hi)
+                lo, hi = self.held[n]; held = "  held"
             coords = []
             for t, v in pts:
-                coords.extend((tx(t), y0 + band - (v - lo) / (hi - lo) * (band - 16) - 8))
+                coords.extend((tx(t), y0 + band - (min(hi, max(lo, v)) - lo) / (hi - lo) * (band - 16) - 8))
             self.create_line(*coords, fill=col, width=1)
             shown = getattr(self, "display_names", {}).get(n, n)
-            self.create_text(6, y0 + 8, anchor="w", text="%s  last %.4f  [%.4g .. %.4g]" % (shown, pts[-1][1], lo, hi), fill=col, font=("TkDefaultFont", 8))
+            self.create_text(6, y0 + 8, anchor="w", text="%s  last %.4f  [%.4g .. %.4g]%s" % (shown, pts[-1][1], lo, hi, held), fill=col, font=("TkDefaultFont", 8))
 
 
 class AxonGui(TestPagesMixin, tk.Tk):
@@ -193,7 +206,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.buses = []                 # one entry per opened NIC: {"ifname", "master", "slaves"}
         self.motors = []                # one entry per selected motor: {"node", "bus", "pos", "master", "layout", "frame"}
         self.imu_recorders = {}         # IMU key -> gui_monitor_panel.ImuRecorder: the IMUs recorded for the Monitor and the tests (0.8.79)
-        self.monitor_window = None
+        self.monitor_window = None      # gui_monitor.MonitorWindow while it is open (mon_panel is its panel)
         self.active_node = 1
         self.syscfg = SystemConfig()
         from . import params as _P
@@ -963,19 +976,15 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return self.monitor_window
 
     def open_monitor(self):
-        """Monitor in the launch menu: the Monitor page in the application window."""
-        if self.launch is not None:
-            self.launch.show_window("monitor")
-        self.goto(CP.PAGE["monitor"])
-        if getattr(self, "mon_panel", None) is not None:
-            self.mon_panel.refresh()
+        """Monitor in the launch menu and the Configure sidebar: the Monitor window beside the application window (which opens on its
+        usual page - Configure in developer mode, Test in user mode - if it is not up yet)."""
+        if self.launch is not None and not getattr(self.launch, "window_open", False):
+            self.launch.show_window("configure" if self.app_mode == "developer" else "test")
+        return self.open_monitor_window()
 
     def open_monitor_for(self, imu=None):
-        """The Sensors page's Monitor button: the Monitor showing this IMU - the page in developer mode, the window in user mode."""
-        if self.app_mode == "developer":
-            self.open_monitor(); panel = getattr(self, "mon_panel", None)
-        else:
-            panel = self.open_monitor_window().panel
+        """The Sensors page's Monitor button: the Monitor window showing this IMU."""
+        panel = self.open_monitor().panel
         if panel is not None and imu is not None:
             panel.show_imu(imu)
         return panel
@@ -1331,8 +1340,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception as e:
             self._error("System configuration", "could not write %s: %s" % (self.syscfg.path, e)); return False
         self.log("system config saved to %s" % self.syscfg.path)
-        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors", "row_cfg_monitor"):
+        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors"):
             self._saved_note(getattr(self, r, None), self.syscfg.path)
+        if self.mon_panel is not None:
+            self._saved_note(self.mon_panel.row_save, self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
         for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors"):
@@ -1882,16 +1893,26 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     DEFAULT_PLOTS = ["position_rad", "actuator__velocity__fxp_radps", "motor__effort__a__fxp"]
 
+    @property
+    def mon_panel(self):
+        """The Monitor's panel while its window is open (the Monitor is always its own window, beside this one: 0.8.80), else None."""
+        w = self.__dict__.get("monitor_window")
+        try:
+            return w.panel if w is not None and w.winfo_exists() else None
+        except Exception:
+            return None
+
     def _p_monitor(self):
         f = self._panel("7  Monitor")
-        # one Monitor for every source (gui_monitor_panel, 0.8.79): the motors, every motor together and the IMUs the Sensors page knows
+        # the Monitor itself is its own window beside this one (gui_monitor.MonitorWindow, 0.8.80): one display for every source - the
+        # motors, every motor together and the IMUs the Sensors page knows (gui_monitor_panel). This page opens it and keeps the SDO tool.
         top = ttk.Frame(f); top.pack(anchor="w", fill="x", pady=(0, 4))
         ttk.Label(top, text="Motion mode:").pack(side="left")
         ttk.Entry(top, textvariable=self.var_mode_show, width=58, state="readonly", font=("TkFixedFont", 10)).pack(side="left", padx=6)
-        from .gui_monitor_panel import MonitorPanel
-        self.mon_panel = MonitorPanel(f, self, follow_active=True)
-        self.mon_panel.pack(fill="both", expand=True)
-        self.row_cfg_monitor = self.mon_panel.row_save                 # Save Config here notes the file on this row too
+        ob = ttk.Frame(f); ob.pack(anchor="w", fill="x", pady=(8, 10))
+        ttk.Button(ob, text="Open the Monitor window", style="Green.TButton", width=24, command=self.open_monitor_window).pack(side="left")
+        ttk.Label(ob, text="The Monitor opens in its own window beside this one (the launch menu's Monitor, this button and the Sensors page's Monitor this IMU all open it): "
+                           "the motors, All motors and every IMU as tabs; its Save Config writes the selection into the system configuration.", foreground=T.MUTED, wraplength=900, justify="left").pack(side="left", padx=10)
         pr = ttk.LabelFrame(f, text="Read or write a parameter or service by name (SDO)", padding=6); pr.pack(fill="x", pady=6)
         r1 = ttk.Frame(pr); r1.pack(anchor="w", fill="x")
         self.var_pname = tk.StringVar(value="Sensing__Joint__Pos__value_ro")
