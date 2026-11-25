@@ -1655,6 +1655,11 @@ class MonitorPanel(ttk.Frame):
                             st += "; mount MISMATCH %.0f deg: press Align mount (or set mount_rpy_deg)" % tr.mount_err_deg; bad = True
                         else:
                             st += "; mount agrees (%.0f deg)" % tr.mount_err_deg
+                    if tr.mode == "arm" and self.app.motors:
+                        from .kinematics import unhomed_motors
+                        uh = unhomed_motors(self.app)
+                        if uh:
+                            st += "; not homed: %s (taken as at home - Find Home All)" % ", ".join(uh); bad = True
                     self.rec.sync_model()
                     self.lbl_rec.configure(text=st, foreground=BAD if bad else OK)
                     self.lbl_status.configure(text="%d channel(s)" % len(self.selected), foreground=MUTED)

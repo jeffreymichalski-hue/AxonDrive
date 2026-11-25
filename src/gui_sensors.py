@@ -257,6 +257,7 @@ class SensorsPage(ttk.Frame):
             tk.Label(mnt, text=lab, bg=T.PANEL2, fg=T.TEXT).pack(side="left", padx=(0, 2))
             cb = ttk.Combobox(mnt, textvariable=var, values=[str(a) for a in S.MOUNT_ANGLES], width=4, state="readonly"); cb.pack(side="left", padx=(0, 8))
             cb.bind("<<ComboboxSelected>>", lambda e: self._mount_chosen())
+        ttk.Button(mnt, text="Save orientation", style="Green.TButton", command=self._save_orientation).pack(side="left", padx=(4, 0))   # beside Yaw (0.8.90)
         self.lbl_mount = tk.Label(ori, text="No rotation", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")); self.lbl_mount.pack(anchor="w", pady=(2, 0))
         self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
         tk.Label(ori, text="How the robot IMU is mounted on the robot: the block in the view turns with it (TOP and BOTTOM named). Save orientation puts it in the "
@@ -265,7 +266,6 @@ class SensorsPage(ttk.Frame):
         self.lbl_model_mount = tk.Label(ori, text="in the robot model: level", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_model_mount.pack(anchor="w")
         self._model_mount_key = None
         mb = tk.Frame(ori, bg=T.PANEL2); mb.pack(fill="x", pady=(4, 0))
-        ttk.Button(mb, text="Save orientation", style="Green.TButton", command=self._save_orientation).pack(side="left", padx=(0, 8))
         ttk.Button(mb, text="Write to IMU", command=lambda: self._run(self._do_mount, "Write to IMU")).pack(side="left")
         ttk.Button(mb, text="Read from IMU", command=lambda: self._run(self._do_read, "Read from IMU")).pack(side="left", padx=4)
         ttk.Button(mb, text="Verify", command=lambda: self._run(self._do_verify, "Verify")).pack(side="left")

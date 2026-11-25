@@ -3,7 +3,7 @@
   "robot": "torso_arm",
   "motors": [
     {
-      "id": "MR_003",
+      "id": "MR_001",
       "type": "rotary",
       "part": "RB430",
       "name": "MR_003",
@@ -56,16 +56,16 @@
       },
       "hold_on_enable": true,
       "manual": {
-        "jog": 3.0,
+        "jog": 10.0,
         "amplitude": 5.0,
         "period_s": 8.0,
-        "ramp_speed": 5.0,
-        "sweep_speed": 3.0,
+        "ramp_speed": 15.0,
+        "sweep_speed": 4.5,
         "margin": 5.0
       }
     },
     {
-      "id": "ML_001",
+      "id": "ML_002",
       "type": "linear",
       "part": "PB320",
       "name": "ML_001",
@@ -144,7 +144,7 @@
       }
     },
     {
-      "id": "ML_002",
+      "id": "ML_003",
       "type": "linear",
       "part": "PB320",
       "name": "ML_002",
@@ -228,21 +228,14 @@
       "skew": 12.0
     }
   },
-  "monitor": {
-    "source": "imu:serial:100426",
-    "group": "Attitude",
-    "signals": [
-      "att_pitch",
-      "att_roll",
-      "att_yaw"
-    ],
-    "window_s": 10.0,
-    "track_mode": "arm",
-    "lever_mm": [
-      0.0,
-      1200.0,
-      -150.0
-    ]
+  "imus": {
+    "serial:0100133994": {
+      "mount": [
+        270,
+        0,
+        270
+      ]
+    }
   },
   "robot_model": {
     "frame": "origin at the hip rotary's center of rotation; X right, Y up, Z out of the back (right-handed)",
@@ -293,11 +286,55 @@
       ],
       "link": "bow",
       "mount_rpy_deg": [
+        270.0,
         0.0,
-        0.0,
-        0.0
+        270.0
       ],
       "note": "mount_rpy_deg: the case's roll, pitch, yaw from level; [0, 0, 0] (level) is right for the simulator. The VN-100 as photographed on the torso (printed X to the robot's left, Y up, Z into the plate) is [270, 0, 270]: set it with the Sensors page's ORIENTATION and Save orientation, then refine with the Monitor's Align mount after a Find Home All and Save System Config. The IMU's own stored orientation (Sensors page, Write to IMU) stays 'No rotation'; the mount lives here."
     }
+  },
+  "monitor": {
+    "source": "imu:serial:0100133994",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw",
+      "rate_x",
+      "rate_y",
+      "rate_z"
+    ],
+    "group": "Rates",
+    "selections": {
+      "motor:MR_001": {
+        "shown": [
+          "position_rad",
+          "actuator__velocity__fxp_radps",
+          "motor__effort__a__fxp"
+        ],
+        "hidden": []
+      },
+      "imu:serial:0100133994": {
+        "shown": [
+          "att_pitch",
+          "att_roll",
+          "att_yaw",
+          "rate_x",
+          "rate_y",
+          "rate_z"
+        ],
+        "hidden": []
+      }
+    },
+    "selection_list": false,
+    "window_s": 10.0,
+    "track_mode": "arm",
+    "lever_mm": [
+      0.0,
+      1200.0,
+      -150.0
+    ],
+    "keep_tracks": false,
+    "track_3d": true,
+    "track_rezero": false
   }
 }

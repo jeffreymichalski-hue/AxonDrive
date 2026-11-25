@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 2 - Developing Tests (Developer Mode)
 
-*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.90, November 2026.*
+*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.91, November 2026.*
 
 ## 1. The Configure sidebar
 

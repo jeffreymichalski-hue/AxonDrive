@@ -124,12 +124,37 @@ def imu_pose(model: Dict, angles: Dict[str, float]) -> Tuple[Mat, Vec]:
     return R, p
 
 
+def center_known(app, mo) -> bool:
+    """Whether this motor's center (its home) has been found this session - without it the chain takes the joint as at home (0.8.91:
+    an unhomed linear pair at an absolute 0.344 m read as 131 deg of bow before)."""
+    try:
+        node = mo.get("node"); runner = getattr(app, "runner", None)
+        if node is None or runner is None:
+            return False
+        return bool(runner._cal_valid(node)) and runner.nodes[node].center_rad is not None
+    except Exception:
+        return False
+
+
+def unhomed_motors(app) -> List[str]:
+    """The ids of the selected motors whose center is not known (the chain takes those joints as at home)."""
+    out = []
+    for mo in getattr(app, "motors", []) or []:
+        cfg = mo.get("cfg")
+        if cfg is not None and getattr(cfg, "id", "") and not center_known(app, mo):
+            out.append(cfg.id)
+    return out
+
+
 def positions_from_app(app) -> Dict[str, float]:
-    """{motor id: position relative to its center} from the application's selected motors (rad for a rotary, m for a linear)."""
+    """{motor id: position relative to its center} from the application's selected motors (rad for a rotary, m for a linear). A motor
+    whose center is not known is left out, so its joint reads 0 - at home - rather than its absolute reading (0.8.91)."""
     out = {}
     for mo in getattr(app, "motors", []) or []:
         cfg = mo.get("cfg"); m = mo.get("master")
         if cfg is None or m is None or not getattr(cfg, "id", ""):
+            continue
+        if not center_known(app, mo):
             continue
         pos = None
         t = getattr(m, "telemetry", None) or {}

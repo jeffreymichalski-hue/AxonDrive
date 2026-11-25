@@ -188,3 +188,26 @@ def test_track_files(tmp_path):
     path = str(tmp_path / "o.csv")
     TF.save(path, "csv", rows, [], (0.0, 0.0, 1.2), {})
     f = [l for l in open(path).read().splitlines() if not l.startswith("#")][1].split(","); assert abs(float(f[4])) < 1e-6
+
+
+def test_an_unhomed_motor_is_taken_as_at_home():
+    """positions_from_app leaves out a motor whose center is not known (0.8.91): the rig's linears sat at an absolute 0.344 m before
+    their Find Home and the chain read that as 131 deg of bow."""
+    class Cfg:
+        def __init__(self, i): self.id = i
+    class M:
+        def __init__(self, pos): self.telemetry = {"actuator__position__m__fxp": pos}
+    class Cal:
+        def __init__(self, c): self.center_rad = c
+    class Runner:
+        def __init__(self): self.nodes = {1: Cal(0.3), 2: Cal(None)}
+        def _cal_valid(self, node): return node == 1
+    class App:
+        motors = [{"cfg": Cfg("ML_001"), "master": M(0.344), "node": 1}, {"cfg": Cfg("ML_002"), "master": M(0.344), "node": 2}, {"cfg": Cfg("MR_003"), "master": M(0.1), "node": 3}]
+        runner = Runner(); syscfg = None
+        def _center_for(self, m): return 0.3
+    app = App()
+    pos = K.positions_from_app(app)
+    assert set(pos) == {"ML_001"} and abs(pos["ML_001"] - 0.044) < 1e-9                    # only the homed one, relative to its center
+    assert K.unhomed_motors(app) == ["ML_002", "MR_003"]
+    ang = K.joint_angles(K.load(None), pos); assert abs(ang["bow"] - 0.044 / 0.15) < 1e-9 and ang["hip_yaw"] == 0.0
