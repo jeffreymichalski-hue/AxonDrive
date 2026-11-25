@@ -214,6 +214,12 @@
       "att_roll",
       "att_yaw"
     ],
-    "window_s": 10.0
+    "window_s": 10.0,
+    "track_mode": "arm",
+    "lever_mm": [
+      0.0,
+      1200.0,
+      -150.0
+    ]
   }
 }

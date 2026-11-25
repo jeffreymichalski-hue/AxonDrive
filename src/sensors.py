@@ -594,8 +594,9 @@ class Imu:
 
 
 class SimImu:
-    """A simulated VN100 with nothing behind it: a plain sensor on the bench - straight, nothing stored, only a 1.5 degree roll error
-    and a gyro bias the stored calibration does not know, and a little noise - so it starts out reading pitch 0, roll 1.5, yaw 0 and
+    """A simulated VN100 with nothing behind it: a plain sensor on the bench - straight, nothing stored, and from 0.8.90 perfect: no
+    tilt, no gyro bias, no noise, no mount offset unless set_errors injects them (the simulator window's IMU errors panel; the
+    calibration tests inject a 1.5 degree roll and a bias to have something to find). It reads pitch 0, roll 0, yaw 0 at rest and
     the Sensors page has an IMU to show and calibrate the moment it opens with --sim, no robot selected. The page tilts it through imu_pose (roll, pitch, yaw in
     degrees); the calibrations store into its own non-volatile copy (ref_frame, gyro gain and bias)."""
     kind = "vn100_sim"
@@ -607,9 +608,11 @@ class SimImu:
         self.host = "simulator"
         self.serial_no = 100426; self.firmware_no = "sim 1.0"
         self.imu_pose = [0.0, 0.0, 0.0]
-        self.imu_true_mount = _rot("x", 1.5)                     # straight, with a 1.5 degree roll error
-        self.imu_true_bias = (0.012, -0.008, 0.004)
-        self.imu_noise = 0.02
+        self.imu_true_mount = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]   # 0.8.90: perfect by default - no tilt, no bias, no noise, no
+        self.imu_true_bias = (0.0, 0.0, 0.0)                     # offset; set_errors injects them (the simulator window's IMU errors panel, the tests)
+        self.imu_noise = 0.0
+        self.err_tilt_deg = [0.0, 0.0, 0.0]                      # the injected mount tilt (roll, pitch, yaw of the case from where the model says)
+        self.err_offset_mm = [0.0, 0.0, 0.0]                     # the injected mount offset (robot frame): the IMU really sits here, the model does not know
         self.ref_frame = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         self.gyro_gain = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; self.gyro_bias = [0.0, 0.0, 0.0]
         self.writes = 0
@@ -619,18 +622,24 @@ class SimImu:
         self.ride_pos = [0.0, 0.0, 0.0]                          # where the chain puts it, mm in the robot frame (the Sensors page shows it)
 
     def _ride_pose(self):
-        """The IMU's orientation (tracker world <- IMU link) and its linear acceleration (tracker world, m/s2) from the robot's chain:
-        the hip rotary turns it, the bow pitches it, the mount's offsets swing it on their arcs. Identity and 0 with no chain."""
+        """The IMU's orientation (tracker world <- IMU case) and its linear acceleration (tracker world, m/s2) from the robot's chain:
+        the hip rotary turns it, the bow pitches it, the mount's offsets swing it on their arcs, and the case sits on the link turned
+        as the model's mount_rpy_deg says (0.8.85: the torso's VN-100 is on the back plate, taken as a half turn about X, so at rest it
+        reports roll 180 - the Monitor's arm mode takes the mount back out). None and 0 with no chain."""
         if self.state_fn is None:
             return None, [0.0, 0.0, 0.0]
         try:
             from . import kinematics as K
             model, positions = self.state_fn()
+            if any(self.err_offset_mm):                                              # the IMU really sits at the mount plus the injected offset
+                model = dict(model); model["imu"] = dict(model["imu"])
+                model["imu"]["mount_mm"] = [a + b for a, b in zip(model["imu"]["mount_mm"], self.err_offset_mm)]
             R_link, p_mm = K.imu_pose(model, K.joint_angles(model, positions))
         except Exception:
             return None, [0.0, 0.0, 0.0]
         self.ride_pos = list(p_mm)
-        Rk = _mul(_mul(K.C_ROBOT_TO_TRACK, R_link), K.C_TRACK_TO_ROBOT)
+        R_case = _mul(R_link, K.mount_matrix(model))                                 # robot <- case: the case sits on the link as the model's mount says (0.8.85)
+        Rk = _mul(K.C_ROBOT_TO_TRACK, R_case)                                        # tracker world <- case
         p = [v / 1000.0 for v in K.robot_to_track(p_mm)]
         now = time.monotonic(); acc = [0.0, 0.0, 0.0]
         if self._ride is not None:
@@ -644,6 +653,20 @@ class SimImu:
         else:
             self._ride = (now, p, [0.0, 0.0, 0.0])
         return Rk, acc
+
+    def set_errors(self, tilt_rpy_deg=(0.0, 0.0, 0.0), offset_mm=(0.0, 0.0, 0.0), gyro_bias=(0.0, 0.0, 0.0), noise=0.0):
+        """Inject errors the model does not know about (0.8.90): a mount tilt (roll, pitch, yaw, deg, about the case's own axes), a mount
+        offset (mm, robot frame, added to the model's mount), a gyro bias (rad/s per axis) and accelerometer noise (m/s2, 1 sigma; the
+        gyro gets 5 % of it). All zero: a perfect sensor on a perfect mount."""
+        r, p, y = (float(v) for v in tilt_rpy_deg)
+        self.imu_true_mount = _mul(_mul(_rot("z", y), _rot("y", p)), _rot("x", r))
+        self.err_tilt_deg = [r, p, y]
+        self.err_offset_mm = [float(v) for v in offset_mm]
+        self.imu_true_bias = tuple(float(v) for v in gyro_bias)
+        self.imu_noise = max(0.0, float(noise))
+
+    def errors(self) -> Dict:
+        return {"tilt_rpy_deg": list(self.err_tilt_deg), "offset_mm": list(self.err_offset_mm), "gyro_bias": list(self.imu_true_bias), "noise": self.imu_noise}
 
     def read(self) -> Dict:
         r, p, y = self.imu_pose
@@ -664,6 +687,8 @@ class SimImu:
         gy = apply(self.ref_frame, apply(self.gyro_gain, [raw[i] - self.gyro_bias[i] for i in range(3)]))
         out = {"kind": self.kind, "host": self.host, "ok": True, "accel": g_out, "gyro": gy, "quat": list(q), "rpy": quat_to_rpy(*q), "config": 1,
                "faults": [], "packets": (0, 0, 0), "no_data": False, "dropped": False}
+        if self.state_fn is not None:
+            out["true_pos_mm"] = list(self.ride_pos)                 # where the chain really put it (robot frame): the Monitor draws it beside the estimate
         self.last = out
         return out
 

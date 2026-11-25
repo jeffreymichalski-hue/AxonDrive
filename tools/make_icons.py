@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The Monitor's button icons (images/icon_*.png, 22 x 22, white glyphs on transparent, like the Move page's play / stop / save / clear):
-pause, record, zoom_in, zoom_out, newest, rescan, cfg, save_test, auto_zoom; and the Move page's find_home, go_home, find_home_all, go_home_all (a magnifier
+pause, record, zoom_in, zoom_out, newest, rescan, cfg, save_test, auto_zoom, the six orthogonal track views and home (view_front ... view_home, a cube with the face looked at filled); and the Move page's find_home, go_home, find_home_all, go_home_all (a magnifier
 over a house, a runner toward a house; two houses for all). Drawn with Pillow at 4x and shrunk. Run from the repository root."""
 import math
 import os
@@ -62,6 +62,35 @@ def draw(kind, size=22, S=4):
         d.rectangle([pt(4, 2), pt(18, 20)], outline=WHITE, width=lw)
         d.rectangle([pt(7.5, 1), pt(14.5, 4)], fill=WHITE)
         d.line([pt(7, 12), pt(10, 15.5), pt(15.5, 8)], fill=WHITE, width=int(2.4 * k), joint="curve")
+    elif kind.startswith("view_"):                          # a cube in oblique view with the face looked at filled; home: the cube with a dot
+        face = kind[5:]
+        # the cube: front square F (4..14 x 8..18), top T and right side R as parallelograms (offset 5 up-right); for back / left / bottom
+        # the cube is drawn from the other side (offset 5 down-left) so the face in question is the visible one
+        flip = face in ("back", "left", "bottom")
+        ox, oy = (-5, 5) if flip else (5, -5)
+        fx0, fy0, fx1, fy1 = (8, 3, 18, 13) if flip else (3, 8, 13, 18)
+        F = [pt(fx0, fy0), pt(fx1, fy0), pt(fx1, fy1), pt(fx0, fy1)]
+        Tp = [pt(fx0, fy0), pt(fx0 + ox, fy0 + oy), pt(fx1 + ox, fy0 + oy), pt(fx1, fy0)] if not flip else [pt(fx0, fy1), pt(fx0 + ox, fy1 + oy), pt(fx1 + ox, fy1 + oy), pt(fx1, fy1)]
+        Rp = [pt(fx1, fy0), pt(fx1 + ox, fy0 + oy), pt(fx1 + ox, fy1 + oy), pt(fx1, fy1)] if not flip else [pt(fx0, fy0), pt(fx0 + ox, fy0 + oy), pt(fx0 + ox, fy1 + oy), pt(fx0, fy1)]
+        fill = {"front": F, "back": F, "right": Rp, "left": Rp, "top": Tp, "bottom": Tp}.get(face)
+        lw2 = int(1.6 * k)
+        for poly in (Tp, Rp, F):
+            if poly is fill:
+                d.polygon(poly, fill=WHITE)
+            d.polygon(poly, outline=WHITE, width=lw2)
+        if face == "home":
+            d.ellipse([pt(6.5, 11.5), pt(9.5, 14.5)], fill=WHITE)
+    elif kind == "save_track":                              # a floppy with an arc across its label: the track to a file
+        d.rectangle([pt(3, 3), pt(19, 19)], outline=WHITE, width=lw)
+        d.rectangle([pt(7, 3), pt(15, 8)], fill=WHITE)
+        d.arc([pt(5, 9), pt(17, 21)], start=200, end=340, fill=WHITE, width=int(2 * k))
+        d.ellipse([pt(15, 10.5), pt(18, 13.5)], fill=WHITE)
+    elif kind == "align":                                   # a tilted square snapping onto an upright one: the mount measured
+        d.rectangle([pt(6, 6), pt(16, 16)], outline=WHITE, width=lw)
+        cx, cy, r = 11, 11, 7.8
+        pts = [pt(cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a))) for a in (20, 110, 200, 290)]
+        d.polygon(pts, outline=WHITE, width=int(1.4 * k))
+        d.polygon([pt(17, 2), pt(21, 5), pt(17, 8)], fill=WHITE)
     elif kind == "cfg":                                     # a gear
         for a in range(8):
             ang = math.radians(a * 45)
@@ -71,6 +100,7 @@ def draw(kind, size=22, S=4):
 
 
 if __name__ == "__main__":
-    for kind in ("pause", "record", "zoom_in", "zoom_out", "newest", "rescan", "cfg", "save_test", "auto_zoom", "find_home", "go_home", "find_home_all", "go_home_all"):
+    for kind in ("pause", "record", "zoom_in", "zoom_out", "newest", "rescan", "cfg", "save_test", "auto_zoom", "find_home", "go_home", "find_home_all", "go_home_all",
+                 "view_front", "view_back", "view_left", "view_right", "view_top", "view_bottom", "view_home", "save_track", "align"):
         p = os.path.join(HERE, "images", "icon_%s.png" % kind)
         draw(kind).save(p); print("wrote", p)

@@ -66,18 +66,21 @@ def chamfer_axis(stored):
     return ("+" if v[i] > 0 else "-") + "xyz"[i]
 
 
-def draw_box(c, cx, cy, size, R, axes=True, label=None, dim=False, chamfer="+y", wide=False):
+def draw_box(c, cx, cy, size, R, axes=True, label=None, dim=False, chamfer="+y", wide=False, Rbox=None, faces_named=False):
     """The IMU as a box, z thin, with one end chamfered to a nose; chamfer says where that end lies in the body frame ("+y", "+x",
     "-x", "-y"). Two shapes: the simulated VN100's (wide=False) is long along its chamfered axis with that end chamfered, as the
     VN-100 is along its +Y; a real IMU's (wide=True) is the block as it is held on the bench - long in X with the nose, the
     chamfered edge, at +X, and nearly as wide in Y. Rotated by R (world <- body), its visible faces shaded, the
-    +X +Y +Z arrows from its center. size: pixels per body unit."""
+    +X +Y +Z arrows from its center. size: pixels per body unit. Rbox (0.8.88): the block's own rotation when it differs from the
+    axes' - the Sensors page draws the block as the case is mounted (the ORIENTATION drop-downs) while the arrows stay the axes the
+    IMU reports; faces_named: TOP and BOTTOM written on those faces, so a mount turned over shows as turned over."""
     hl, hw, hz, ch = (1.0, 0.8, 0.28, 0.32) if wide else (0.95, 0.6, 0.28, 0.32)
+    Rb = Rbox if Rbox is not None else R
     base = [(-hl, -hw), (hl - ch, -hw), (hl, -hw + ch), (hl, hw - ch), (hl - ch, hw), (-hl, hw)]        # the nose at +u; counter-clockwise
     turn = {"+x": lambda u, v: (u, v), "-x": lambda u, v: (-u, -v), "+y": lambda u, v: (-v, u), "-y": lambda u, v: (v, -u)}[chamfer if chamfer in ("+x", "-x", "+y", "-y") else "+y"]
     outline = [turn(u, v) for u, v in base]                                                              # a quarter turn keeps the winding
     corners = [(x, y, z) for z in (-hz, hz) for x, y in outline]                                          # 0-5 top (-z, up), 6-11 bottom
-    pts = [_project(S.apply(R, v)) for v in corners]
+    pts = [_project(S.apply(Rb, v)) for v in corners]
     P = [(cx + x * size, cy + y * size, d) for x, y, d in pts]
     faces = [(tuple(range(6)), (0, 0, -1)), (tuple(range(6, 12)), (0, 0, 1))]
     for i in range(6):
@@ -86,13 +89,16 @@ def draw_box(c, cx, cy, size, R, axes=True, label=None, dim=False, chamfer="+y",
     base = (92, 112, 134) if not dim else (60, 70, 82)
     order = []
     for idx, n in faces:
-        nx, ny, nd = _project(S.apply(R, n))
+        nx, ny, nd = _project(S.apply(Rb, n))
         if nd > 0:
             order.append((sum(P[i][2] for i in idx) / len(idx), idx, nd, n))
     for _, idx, nd, n in sorted(order):
         f = 0.55 + 0.5 * nd
         col = _shade(base, f) if n != (0, 0, -1) else _shade((120, 150, 180), f)        # the top (-z) face a little lighter
         c.create_polygon(*[v for i in idx for v in P[i][:2]], fill=col, outline="#dde3ea" if not dim else "#8a94a0", width=1)
+        if faces_named and n in ((0, 0, -1), (0, 0, 1)):
+            fx = sum(P[i][0] for i in idx) / len(idx); fy = sum(P[i][1] for i in idx) / len(idx)
+            c.create_text(fx, fy, text="TOP" if n == (0, 0, -1) else "BOTTOM", fill="#14181c" if not dim else "#3a4248", font=("TkDefaultFont", 8, "bold"))
     if axes:
         for v, name in (((1, 0, 0), "X"), ((0, 1, 0), "Y"), ((0, 0, 1), "Z")):
             x, y, d = _project(S.apply(R, v)); L = size * 1.55
@@ -253,8 +259,13 @@ class SensorsPage(ttk.Frame):
             cb.bind("<<ComboboxSelected>>", lambda e: self._mount_chosen())
         self.lbl_mount = tk.Label(ori, text="No rotation", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")); self.lbl_mount.pack(anchor="w", pady=(2, 0))
         self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
-        tk.Label(ori, text="How the robot IMU is mounted on the robot; set it before calibrating.", bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 8)).pack(anchor="w")
+        tk.Label(ori, text="How the robot IMU is mounted on the robot: the block in the view turns with it (TOP and BOTTOM named). Save orientation puts it in the "
+                           "system configuration's robot model, which the Monitor's arm mode takes out; Write to IMU stores it in the sensor instead - one or the other, not both.",
+                 bg=T.PANEL2, fg=T.MUTED, justify="left", wraplength=300, font=("TkDefaultFont", 8)).pack(anchor="w")
+        self.lbl_model_mount = tk.Label(ori, text="in the robot model: level", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_model_mount.pack(anchor="w")
+        self._model_mount_key = None
         mb = tk.Frame(ori, bg=T.PANEL2); mb.pack(fill="x", pady=(4, 0))
+        ttk.Button(mb, text="Save orientation", style="Green.TButton", command=self._save_orientation).pack(side="left", padx=(0, 8))
         ttk.Button(mb, text="Write to IMU", command=lambda: self._run(self._do_mount, "Write to IMU")).pack(side="left")
         ttk.Button(mb, text="Read from IMU", command=lambda: self._run(self._do_read, "Read from IMU")).pack(side="left", padx=4)
         ttk.Button(mb, text="Verify", command=lambda: self._run(self._do_verify, "Verify")).pack(side="left")
@@ -382,6 +393,10 @@ class SensorsPage(ttk.Frame):
     # and is not guessed from the stored frame (after a zero or a fit the frame is no longer a plain quarter turn): 0.8.73
     def _mount_chosen(self):
         self._compile_mount(); self._remember_mount()
+        try:
+            self._draw_live((self.cur.last if self.cur is not None else None) or {})
+        except Exception:
+            pass
 
     def _remember_mount(self, imu=None):
         rk = self._rec_key(imu)
@@ -419,6 +434,54 @@ class SensorsPage(ttk.Frame):
         if kept is not None:
             r, p, y = kept
             self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
+
+    def _save_orientation(self):
+        """Save orientation (0.8.88): the drop-downs' roll, pitch, yaw go into the system configuration's robot model as the IMU's mount
+        (robot_model.imu.mount_rpy_deg, from level - the same angles Align mount measures), the per-IMU entry is kept as before, and the
+        configuration is written. If the same rotation is already stored in the sensor, the sensor reports level and the model gets
+        level instead, so it is not applied twice."""
+        from .kinematics import model_of
+        r, p, y = self._mount_angles()
+        cfg = getattr(self.app, "syscfg", None)
+        if cfg is None:
+            return
+        model = model_of(self.app)
+        stored = getattr(self, "_stored", None)
+        if stored is not None and tuple(int(v) % 360 for v in stored) == (r % 360, p % 360, y % 360) and (r or p or y):
+            model["imu"]["mount_rpy_deg"] = [0.0, 0.0, 0.0]
+            self.app.log("sensors: %s is stored in the IMU, which then reports level - the robot model's mount is saved as level (not applied twice)" % S.mount_label(r, p, y))
+        else:
+            model["imu"]["mount_rpy_deg"] = [float(r), float(p), float(y)]
+            self.app.log("sensors: orientation %s saved as the IMU's mount in the robot model" % S.mount_label(r, p, y))
+        cfg.robot_model = model
+        try:
+            self.app._set_cfg_dirty()
+        except Exception:
+            pass
+        self._show_model_mount()
+        self._save_syscfg()
+
+    def _show_model_mount(self):
+        """The line under the drop-downs says what the loaded configuration's robot model holds; when that changes (a configuration
+        loaded, Align mount) the drop-downs follow it (0.8.90) - exactly when the angles are multiples of 90 deg, else they show the
+        nearest and the line carries the exact values."""
+        try:
+            from .kinematics import model_of
+            rpy = [float(v) for v in model_of(self.app)["imu"].get("mount_rpy_deg", [0, 0, 0])]
+            key = (tuple(round(v, 2) for v in rpy), getattr(getattr(self.app, "syscfg", None), "path", ""))
+            txt = "level" if not any(abs(v) > 1e-9 for v in rpy) else "roll %g, pitch %g, yaw %g deg" % tuple(rpy)
+            self.lbl_model_mount.configure(text="in the robot model (%s): %s" % (os.path.basename(key[1]) if key[1] else "no configuration loaded", txt))
+            if key != self._model_mount_key:
+                self._model_mount_key = key
+                snapped = [int(round(v / 90.0)) * 90 % 360 for v in rpy]
+                if all(abs((v - sn + 180) % 360 - 180) < 0.5 for v, sn in zip(rpy, snapped)):
+                    for var, v in zip((self.v_roll, self.v_pitch, self.v_yaw), snapped):
+                        var.set(str(v))
+                    self._compile_mount()
+                    if self.cur is not None:
+                        self._draw_live(self.cur.last or {})
+        except Exception:
+            pass
 
     def _save_syscfg(self):
         """Save System Config on this page: the orientation (and the No magnet choice) of the IMU shown go into the configuration, then
@@ -568,6 +631,13 @@ class SensorsPage(ttk.Frame):
                 self.sim_imu = S.SimImu()
                 from . import kinematics as K
                 self.sim_imu.state_fn = lambda: (K.model_of(self.app), K.positions_from_app(self.app))   # it rides the torso: hip yaw, bow (0.8.81)
+                try:
+                    from . import motion as _motion
+                    e = _motion.load_settings().get("sim_imu_errors") or {}                           # the simulator window's IMU errors panel (0.8.90)
+                    if e:
+                        self.sim_imu.set_errors(e.get("tilt_rpy_deg", (0, 0, 0)), e.get("offset_mm", (0, 0, 0)), e.get("gyro_bias", (0, 0, 0)), e.get("noise", 0.0))
+                except Exception:
+                    pass
             sim_imus = [self.sim_imu]
         self.imus = sim_imus + S.find_imus(getattr(self.app, "motors", []) or []) + list(getattr(self, "serial_imus", []))
         self._syncing_tabs = True
@@ -719,6 +789,7 @@ class SensorsPage(ttk.Frame):
     # ------------------------------------------------------------------ the live tick
     def _tick(self):
         try:
+            self._show_model_mount()
             key = tuple(id(mo["master"]) for mo in (getattr(self.app, "motors", []) or [])) + tuple(id(x) for x in getattr(self, "serial_imus", []))
             if key != self._motors_key:                  # the selection changed (a select or a disconnect): rescan by itself
                 self._motors_key = key
@@ -754,9 +825,13 @@ class SensorsPage(ttk.Frame):
         rpy = r.get("rpy", (0, 0, 0))
         R = S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0)
         ch, wide = self._chamfer()
-        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, R, dim=not r.get("ok"), chamfer=ch, wide=wide)
+        mr, mp, my = self._mount_angles()
+        Rbox = S._mul(R, S.mount_rotation(mr, mp, my)) if (mr or mp or my) else None      # the block as the case is mounted (0.8.88)
+        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, R, dim=not r.get("ok"), chamfer=ch, wide=wide, Rbox=Rbox, faces_named=True)
         c.create_text(8, 6, anchor="nw", text=self._imu_name(self.cur) if self.cur else "IMU", fill="#adb5bd", font=("TkFixedFont", 9))
-        c.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down", fill="#6c7a89", font=("TkFixedFont", 8))
+        c.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down   (arrows: the axes reported; block: the case as the ORIENTATION mounts it)", fill="#6c7a89", font=("TkFixedFont", 8))
+        if Rbox is not None:
+            c.create_text(w - 8, 20, anchor="ne", text="orientation %s" % S.mount_label(mr, mp, my), fill="#adb5bd", font=("TkFixedFont", 8))
         if not r.get("ok"):
             c.create_text(w / 2, h - 10, text="no data", fill="#ff6b6b", font=("TkDefaultFont", 9))
 

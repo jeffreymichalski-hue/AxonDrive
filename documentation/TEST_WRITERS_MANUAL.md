@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.81.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.90.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -382,7 +382,7 @@ and criteria then have their recording. The object is what the Monitor's **Save 
 "monitor": {"source": "imu:serial:100426", "group": "G force", "signals": ["g_x", "g_y", "g_z", "g_vec"], "window_s": 10.0,
             "selections": {"imu:serial:100426": {"shown": ["g_x", "g_y", "g_z", "g_vec"], "hidden": ["att_pitch"]},
                            "motor:MR_003": {"shown": ["position_rad", "actuator__velocity__fxp_radps"], "hidden": []}},
-            "selection_list": false, "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true}
+            "selection_list": false, "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true, "track_rezero": false}
 ```
 
 A `monitor` **step** carries the same object in `params.selection` and applies it when it runs (`tD_TORSO_001` uses three: the linear motor for the bow steps, the rotary for the hip steps, All motors at the end). `source` is the tab in front: `motor:<motor id>` (the id in the system configuration, `MR_003`, `ML_001` ...), `all` (every motor
@@ -390,7 +390,9 @@ overlaid) or `imu:<key>` (`serial:<serial number>` for a VN-100 and the simulate
 `group` is the group button (`""` for All); `selections` is every source's selection - `shown` is plotted, `hidden` is kept in the
 Monitor's selection list but off the chart - with the history keys as names (a motor's PDO field names, an IMU's channel names:
 `att_pitch`, `rate_x`, `g_vec`, `pos_x` ...); `signals` repeats the shown list of `source` (a file with `signals` and no `selections`,
-from 0.8.79, still applies). The last four are an IMU's. A source that is not connected when the test starts is shown when it appears.
+from 0.8.79, still applies). The last five are an IMU's: the track mode, the arm mode's lever in the robot frame (mm; the IMU's mount by
+default), Keep previous tracks, the 3-D track box and Re-zero at home (0.8.84: off, the track is drawn where the IMU is, the origin at
+the hip axis). A source that is not connected when the test starts is shown when it appears.
 
 ### 4.3 Test types
 
@@ -595,7 +597,7 @@ the next free id, and any referenced move file found beside the imported file is
 
 ## Session Recording and Analysis
 
-From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `reports/<test stem>_monitor_<motor>.csv` beside the report (one column per telemetry and command field, relative time), and analyzed when the test ends into `<test stem>_analysis.json`: per signal min, max, mean, RMS, standard deviation and peak to peak, and the tracking error (max, RMS, mean) of position, velocity and effort against their commands. The Status Log prints one line per motor. The same files, the analysis and a 50 Hz copy of the recordings are sent to AxonFleet with the result. `src/analysis.py` recomputes the analysis from a recording: `python -c "from src.analysis import analyze_file; print(analyze_file('reports/x_monitor_ML_001.csv', 'linear'))"`.
+From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `reports/<test stem>_monitor_<motor>.csv` beside the report (one column per telemetry and command field, relative time; from 0.8.86 the last two columns, `t_mono_s` and `t_epoch_s`, are the host's monotonic clock and Unix seconds, the same two the IMU log `imu_data/<stem>.csv` and the Monitor's Save track carry, so the recordings of one run line up to the sample), and analyzed when the test ends into `<test stem>_analysis.json`: per signal min, max, mean, RMS, standard deviation and peak to peak, and the tracking error (max, RMS, mean) of position, velocity and effort against their commands. The Status Log prints one line per motor. The same files, the analysis and a 50 Hz copy of the recordings are sent to AxonFleet with the result. `src/analysis.py` recomputes the analysis from a recording: `python -c "from src.analysis import analyze_file; print(analyze_file('reports/x_monitor_ML_001.csv', 'linear'))"`.
 
 
 ## Test Version

@@ -160,7 +160,8 @@ def test_history_window_span_rate_and_csv():
     tr.save_history_csv(path, units=u); t, cols = AN.read_csv(path)
     assert "att_pitch [rad]" in cols and "pos_x [in]" in cols and abs(cols["att_pitch [rad]"][-1] - math.pi / 2) < 1e-4
     assert IT.GROUPS.index(IT.RATE) < IT.GROUPS.index(IT.AACC) < IT.GROUPS.index(IT.ACC)                 # angular velocity above angular acceleration, above the acceleration as read
-    assert [d["name"] for d in IT.catalog()[IT.RATE]] == ["rate_x", "rate_y", "rate_z"] and [d["name"] for d in IT.catalog()[IT.AACC]] == ["aacc_x", "aacc_y", "aacc_z"]
+    assert [d["name"] for d in IT.catalog()[IT.RATE]] == ["rate_x", "rate_y", "rate_z", "drate_pitch", "drate_roll", "drate_yaw"]      # 0.8.87: the attitude's rates too
+    assert [d["name"] for d in IT.catalog()[IT.AACC]] == ["aacc_x", "aacc_y", "aacc_z", "dacc_pitch", "dacc_roll", "dacc_yaw"]
     cat = IT.catalog(); assert list(cat) == IT.GROUPS and sum(len(v) for v in cat.values()) == len(IT.NAMES)
     assert IT.preset("Track") == ["pos_x", "pos_y", "pos_z"] and IT.preset("nothing") == []
 
@@ -206,3 +207,16 @@ def test_the_arm_mode_tracks_the_lever_turned_by_the_attitude():
     tr.reset(t); imu.rpy = (0.0, 10.0, 0.0); imu.accel = [-x for x in gb]; v, t = _run(tr, imu, t, t + 0.3)
     assert max(abs(v[k]) for k in ("pos_x", "pos_y", "pos_z")) < 1e-9                               # a Reset makes the attitude now the origin
     tr.set_mode("shaker"); assert tr.pos == [0.0, 0.0, 0.0] and tr.mode == "shaker"
+
+
+def test_the_attitude_rates_follow_a_turn():
+    """A yaw ramp of 20 deg/s shows as drate_yaw 20 (and dacc_yaw 0 once it is steady); the wrap at 180 does not spike it (0.8.87)."""
+    imu = type("I", (), {"kind": "sim", "read": lambda self: {"ok": True, "rpy": (0.0, 0.0, 0.0), "accel": (0.0, 0.0, 9.80665), "gyro": (0.0, 0.0, 0.0)}})()
+    tr = IT.ImuTrack(imu)
+    yaw = 170.0
+    for i in range(60):
+        t = i * 0.01; yaw = 170.0 + 20.0 * t                                              # crosses 180 at t = 0.5
+        y = (yaw + 180.0) % 360.0 - 180.0                                           # the sensor wraps at 180
+        tr.feed(t, {"ok": True, "rpy": (0.0, 0.0, y), "accel": (0.0, 0.0, 9.80665), "gyro": (0.0, 0.0, 0.0), "seq": i})
+    last = tr.hist.last(["drate_yaw", "dacc_yaw", "drate_pitch", "att_yaw"])
+    assert abs(last["drate_yaw"] - 20.0) < 0.5 and abs(last["dacc_yaw"]) < 5.0 and abs(last["drate_pitch"]) < 1e-9 and last["att_yaw"] < 0

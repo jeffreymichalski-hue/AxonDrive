@@ -11,18 +11,19 @@ from src import kinematics as K, sensors as S    # noqa: E402
 
 def test_the_default_chain_is_the_torso():
     m = K.load(None)
-    assert [j["id"] for j in m["joints"]] == ["hip_yaw", "bow"] and m["imu"]["mount_mm"] == [0.0, 1200.0, 100.0] and m["joints"][1]["origin_mm"] == [0.0, 50.0, 0.0]
+    assert [j["id"] for j in m["joints"]] == ["hip_yaw", "bow"] and m["imu"]["mount_mm"] == [0.0, 1200.0, -150.0] and m["joints"][1]["origin_mm"] == [0.0, 50.0, 0.0]
     R, p = K.imu_pose(m, K.joint_angles(m, {"MR_003": 0.0, "ML_001": 0.0, "ML_002": 0.0}))
-    assert p == [0.0, 1200.0, 100.0] and R == K.IDENTITY
-    R, p = K.imu_pose(m, K.joint_angles(m, {"MR_003": math.radians(90)}))                     # the hip turns the 100 mm offset onto +X
-    assert all(abs(a - b) < 1e-9 for a, b in zip(p, [100.0, 1200.0, 0.0]))
+    assert p == [0.0, 1200.0, -150.0] and R == K.IDENTITY
+    R, p = K.imu_pose(m, K.joint_angles(m, {"MR_003": math.radians(90)}))                     # the hip turns the 150 mm offset (forward) onto -X
+    assert all(abs(a - b) < 1e-9 for a, b in zip(p, [-150.0, 1200.0, 0.0]))
     ang = K.joint_angles(m, {"ML_001": 0.03, "ML_002": 0.03})                                   # 30 mm of travel over a 150 mm arm: 0.2 rad of bow
     assert abs(ang["bow"] - 0.2) < 1e-12 and ang["hip_yaw"] == 0.0
     R, p = K.imu_pose(m, ang)
-    assert p[0] == 0.0 and p[1] < 1200.0 and p[2] > 100.0                                        # forward and down: bending at the belly
-    assert abs(math.hypot(p[1] - 50.0, p[2]) - math.hypot(1150.0, 100.0)) < 1e-9                 # on its arc about the pivot
-    # the frames: robot (X right, Y up, Z out) <-> tracker (x forward, y right, z down)
-    assert K.robot_to_track([1, 0, 0]) == [0.0, 1.0, 0.0] and K.robot_to_track([0, 1, 0]) == [0.0, 0.0, -1.0] and K.robot_to_track([0, 0, 1]) == [1.0, 0.0, 0.0]
+    assert p[0] == 0.0 and p[1] < 1200.0 and p[2] < -150.0                                        # forward (-Z) and down: bending at the belly
+    assert abs(math.hypot(p[1] - 50.0, p[2]) - math.hypot(1150.0, 150.0)) < 1e-9                 # on its arc about the pivot
+    # the frames: robot (X right, Y up, Z out of the back) <-> tracker (x forward, y right, z down): a proper rotation
+    assert K.robot_to_track([1, 0, 0]) == [0.0, 1.0, 0.0] and K.robot_to_track([0, 1, 0]) == [0.0, 0.0, -1.0] and K.robot_to_track([0, 0, 1]) == [-1.0, 0.0, 0.0]
+    c = K.C_ROBOT_TO_TRACK; det = sum(c[0][i] * (c[1][(i + 1) % 3] * c[2][(i + 2) % 3] - c[1][(i + 2) % 3] * c[2][(i + 1) % 3]) for i in range(3)); assert abs(det - 1.0) < 1e-12
     assert K.track_to_robot(K.robot_to_track([3, 4, 5])) == [3.0, 4.0, 5.0]
     # a configuration's own model, filled from the default
     m2 = K.load({"joints": [{"id": "hip_yaw", "motor": "MR_003", "axis": [0, 1, 0]}], "imu": {"mount_mm": [0, 800, 0]}})
@@ -34,13 +35,156 @@ def test_the_simulated_vn100_rides_the_chain():
     imu = S.SimImu()
     state = {"MR_003": 0.0, "ML_001": 0.0, "ML_002": 0.0}
     imu.state_fn = lambda: (K.load(None), state)
-    r0 = imu.read(); assert abs(r0["rpy"][2]) < 0.5 and abs(r0["accel"][2] - S.G) < 0.3                  # at rest: level, 1 g on z (gravity, +)
-    assert imu.ride_pos == [0.0, 1200.0, 100.0]
+    r0 = imu.read()
+    R0 = S.rpy_to_matrix(*r0["rpy"]); M = K.mount_matrix(K.load(None))
+    want = K._mul(K.C_ROBOT_TO_TRACK, M)                                                               # at rest: tracker <- case, as the mount puts it
+    assert math.degrees(K.axis_angle(K._mul(R0, K._transpose(want)))[1]) < 2.0 and abs(r0["accel"][2] - S.G) < 0.3     # level: 1 g on the case's z
+    assert imu.ride_pos == [0.0, 1200.0, -150.0]
     state["MR_003"] = math.radians(30); time.sleep(0.02); r1 = imu.read()
-    assert abs(abs(r1["rpy"][2]) - 30.0) < 1.5                                                         # the hip turned it 30 deg about the vertical
+    R1 = S.rpy_to_matrix(*r1["rpy"]); ax, ang = K.axis_angle(K._mul(R1, K._transpose(R0)))
+    assert abs(math.degrees(ang) - 30.0) < 1.5 and abs(abs(ax[2]) - 1.0) < 0.02                      # the hip turned it 30 deg about the vertical (tracker z)
     state["MR_003"] = 0.0; state["ML_001"] = state["ML_002"] = 0.03; time.sleep(0.02); r2 = imu.read()
-    assert abs(abs(r2["rpy"][1]) - math.degrees(0.2)) < 1.5 and abs(r2["rpy"][2]) < 1.5               # the bow pitched it 11.5 deg
-    assert imu.ride_pos[2] > 100.0 and imu.ride_pos[1] < 1200.0
+    R2 = S.rpy_to_matrix(*r2["rpy"]); ax, ang = K.axis_angle(K._mul(R2, K._transpose(R0)))
+    assert abs(math.degrees(ang) - math.degrees(0.2)) < 1.5 and abs(abs(ax[1]) - 1.0) < 0.02         # the bow pitched it 11.5 deg about the tracker's y (the robot's X)
+    assert imu.ride_pos[2] < -150.0 and imu.ride_pos[1] < 1200.0
+    assert r2["true_pos_mm"] == imu.ride_pos                                                           # the chain's position rides along for the Monitor
+    from src import imu_track as IT
+    tr = IT.ImuTrack(imu); tr.feed(1.0, r0); tr.feed(1.01, r2)
+    assert len(tr.truth) == 2 and len(tr.truth_since(1.005)) == 1 and abs(tr.truth[0][1][2] + 1.2) < 1e-9        # tracker frame: 1200 mm up is z = -1.2 m
     # a move produces a linear acceleration the accelerometer feels (the third read of a changing position)
     time.sleep(0.02); imu.read(); state["ML_001"] = state["ML_002"] = 0.0; time.sleep(0.02); imu.read(); time.sleep(0.02); r3 = imu.read()
     assert r3["ok"] and len(r3["accel"]) == 3
+
+
+def test_the_arm_mode_is_anchored_to_the_home_position():
+    """Reset pressed with the hip at 30 deg: the track is still drawn from the home position (the chain says where the joints were), so
+    home is the origin and the position at 30 deg is the mount's real displacement (0.8.83) - and the case's mount is taken out, so the
+    IMU on the back plate, a half turn about X, tracks in the robot frame (0.8.85)."""
+    from src import imu_track as IT
+    imu = S.SimImu(); imu.imu_noise = 0.0; imu.imu_true_mount = K.IDENTITY                             # (a tilt the model does not know is what Align measures)
+    state = {"MR_003": math.radians(30), "ML_001": 0.0, "ML_002": 0.0}
+    model = K.load(None)
+    assert model["imu"]["mount_rpy_deg"] == [0.0, 0.0, 0.0] and K.mount_matrix(model) == K.M_LEVEL      # level: reads zero at home
+    imu.state_fn = lambda: (model, state)
+    tr = IT.ImuTrack(imu); tr.set_mode("arm"); tr.set_lever([v / 1000.0 for v in K.robot_to_track(model["imu"]["mount_mm"])]); tr.set_mount(K.mount_matrix(model))
+    tr.chain_fn = lambda: _chain_of(model, state)
+    assert K.chain_attitude(type("A", (), {"motors": [], "syscfg": None})()) is None                 # no motors: no anchor, Reset is the origin
+    tr.reset(0.0); r = imu.read(); assert all(abs(v) < 3.0 for v in r["rpy"][:2])                      # level at home: no roll, no pitch
+    tr.feed(1.0, r)
+    p30 = [1000.0 * v for v in K.track_to_robot(tr.pos)]
+    _, want = K.imu_pose(model, K.joint_angles(model, state)); want = [a - b for a, b in zip(want, model["imu"]["mount_mm"])]
+    assert all(abs(a - b) < 12.0 for a, b in zip(p30, want)), (p30, want)                      # about (+75, 0, -20) mm: the arc of the 150 mm offset
+    assert tr.mount_err_deg is not None and tr.mount_err_deg < 5.0                              # the mount check: gravity agrees with the model
+    state["MR_003"] = 0.0; time.sleep(0.02); r = imu.read(); tr.feed(1.1, r)
+    p0 = [1000.0 * v for v in K.track_to_robot(tr.pos)]
+    assert all(abs(v) < 12.0 for v in p0), p0                                                   # back at home: the origin
+    state["ML_001"] = state["ML_002"] = 0.03; time.sleep(0.02); r = imu.read(); tr.feed(1.2, r)   # a bow: forward and a little down, in Y and Z only
+    pb = [1000.0 * v for v in K.track_to_robot(tr.pos)]
+    _, want = K.imu_pose(model, K.joint_angles(model, state)); want = [a - b for a, b in zip(want, model["imu"]["mount_mm"])]
+    assert all(abs(a - b) < 12.0 for a, b in zip(pb, want)) and pb[2] < -150 and pb[1] < -30, (pb, want)      # 220 mm forward and 50 mm down: ahead of the pivot, the IMU dips as it goes
+    # the wrong mount in the model: the check says so (the IMU's gravity does not agree)
+    tr2 = IT.ImuTrack(imu); tr2.set_mode("arm"); tr2.set_lever(tr.lever); tr2.chain_fn = tr.chain_fn; tr2.set_mount(K.mount_matrix(K.load({"imu": {"mount_rpy_deg": [90, 0, 0]}})))
+    tr2.reset(0.0); tr2.feed(1.0, r); assert abs(tr2.mount_err_deg - 90.0) < 3.0
+    # without a chain the Reset position is the origin, as before
+    tr3 = IT.ImuTrack(imu); tr3.set_mode("arm"); tr3.set_lever(tr.lever); tr3.reset(0.0); tr3.feed(1.0, r)
+    assert all(abs(v) < 1e-9 for v in tr3.pos)
+
+
+def test_align_finds_the_mount_from_the_motion():
+    """A Find Home All turns the hip and the bow; the (chain, IMU) pairs over it give the mount - whatever it is, and whatever the
+    IMU's heading reference (0.8.85)."""
+    from src import imu_track as IT
+    for truth_rpy in ([90.0, 0.0, 90.0], [90.0, 0.0, 0.0], [0.0, 0.0, 0.0], [170.0, 10.0, -30.0], [1.5, 0.0, 0.0]):   # the first: the back-plate guess
+        imu = S.SimImu(); imu.imu_noise = 0.0; imu.imu_true_mount = K.IDENTITY
+        model = K.load({"imu": {"mount_rpy_deg": truth_rpy}})
+        state = {"MR_003": 0.0, "ML_001": 0.0, "ML_002": 0.0}
+        imu.state_fn = lambda: (model, state)
+        tr = IT.ImuTrack(imu); tr.chain_fn = lambda: _chain_of(model, state); tr.set_mount(K.M_LEVEL)    # the tracker does not know the mount
+        t = 0.0
+        def go(**kw):
+            nonlocal t
+            for k, v in kw.items():
+                state[k] = v
+            t += 0.2; time.sleep(0.005); tr.feed(t, imu.read())
+        go(); go(MR_003=math.radians(15)); go(MR_003=math.radians(30)); go(MR_003=0.0)
+        go(ML_001=0.03, ML_002=0.03); go(ML_001=-0.03, ML_002=-0.03); go(ML_001=0.0, ML_002=0.0)
+        res = tr.align()
+        assert res is not None, truth_rpy
+        err = math.degrees(K.axis_angle(K._mul(res["mount"], K._transpose(K.mount_matrix(model))))[1])
+        assert err < 1.0 and res["residual_deg"] < 1.0 and min(res["turns"]) > 10, (truth_rpy, res)
+        assert all(abs(a - b) < 1e-6 for row_a, row_b in zip(tr.mount, res["mount"]) for a, b in zip(row_a, row_b))   # the tracker took it
+    # the hip alone is not enough: one axis
+    imu = S.SimImu(); imu.imu_noise = 0.0; model = K.load(None); state = {"MR_003": 0.0, "ML_001": 0.0, "ML_002": 0.0}; imu.state_fn = lambda: (model, state)
+    tr = IT.ImuTrack(imu); tr.chain_fn = lambda: _chain_of(model, state)
+    tr.feed(0.0, imu.read()); state["MR_003"] = 0.5; time.sleep(0.005); tr.feed(0.5, imu.read())
+    assert tr.align() is None
+
+
+def test_the_mount_matrix_and_rpy():
+    for rpy in ([0, 0, 0], [180, 0, 0], [30, -20, 50], [-90, 0, 0], [10, 80, -170]):
+        back = K.matrix_to_rpy(K.rpy_to_matrix(*rpy))
+        assert all(abs(a - b) < 1e-6 for a, b in zip(back, rpy)), (rpy, back)
+    ax, ang = K.axis_angle(K.rpy_to_matrix(0, 0, 90)); assert abs(math.degrees(ang) - 90) < 1e-9 and all(abs(a - b) < 1e-9 for a, b in zip(ax, [0, 0, 1]))
+    ax, ang = K.axis_angle(K.rpy_to_matrix(180, 0, 0)); assert abs(math.degrees(ang) - 180) < 1e-6 and abs(abs(ax[0]) - 1) < 1e-6
+    assert all(abs(a - b) < 1e-9 for a, b in zip(K.mount_rpy(K.mount_matrix(K.load({"imu": {"mount_rpy_deg": [90, 0, 90]}}))), [90, 0, 90]))
+    C = K.triad([1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0])                       # a frame whose x is the other's z and y its x
+    assert all(abs(a - b) < 1e-9 for a, b in zip(K._apply(C, [1, 0, 0]), [0, 0, 1])) and all(abs(a - b) < 1e-9 for a, b in zip(K._apply(C, [0, 1, 0]), [1, 0, 0]))
+
+
+def _chain_of(model, state):
+    R, _ = K.imu_pose(model, K.joint_angles(model, state))
+    return R
+
+
+def test_the_track_view_turns():
+    from src.kinematics import view_project as _project, VIEWS, VIEW_DEFAULT
+    X, Y, Z = (K.robot_to_track(v) for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+    x, y, d = _project(Z, VIEWS["back"]); assert abs(x) < 1e-9 and abs(y) < 1e-9 and d > 0           # from behind +Z (the back) comes toward you
+    x, y, d = _project(X, VIEWS["back"]); assert x > 0.99 and abs(y) < 1e-9                         # X right
+    x, y, d = _project(Y, VIEWS["back"]); assert y < -0.99                                            # Y up the screen (screen y down)
+    x, y, d = _project(Z, VIEWS["front"]); assert d < 0 and abs(x) < 1e-9                            # facing the robot +Z goes away
+    x, y, d = _project(X, VIEWS["front"]); assert x < -0.99                                           # and its right is on your left
+    x, y, d = _project(Z, VIEWS["right"]); assert x < -0.99                                           # from the robot's right its back points left
+    x, y, d = _project(Z, VIEWS["top"]); assert y > 0.99                                              # from above the front is down the screen
+    x, y, d = _project(Z, VIEWS["bottom"]); assert y < -0.99
+    x, y, d = _project(Z, VIEW_DEFAULT); assert x < 0 and y > 0 and d > 0                            # the home view: +Z slants down-left, toward you
+    # the screen's directions in the robot frame (the pan): front view, right is +X and down is -Y
+    rx, ry, rd = K.view_rows(VIEWS["back"]); assert rx == [1.0, 0.0, 0.0] and ry[1] == -1.0 and rd[2] == 1.0
+    for v in (VIEW_DEFAULT, (45.0, -30.0)):
+        rx, ry, rd = K.view_rows(v)
+        assert abs(sum(a * b for a, b in zip(rx, ry))) < 1e-12 and abs(sum(a * b for a, b in zip(rx, rd))) < 1e-12   # orthogonal
+        p = [0.3, -0.2, 0.7]; sx, sy, sd = K.project_robot(p, v)
+        assert abs(sx - sum(a * b for a, b in zip(rx, p))) < 1e-12 and abs(sy - sum(a * b for a, b in zip(ry, p))) < 1e-12
+
+
+def test_track_files(tmp_path):
+    from src import trackfile as TF
+    rows = [(10.0 + i * 0.01, 0.0, 0.0, -1.2 + 0.001 * i, 1.0, 2.0, 3.0, 0.0, 0.0, 0.1) for i in range(5)]   # tracker frame: z down, so 1.2 m up, sinking 1 mm a sample at 100 mm/s
+    truth = [(10.0 + i * 0.01 + 0.002, (0.0, 0.0, -1.2 + 0.001 * i)) for i in range(5)]
+    origin = (0.0, 0.0, 0.0)
+    for fmt in TF.FORMATS:
+        path = str(tmp_path / ("t." + TF.FORMATS[fmt]["ext"]))
+        n = TF.save(path, fmt, rows, truth, origin, {"system": "arm_rcm", "imu": "sim", "mode": "arm", "lever_mm": [0, 1200, -100], "origin": "hip axis"})
+        assert n == 5
+        txt = open(path).read()
+        assert "arm_rcm" in txt
+        if fmt == "csv":
+            lines = [l for l in txt.splitlines() if not l.startswith("#")]
+            assert lines[0] == "t_s,t_mono_s,t_epoch_s,x_mm,y_mm,z_mm,vx_mmps,vy_mmps,vz_mmps,roll_deg,pitch_deg,yaw_deg,true_x_mm,true_y_mm,true_z_mm"
+            f = lines[1].split(","); assert f[0] == "0.0000" and f[1] == "10.0000" and float(f[2]) > 1.7e9 and abs(float(f[4]) - 1200.0) < 1e-6 and abs(float(f[13]) - 1200.0) < 1e-6 and f[9] == "1.000"
+            assert abs(float(f[7]) + 100.0) < 1e-6                                                         # 100 mm/s down the tracker's z = -100 mm/s in Y
+            f = lines[-1].split(","); assert abs(float(f[4]) - 1196.0) < 1e-6 and f[0] == "0.0400"         # z up 4 mm in the tracker frame = Y down 4 mm, 40 ms later
+            assert any("time:" in l for l in txt.splitlines() if l.startswith("#"))
+        elif fmt == "tum":
+            lines = [l for l in txt.splitlines() if not l.startswith("#")]
+            f = lines[0].split(); assert len(f) == 8 and float(f[0]) > 1.7e9 and abs(float(f[2]) - 1.2) < 1e-9 and abs(float(f[7]) - 0.9993) < 0.002   # Unix s; m; qw of a small attitude
+            assert (tmp_path / "t_truth.txt").exists()
+        elif fmt == "ply":
+            assert txt.startswith("ply\nformat ascii 1.0") and "element vertex 10" in txt and "property uchar kind" in txt and "property double t_epoch" in txt
+            assert txt.rstrip().splitlines()[-1].endswith(" 1") and txt.rstrip().splitlines()[-6].endswith(" 0")
+        else:
+            assert "FIELDS x y z t t_epoch kind" in txt and "POINTS 10" in txt and "DATA ascii" in txt
+    # the origin shifts the track to where the IMU is
+    path = str(tmp_path / "o.csv")
+    TF.save(path, "csv", rows, [], (0.0, 0.0, 1.2), {})
+    f = [l for l in open(path).read().splitlines() if not l.startswith("#")][1].split(","); assert abs(float(f[4])) < 1e-6

@@ -1,15 +1,17 @@
 """The robot's kinematic chain (0.8.81): where the IMU is and how it moves when the motors do. Standard library only.
 
-A small tree in the robot frame - the origin at the hip rotary's center of rotation, X to the right, Y up, Z out of the torso (the
-way the torso faces; right-handed). Each joint has an origin and an axis in that frame and is driven by a motor: a revolute joint
+A small tree in the robot frame - the origin at the hip rotary's center of rotation, X to the torso's right, Y up and, by the
+right-hand rule (Z = X x Y), Z out of the BACK of the torso: the cameras face -Z, the back plate with the IMU and the lidar is +Z
+(0.8.85: the frame used to be described with Z out of the front, which with X right and Y up is left-handed; the mapping to the
+tracker's frame was a reflection, and a hip turn came out mirrored). Each joint has an origin and an axis in that frame and is driven by a motor: a revolute joint
 by the motor's angle (rad, from the center found by Find Home), a bow joint by a linear pair through a pushrod - angle = travel /
 arm (the actuator's moment arm about the pivot). The IMU is a point on the last link. The model lives in the system configuration
-("robot_model"); DEFAULT is the torso rig: the hip yaw at the origin, the bow pivot 50 mm up, the IMU at (0, 1200, +100) mm. The actuator's
+("robot_model"); DEFAULT is the torso rig: the hip yaw at the origin, the bow pivot 50 mm up, the IMU at (0, 1200, -150) mm: on the torso's back plate, which stands 150 mm forward of the hip axis (0.8.89). The actuator's
 arm (150 mm) is a placeholder until a URDF or the Joints page carries the measured value.
 
 The simulator's external VN-100 rides this chain (sensors.SimImu), and the Monitor shows the 3-D track and the arm-mode lever in this
 frame. The tracker (imu_track) works in its own world frame - x forward, y right, z down - and robot_to_track / track_to_robot
-convert: forward is the robot's +Z, right its +X, down its -Y."""
+convert: forward is the robot's -Z, right its +X, down its -Y."""
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -17,14 +19,21 @@ Vec = List[float]
 Mat = List[List[float]]
 
 DEFAULT = {
-    "frame": "origin at the hip rotary's center of rotation; X right, Y up, Z out of the torso",
+    "frame": "origin at the hip rotary's center of rotation; X right, Y up, Z out of the back (right-handed)",
     "joints": [
         {"id": "hip_yaw", "label": "Hip rotation", "motor": "MR_003", "type": "revolute", "origin_mm": [0.0, 0.0, 0.0], "axis": [0.0, 1.0, 0.0]},
-        {"id": "bow", "label": "Torso bow", "motors": ["ML_001", "ML_002"], "type": "pushrod", "origin_mm": [0.0, 50.0, 0.0], "axis": [1.0, 0.0, 0.0],
-         "arm_mm": 150.0, "note": "arm_mm is a placeholder: the actuator's moment arm about the pivot (travel / arm = bow angle)"},
+        {"id": "bow", "label": "Torso bow", "motors": ["ML_001", "ML_002"], "type": "pushrod", "origin_mm": [0.0, 50.0, 0.0], "axis": [-1.0, 0.0, 0.0],
+         "arm_mm": 150.0, "note": "arm_mm is a placeholder: the actuator's moment arm about the pivot (travel / arm = bow angle); the axis is -X so that "
+                                  "extending the pair bows the torso forward (toward -Z) - flip it if the rig bows the other way"},
     ],
-    "imu": {"mount_mm": [0.0, 1200.0, 100.0], "link": "bow"},
+    "imu": {"mount_mm": [0.0, 1200.0, -150.0], "link": "bow", "mount_rpy_deg": [0.0, 0.0, 0.0]},
 }
+# mount_rpy_deg (0.8.85): how the IMU's case sits on the link, as roll, pitch, yaw (degrees) from LEVEL - level being the case the way
+# an IMU is normally read, x forward (the robot's -Z), y right (+X), z down (-Y), which reports zero attitude at home. Roll is about the
+# case's own x, then pitch about its y, then yaw about its z. [0, 0, 0] is level: what the simulator and every test assume. The torso's
+# VN-100 sits on the back plate with its label toward the back: the printed X points to the robot's left, Y up, Z into the plate
+# (toward the front) - roll 270, pitch 0, yaw 270 from level (the Sensors page's ORIENTATION, Save orientation) - and the Monitor's
+# Align mount button measures the exact angles from a Find Home All (kinematics.align_mount); Save System Config keeps them. Until then the Monitor's status line says "mount MISMATCH" when the IMU's gravity disagrees with this model.
 
 
 def load(d: Optional[Dict]) -> Dict:
@@ -37,6 +46,7 @@ def load(d: Optional[Dict]) -> Dict:
             out["joints"] = [dict(j) for j in d["joints"] if isinstance(j, dict)]
         if isinstance(d.get("imu"), dict):
             out["imu"].update(d["imu"])
+    out["imu"].setdefault("mount_rpy_deg", [0.0, 0.0, 0.0])
     for j in out["joints"]:
         j.setdefault("type", "revolute"); j.setdefault("origin_mm", [0.0, 0.0, 0.0]); j.setdefault("axis", [0.0, 1.0, 0.0])
         if j["type"] == "pushrod":
@@ -68,9 +78,10 @@ def _transpose(m: Mat) -> Mat:
 
 
 IDENTITY = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-# robot (X right, Y up, Z out) -> tracker world (x forward, y right, z down): x = Z, y = X, z = -Y
-C_ROBOT_TO_TRACK = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
+# robot (X right, Y up, Z out of the back) -> tracker world (x forward, y right, z down): x = -Z, y = X, z = -Y (a proper rotation)
+C_ROBOT_TO_TRACK = [[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
 C_TRACK_TO_ROBOT = _transpose(C_ROBOT_TO_TRACK)
+M_LEVEL = C_TRACK_TO_ROBOT                 # robot <- a level case (x forward, y right, z down): the mount that reads zero attitude at home
 
 
 def robot_to_track(p: Sequence[float]) -> Vec:
@@ -134,6 +145,190 @@ def positions_from_app(app) -> Dict[str, float]:
             center = 0.0
         out[cfg.id] = pos - center
     return out
+
+
+def rpy_to_matrix(roll_deg: float, pitch_deg: float, yaw_deg: float) -> Mat:
+    """Rz(yaw) . Ry(pitch) . Rx(roll): a frame rolled about X, then pitched about Y, then yawed about Z (the robot's axes)."""
+    return _mul(_rot_axis([0, 0, 1], math.radians(yaw_deg)), _mul(_rot_axis([0, 1, 0], math.radians(pitch_deg)), _rot_axis([1, 0, 0], math.radians(roll_deg))))
+
+
+def matrix_to_rpy(m: Mat) -> Vec:
+    """The inverse of rpy_to_matrix, degrees (pitch in -90..90)."""
+    sp = -m[2][0]
+    sp = max(-1.0, min(1.0, sp))
+    pitch = math.asin(sp)
+    if abs(sp) < 0.999999:
+        roll = math.atan2(m[2][1], m[2][2]); yaw = math.atan2(m[1][0], m[0][0])
+    else:                                                                            # gimbal lock: put it all in roll
+        roll = math.atan2(-m[1][2], m[1][1]); yaw = 0.0
+    return [math.degrees(roll), math.degrees(pitch), math.degrees(yaw)]
+
+
+def mount_matrix(model: Dict) -> Mat:
+    """robot <- IMU case: the case's axes in the robot frame, from the model's mount_rpy_deg - roll, pitch, yaw of the case from level
+    (x forward, y right, z down), so [0, 0, 0] gives M_LEVEL."""
+    try:
+        r, p, y = (float(v) for v in model["imu"].get("mount_rpy_deg", [0, 0, 0]))
+    except Exception:
+        return M_LEVEL
+    return _mul(M_LEVEL, rpy_to_matrix(r, p, y))
+
+
+def mount_rpy(M: Mat) -> Vec:
+    """The inverse: the case's roll, pitch, yaw from level for a mount matrix (robot <- case)."""
+    return matrix_to_rpy(_mul(_transpose(M_LEVEL), M))
+
+
+def axis_angle(m: Mat) -> Tuple[Vec, float]:
+    """The unit axis and the angle (rad, 0..pi) of a rotation matrix; the axis is (0, 0, 0) for no rotation."""
+    c = max(-1.0, min(1.0, (m[0][0] + m[1][1] + m[2][2] - 1.0) / 2.0))
+    ang = math.acos(c)
+    if ang < 1e-9:
+        return [0.0, 0.0, 0.0], 0.0
+    if ang < math.pi - 1e-6:
+        v = [m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]]
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / n for x in v], ang
+    # a half turn: the axis from the symmetric part
+    v = [math.sqrt(max(0.0, (m[i][i] + 1.0) / 2.0)) for i in range(3)]
+    i = max(range(3), key=lambda k: v[k])
+    for k in range(3):
+        if k != i and v[k] > 0 and m[i][k] < 0:
+            v[k] = -v[k]
+    return v, ang
+
+
+def _unit(v: Sequence[float]) -> Vec:
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+def _cross(a: Sequence[float], b: Sequence[float]) -> Vec:
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def triad(a1: Sequence[float], a2: Sequence[float], b1: Sequence[float], b2: Sequence[float]) -> Mat:
+    """The rotation R with R a1 = b1 exactly and R a2 as close to b2 as the first allows (the TRIAD attitude solution): two
+    directions seen in two frames fix the rotation between them."""
+    def frame(u, v):
+        e1 = _unit(u); w = [x - _dot(v, e1) * y for x, y in zip(v, e1)]; e2 = _unit(w); e3 = _cross(e1, e2)
+        return [[e1[i], e2[i], e3[i]] for i in range(3)]                             # columns e1 e2 e3
+    A = frame(a1, a2); B = frame(b1, b2)
+    return _mul(B, _transpose(A))
+
+
+def align_mount(pairs: Sequence[Tuple[Mat, Mat]], min_deg: float = 5.0) -> Optional[Dict]:
+    """The IMU's mount on its link from motion: pairs of (Rc, R) taken over a motion that turned about two different axes (the hip and
+    the bow of a Find Home All), Rc the link's orientation from the chain (robot <- link) and R the IMU's reported attitude (its
+    world <- case). The model is R = C^T . Rc . M for an unknown world (C: robot <- IMU world, the heading reference and the zero) and
+    the unknown mount M (robot <- case, the case's axes on the link). Relative rotations drop M: Rc_i Rc_j^T = C (R_i R_j^T) C^T, so the
+    axis of each relative turn, seen in the robot frame (from the chain) and in the IMU's world (from the attitude), is one direction
+    pair; two turns about different axes give C by TRIAD, then M = Rc^T C R from any pair. Returns {"mount": M, "mount_rpy_deg",
+    "C", "turns": [deg, deg], "residual_deg"} or None when the motion did not turn about two different axes by at least min_deg."""
+    n = len(pairs)
+    if n < 2:
+        return None
+    # the first turn: the largest relative rotation among the pairs (the ends of the motion)
+    best = None
+    step = max(1, n // 40)
+    idx = list(range(0, n, step)) + ([n - 1] if (n - 1) % step else [])
+    for a in idx:
+        for b in idx:
+            if b <= a:
+                continue
+            rel = _mul(pairs[b][0], _transpose(pairs[a][0])); ax, ang = axis_angle(rel)
+            if best is None or ang > best[0]:
+                best = (ang, a, b, ax)
+    if best is None or math.degrees(best[0]) < min_deg:
+        return None
+    ang1, a1i, b1i, b1 = best
+    a1 = axis_angle(_mul(pairs[b1i][1], _transpose(pairs[a1i][1])))[0]
+    # the second turn: the one whose axis is farthest from the first (its component across b1, weighted by the angle)
+    best2 = None
+    for a in idx:
+        for b in idx:
+            if b <= a:
+                continue
+            rel = _mul(pairs[b][0], _transpose(pairs[a][0])); ax, ang = axis_angle(rel)
+            if math.degrees(ang) < min_deg:
+                continue
+            perp = math.sqrt(max(0.0, 1.0 - _dot(ax, b1) ** 2)) * ang
+            if best2 is None or perp > best2[0]:
+                best2 = (perp, a, b, ax, ang)
+    if best2 is None or math.sqrt(max(0.0, 1.0 - _dot(best2[3], b1) ** 2)) < 0.25:
+        return None                                                                  # the two turns are about (nearly) the same axis
+    _, a2i, b2i, b2, ang2 = best2
+    a2 = axis_angle(_mul(pairs[b2i][1], _transpose(pairs[a2i][1])))[0]
+    C = triad(a1, a2, b1, b2)                                                        # robot <- IMU world
+    # the mount from every pair, the median of the rpy as the answer, the spread as the residual
+    Ms = [_mul(_mul(_transpose(Rc), C), R) for Rc, R in pairs[::step]]
+    rpys = [mount_rpy(M) for M in Ms]
+    med = [sorted(r[i] for r in rpys)[len(rpys) // 2] for i in range(3)]
+    M = _mul(M_LEVEL, rpy_to_matrix(*med))
+    resid = max(math.degrees(axis_angle(_mul(Mi, _transpose(M)))[1]) for Mi in Ms)
+    return {"mount": M, "mount_rpy_deg": [round(v, 2) for v in med], "C": C, "turns": [round(math.degrees(ang1), 1), round(math.degrees(ang2), 1)],
+            "residual_deg": round(resid, 2)}
+
+
+# ------------------------------------------------------------------------------------------------- the Monitor's track view
+VIEW_DEFAULT = (-30.0, 20.0)
+VIEWS = {                                      # the six orthogonal views: (azimuth, elevation) - the camera on that axis, looking at the origin
+    "back": (0.0, 0.0),                        # from +Z, behind the robot: X right, Y up (the natural plot)
+    "front": (180.0, 0.0),                     # from -Z, facing the robot: X left, Y up
+    "right": (-90.0, 0.0),                     # from +X: Z left, Y up
+    "left": (90.0, 0.0),                       # from -X: Z right, Y up
+    "top": (0.0, 90.0),                        # from +Y: X right, Z down the screen
+    "bottom": (0.0, -90.0),                    # from -Y: X right, Z up the screen
+}
+
+
+def view_rows(view=None) -> Tuple[Vec, Vec, Vec]:
+    """The screen's right, down and toward-you directions as unit vectors in the robot frame for a view (azimuth, elevation, degrees):
+    screen x = row_x . p, screen y = row_y . p, depth = row_d . p for a robot-frame point p (0.8.85: the pan moves the view's center
+    along the first two)."""
+    az, el = view if view is not None else VIEW_DEFAULT
+    ca, sa = math.cos(math.radians(az)), math.sin(math.radians(az))
+    ce, se = math.cos(math.radians(el)), math.sin(math.radians(el))
+    return [ca, 0.0, sa], [-sa * se, -ce, ca * se], [-sa * ce, se, ca * ce]
+
+
+def project_robot(p: Sequence[float], view=None) -> Tuple[float, float, float]:
+    """A robot-frame point on the screen: (x right, y down, depth toward you), unit length = the point's length."""
+    rx, ry, rd = view_rows(view)
+    return _dot(rx, p), _dot(ry, p), _dot(rd, p)
+
+
+def view_project(p: Sequence[float], view=None) -> Tuple[float, float, float]:
+    """A point of the tracker's world frame (x forward, y right, z down) on the Monitor's track canvas, shown in the robot frame: X to
+    the right, Y up the screen, Z (out of the back of the torso) toward you. view: (azimuth, elevation) in degrees - the camera turned
+    about the robot's Y axis, then tilted (0.8.83: an orthographic view the right mouse button turns; the default looks from behind,
+    a little from the right and above, so all three axes show). Returns screen x, screen y (down the screen) and a depth (toward you)."""
+    return project_robot(track_to_robot(p), view)
+
+
+def chain_attitude(app) -> Optional[Mat]:
+    """The IMU link's orientation from the motors' positions now, robot <- link, in the robot frame. None when the application has no
+    motors. The Monitor's arm mode anchors its Reset to this (0.8.83), so a track is drawn from the home position whatever the joints
+    were doing when Reset was pressed, and the Align button pairs it with the IMU's attitude to measure the mount (0.8.85)."""
+    try:
+        positions = positions_from_app(app)
+        if not positions:
+            return None
+        model = model_of(app)
+        R, _ = imu_pose(model, joint_angles(model, positions))
+        return R
+    except Exception:
+        return None
+
+
+def chain_attitude_track(app) -> Optional[Mat]:
+    """chain_attitude in the tracker's world frame (x forward, y right, z down)."""
+    R = chain_attitude(app)
+    return None if R is None else _mul(_mul(C_ROBOT_TO_TRACK, R), C_TRACK_TO_ROBOT)
 
 
 def model_of(app) -> Dict:

@@ -346,7 +346,7 @@ class SessionRecorder:
                 keys = sorted(m.hist.keys())
                 last_t = m.hist_t[-1] if m.hist_t else None
             fh = open(path, "w", encoding="utf-8")
-            fh.write("t_s," + ",".join(keys) + "\n")
+            fh.write("t_s," + ",".join(keys) + ",t_mono_s,t_epoch_s\n")                   # 0.8.86: the clocks per row (analysis.CLOCK_COLS)
             self._state[lab] = {"m": m, "keys": keys, "last_t": last_t, "fh": fh, "t0": None, "rows": 0, "last_count": getattr(m, "hist_count", 0)}
             self.paths[lab] = path
         self._thread = threading.Thread(target=self._loop, daemon=True); self._thread.start()
@@ -379,8 +379,11 @@ class SessionRecorder:
                 st["t0"] = ts[0]
             n = len(ts)
             lines = []
+            from .analysis import epoch_of
+            off = epoch_of(0.0)
             for i in range(n):
-                lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"]))
+                lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"])
+                             + ",%.4f,%.4f" % (ts[i], ts[i] + off))
             st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
 
     def _loop(self):

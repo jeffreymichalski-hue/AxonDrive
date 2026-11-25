@@ -1274,7 +1274,7 @@ def test_sensors_page_lists_the_simulated_vn100():
             assert page._chamfer() == ("+y", False)                                                          # the simulated sensor's shape: long, the nose at +Y
             assert page._rec_key() == "serial:100426"
             page._tick(); assert "serial 100426" in page.lbl_status.opts["text"] and "status OK" in page.lbl_status.opts["text"]
-            sim = page.sim_imu
+            sim = page.sim_imu; sim.set_errors((1.5, 0.0, 0.0), (0.0, 0.0, 0.0), (0.012, -0.008, 0.004), 0.02)                                     # the classic errors the calibration finds (0.8.90: none by default)
             assert list(page.tiles) == ["pitch", "roll", "yaw"]                                                 # pitch before roll
             r = page.cur.read(); page._show(r)
             assert "streaming" in page.lbl_health.opts["text"] and page.tiles["roll"].opts["text"].endswith("\u00b0")     # the ROLL / PITCH / YAW tiles
@@ -1289,6 +1289,16 @@ def test_sensors_page_lists_the_simulated_vn100():
             page.v_roll.set("180"); page.v_yaw.set("90"); page._compile_mount()
             assert page.v_mount.get() == "ROTATION_ROLL_180_YAW_90" and page.lbl_mount.opts["text"].startswith("Roll 180\u00b0, Yaw 90\u00b0")
             # Write / Verify report in the action box, dark green; a failure red
+            # 0.8.88: the live view draws the block as the ORIENTATION mounts it, TOP / BOTTOM named; Save orientation puts the angles in the robot model
+            page._draw_live(sim.last or {}); assert any("TOP" in str(c) or "BOTTOM" in str(c) for c in page.box.calls), "the faces are named"
+            page._save_orientation(); from src.kinematics import model_of
+            assert model_of(app)["imu"]["mount_rpy_deg"] == [180.0, 0.0, 90.0] and "roll 180, pitch 0, yaw 90" in page.lbl_model_mount.opts["text"]
+            page.v_roll.set("0"); page.v_yaw.set("0"); page._save_orientation(); assert model_of(app)["imu"]["mount_rpy_deg"] == [0.0, 0.0, 0.0]   # back to level (the simulated IMU follows the model)
+            # 0.8.90: the drop-downs follow the loaded configuration's model
+            model_of(app)["imu"]["mount_rpy_deg"]; app.syscfg.robot_model = dict(model_of(app)); app.syscfg.robot_model["imu"]["mount_rpy_deg"] = [270.0, 0.0, 270.0]
+            page._show_model_mount(); assert page.v_roll.get() == "270" and page.v_yaw.get() == "270" and "roll 270, pitch 0, yaw 270" in page.lbl_model_mount.opts["text"]
+            app.syscfg.robot_model["imu"]["mount_rpy_deg"] = [0.0, 0.0, 0.0]; page._show_model_mount(); assert page.v_roll.get() == "0" and page.v_yaw.get() == "0"
+            page.v_roll.set("180"); page.v_yaw.set("90"); page._compile_mount()
             page.v_roll.set("0"); page._compile_mount(); page._run(page._do_mount, "Write to IMU")
             assert _drain(app, 3.0, lambda: page._stored == (0, 0, 90)); page._show(page.cur.read()); assert page.badges["accel"].opts["text"] == "Uncalibrated"
             assert page.lbl_action.opts["text"].startswith("\u2713 Write to IMU: Yaw 90\u00b0") and page.lbl_action.opts["bg"] == GSn.ACTION_OK      # the action box
@@ -1366,6 +1376,14 @@ def test_sensors_page_lists_the_simulated_vn100():
             # the simulator window draws the IMU under the motors (the same box), from the same simulated IMU
             app.sim_views = []; app.sim_win = None
             app._open_sim_window(); app._sim_sync_views()
+            # 0.8.90: the simulator window's IMU errors panel - zero by default, Apply injects and keeps them, Zero clears
+            assert set(app.v_sim_err) == {"tilt_rpy_deg", "offset_mm", "gyro_bias", "noise"} and "perfect" in app.lbl_sim_err.opts["text"]
+            app.v_sim_err["tilt_rpy_deg"][0].set("1.5"); app.v_sim_err["offset_mm"][2].set("20"); app._apply_sim_errors()
+            assert M.load_settings()["sim_imu_errors"]["tilt_rpy_deg"] == [1.5, 0.0, 0.0] and "injected" in app.lbl_sim_err.opts["text"]
+            imu = app._sim_imu()
+            if imu is not None:
+                assert imu.errors()["tilt_rpy_deg"] == [1.5, 0.0, 0.0] and imu.errors()["offset_mm"] == [0.0, 0.0, 20.0]
+            app._zero_sim_errors(); assert M.load_settings()["sim_imu_errors"]["offset_mm"] == [0.0, 0.0, 0.0] and "perfect" in app.lbl_sim_err.opts["text"]
             kinds = [("imu" if v.get("imu") is not None else "motor") for v in app.sim_views]
             assert kinds == ["motor", "imu"], kinds
             app._draw_sim_views()                                                                    # draws without error
@@ -1955,7 +1973,7 @@ def test_the_monitor_records_the_simulated_vn100():
             assert panel.chart.called("create_line") and panel.track3d.called("create_oval")                 # the strip chart and the 3-D track drew
             assert "recording, streaming" in panel.lbl_rec.opts["text"]
             last = panel.track.hist.last(["att_roll", "raw_roll", "cal_roll", "att_yaw"])
-            assert abs(last["att_roll"] - 1.5) < 0.3 and abs(last["raw_roll"] - 1.5) < 0.3                   # nothing stored: reported = raw
+            assert abs(last["att_roll"]) < 0.3 and abs(last["raw_roll"]) < 0.3                               # nothing stored: reported = raw; a perfect sensor (0.8.90)
             panel.set_group("Rates"); assert panel.checks["rate_x"].opts["text"] == "Angular velocity x [deg/s]"
             panel.set_group("Track"); assert panel.checks["pos_x"].opts["text"].endswith("[mm]")
             app.units = "rad"; app.units_linear = "in"; panel._tick()                                        # the Settings page's units: the captions, the bands and the CSV follow
@@ -1969,6 +1987,20 @@ def test_the_monitor_records_the_simulated_vn100():
             panel._toggle_plot(); assert panel.plot_running and panel.ibuttons["run"][1].opts["text"] == "Stop plot"
             n0 = panel.track.stats["g_vec"].n; panel._reset(); assert panel.track.stats["g_vec"].n == 0 and panel.track.pos == [0.0, 0.0, 0.0]
             assert _drain(app, 2.0, lambda: panel.track.stats["g_vec"].n > 5) and panel.track.stats["g_vec"].n < n0
+            # Save track (0.8.85): tracks/<date_time>_<system>_track.<ext>, the format from the Settings; no dialog
+            assert "t_save" in panel.ibuttons and "align" in panel.ibuttons
+            old_dd = G.AxonGui.__dict__["_data_dir"]; G.AxonGui._data_dir = staticmethod(lambda sub: (os.makedirs(os.path.join(tmp, sub), exist_ok=True) or os.path.join(tmp, sub)))
+            try:
+                panel._save_track()
+                files = os.listdir(os.path.join(tmp, "tracks")); assert len(files) == 1 and files[0].endswith("_track.csv") and "_track" in files[0], files
+                txt = open(os.path.join(tmp, "tracks", files[0])).read(); assert "t_s,t_mono_s,t_epoch_s,x_mm,y_mm,z_mm,vx_mmps" in txt and "# frame:" in txt and "# time:" in txt and any("track points" in l for l in _log_lines(app))
+                M.save_settings({"track_format": "ply"}); panel._save_track()
+                files = sorted(os.listdir(os.path.join(tmp, "tracks"))); assert len(files) == 2 and any(f.endswith("_track.ply") for f in files), files
+                M.save_settings({"track_format": "csv"})
+                # Align mount: no chain under this bench (no motors selected): nothing to align, and it says so
+                panel._align(); assert any("align: not enough motion" in l for l in _log_lines(app))
+            finally:
+                G.AxonGui._data_dir = old_dd
             # Save CSV: every channel, readable by the analysis module
             TK.filedialog.save_to = os.path.join(tmp, "imu.csv"); panel._save_csv()
             assert _drain(app, 3.0, lambda: os.path.exists(TK.filedialog.save_to) and any("IMU samples" in l for l in _log_lines(app)))
@@ -2301,12 +2333,34 @@ def test_the_monitor_selection_travels_with_the_system_configuration_and_a_test(
             panel.chart.draw([0, 1, 2], {"a": [0.0, 1.0, 5.0]}, 10, 0); assert panel.chart.held["a"] == (0.0, 2.0)                 # still the held range
             panel._toggle_autozoom(); assert panel.chart.autoscale and panel.chart.held == {} and panel.ibuttons["auto_zoom"][1].opts["text"] == "Auto zoom on"
             # the 3-D track's Zoom in / out and Auto zoom (0.8.80)
-            panel.track3d.draw([(0, 0, 0), (0.01, 0, 0)]); assert panel.track3d.auto and abs(panel.track3d.ext - 0.01) < 1e-12
-            panel._track_zoom(0.5); assert not panel.track3d.auto and abs(panel.track3d.ext - 0.005) < 1e-12 and panel.ibuttons["t_auto"][1].opts["text"] == "Auto zoom off"
-            panel.track3d.draw([(0, 0, 0), (0.1, 0, 0)]); assert abs(panel.track3d.ext - 0.005) < 1e-12                           # held: the larger path does not refit
-            panel._track_zoom(2.0); assert abs(panel.track3d.ext - 0.01) < 1e-12
+            panel.track3d.set_view("back")                                                                  # X exactly horizontal: the fit is the path's X extent
+            panel.track3d.draw([(0, 0, 0), (0, 0.01, 0)]); assert panel.track3d.auto and abs(panel.track3d.ext - 0.0054) < 1e-12     # half of the X axis (8 % past the path)
+            assert abs(panel.track3d.center[0] - 0.0054) < 1e-12                                                            # centered on the path and the axes
+            panel._track_zoom(0.5); assert not panel.track3d.auto and abs(panel.track3d.ext - 0.0027) < 1e-12 and panel.ibuttons["t_auto"][1].opts["text"] == "Auto zoom off"
+            panel.track3d.draw([(0, 0, 0), (0, 0.1, 0)]); assert abs(panel.track3d.ext - 0.0027) < 1e-12                   # held: the larger path does not refit
+            panel._track_zoom(2.0); assert abs(panel.track3d.ext - 0.0054) < 1e-12
             panel._track_autozoom(); assert panel.track3d.auto and panel.ibuttons["t_auto"][1].opts["text"] == "Auto zoom on"
-            panel.track3d.draw([(0, 0, 0), (0.1, 0, 0)]); assert abs(panel.track3d.ext - 0.1) < 1e-12
+            panel.track3d.draw([(0, 0, 0), (0, 0.1, 0)]); assert abs(panel.track3d.ext - 0.054) < 1e-12
+            # 0.8.85: the view pans (the scrollbars and the left button move the center along the screen's directions), about which it turns
+            c0 = list(panel.track3d.center); panel.track3d.pan_px(100, 0)
+            assert not panel.track3d.auto and panel.track3d.center[0] > c0[0] and abs(panel.track3d.center[1] - c0[1]) < 1e-12 and panel.track3d._region is not None
+            panel.track3d.xview("moveto", 0.0); panel.track3d.yview("scroll", 1, "units")
+            panel.track3d.turn(10, 0); assert panel.track3d._view_name().startswith("turn")
+            panel.track3d.set_view("back"); panel._track_autozoom(); panel.track3d.draw([(0, 0, 0), (0, 0.1, 0)])
+            assert abs(panel.track3d.ext - 0.054) < 1e-12 and abs(panel.track3d.center[0] - 0.054) < 1e-6                  # Auto zoom: back on the path
+            assert not panel.var_rezero.get()
+            ox, oy, oz = panel._track_origin(); assert abs(oz + 1.2) < 1e-9 and abs(ox - 0.15) < 1e-9 and abs(oy) < 1e-9     # the mount (0, 1200, -150) mm in the tracker frame: 150 mm forward = x +0.15
+            panel.var_rezero.set(True); assert panel._track_origin() == (0.0, 0.0, 0.0) and panel.selection().get("track_rezero") is True
+            panel.var_rezero.set(False); panel.apply_selection({"source": panel.selection()["source"], "track_rezero": True}); assert panel.var_rezero.get()
+            panel.var_rezero.set(False)
+            # 0.8.83: the six orthogonal views and Home view as icon buttons; the right mouse button turns the view; a view change redraws
+            for n in ("front", "back", "left", "right", "top", "bottom", "home"):
+                assert ("t_view_" + n) in panel.ibuttons
+            panel.track3d.set_view("top"); assert list(panel.track3d.view) == [0.0, 90.0] and panel.track3d._view_name() == "top"
+            panel.ibuttons["t_view_home"][0].opts["command"](); assert panel.track3d._view_name() == "home"
+            E = type("E", (), {}); e = E(); e.x, e.y = 100, 100
+            panel.track3d._drag_start(e); e2 = E(); e2.x, e2.y = 140, 90; panel.track3d._drag_move(e2); panel.track3d._drag_end(e2)
+            assert abs(panel.track3d.view[0] - (-10.0)) < 1e-9 and abs(panel.track3d.view[1] - 15.0) < 1e-9 and panel.track3d._view_name().startswith("turn")
         finally:
             try:
                 app.estop()
@@ -2348,7 +2402,7 @@ def test_the_monitor_step_and_the_single_external_imu():
             # the torso demo: 37 steps, every move on disk, three Monitor selections, the IMU's lever
             t = Test.load(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "tD_TORSO_001.json")); moves = Move.load_all()
             assert len(t.steps) == 37 and all(s_.move_id in moves for s_ in t.steps if s_.move_id) and [s_.op for s_ in t.steps].count("monitor") == 3
-            assert t.monitor["source"] == "motor:ML_001" and t.monitor["lever_mm"] == [0.0, 1200.0, 100.0] and t.monitor["track_mode"] == "arm"
+            assert t.monitor["source"] == "motor:ML_001" and t.monitor["lever_mm"] == [0.0, 1200.0, -150.0] and t.monitor["track_mode"] == "arm"
             assert moves["mD_Ltop"].kind == "ramp" and moves["mD_Ltop"].target == 60.0 and moves["mD_R025"].amplitude == 25.0 and moves["mD_L030n"].amplitude == -30.0
             w.close()
         finally:

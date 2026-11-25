@@ -15,6 +15,9 @@ The selection (the source, the group button, the signals ticked, the X window, t
 configuration (Save System Config) and can be written into a test, which applies it when the test is run (Test.monitor)."""
 import threading
 import time
+import math
+import os
+import sys
 import tkinter as tk
 from tkinter import ttk
 
@@ -70,6 +73,11 @@ class ImuRecorder:
         cal = cal_frame_of(imu)
         self.has_cal = cal is not None
         self.track = IT.ImuTrack(imu, cal_frame=cal, log=getattr(app, "log", None))
+        from .kinematics import chain_attitude
+        self.track.chain_fn = lambda: chain_attitude(app)                          # the arm mode's Reset anchored to the home position (0.8.83)
+        self._mount_key = None
+        self.sync_model()
+        self.truth0 = None                                                          # the simulator's true position when the track started (shaker / free)
         self.kept = []                                                              # earlier tracks, full resolution, oldest first
         self.t0 = None                                                              # when the track being drawn started (None: all kept)
         self.keep = False
@@ -96,6 +104,7 @@ class ImuRecorder:
         else:
             self.kept = []
         self.t0 = self.track.hist.newest_t() or time.monotonic()
+        self.truth0 = self.track.truth[-1][1] if self.track.truth else None
 
     def reset(self, keep=None):
         """Reset track and statistics (and the imu_zero test step): the velocity, position and g-force statistics start over; the track
@@ -107,11 +116,57 @@ class ImuRecorder:
         with reset the velocity, position and statistics start over as well."""
         self.kept = []
         self.t0 = self.track.hist.newest_t() or time.monotonic()
+        self.truth0 = self.track.truth[-1][1] if self.track.truth else None
         if reset:
             self.track.reset()
 
+    def sync_model(self):
+        """The tracker's mount follows the system configuration's robot model (0.8.85): called when the Monitor shows the IMU and
+        after Align writes a new mount."""
+        from .kinematics import model_of, mount_matrix
+        try:
+            model = model_of(self.app); key = repr(model["imu"].get("mount_rpy_deg"))
+        except Exception:
+            return
+        if key != self._mount_key:
+            self._mount_key = key; self.track.set_mount(mount_matrix(model))
+
+    def align(self):
+        """The Align button: measure the mount from the motion recorded and write it into the system configuration's robot model.
+        Returns the solver's result or None."""
+        res = self.track.align()
+        if res is None:
+            return None
+        try:
+            from .kinematics import model_of
+            model = model_of(self.app)
+            model["imu"]["mount_rpy_deg"] = list(res["mount_rpy_deg"])
+            self.app.syscfg.robot_model = model
+            self._mount_key = repr(model["imu"]["mount_rpy_deg"])
+        except Exception:
+            pass
+        self.reset()
+        return res
+
     def points(self):
         return self.track.track_since(self.t0)
+
+    def truth(self):
+        """The simulator's true path since the track started (a real IMU: empty): in the arm mode relative to the mount's home position,
+        the same origin as the estimate, so the home position is the origin of both; in the other modes relative to where the IMU was
+        when the track started, as those modes' estimates are."""
+        pts = self.track.truth_since(self.t0)
+        if len(pts) < 2:
+            return []
+        if self.track.mode == "arm":
+            from .kinematics import model_of, robot_to_track
+            try:
+                x0, y0, z0 = [v / 1000.0 for v in robot_to_track(model_of(self.app)["imu"]["mount_mm"])]
+            except Exception:
+                x0, y0, z0 = pts[0]
+        else:
+            x0, y0, z0 = self.truth0 if self.truth0 is not None else pts[0]
+        return [(x - x0, y - y0, z - z0) for x, y, z in pts]
 
 
 def recorder_for(app, imu, start=True):
@@ -147,14 +202,7 @@ def stop_recorders(app):
 
 
 # ------------------------------------------------------------------------------------------------- the 3-D track
-def _project(p):
-    """A point of the tracker's world frame (x forward, y right, z down) on the canvas, shown in the robot frame (0.8.81): X to the
-    right, Y up the screen, Z (out of the torso) toward you as a short slant - kinematics.track_to_robot, then the Sensors page's
-    oblique projection with its axes reassigned."""
-    from .gui_sensors import _project as pr
-    from .kinematics import track_to_robot
-    rx, ry, rz = track_to_robot(p)
-    return pr((rx, rz, -ry))
+from .kinematics import VIEWS, VIEW_DEFAULT, view_project as _project   # the track view's projection and its six orthogonal views (0.8.83)
 
 
 def _robot_mm(p):
@@ -163,17 +211,141 @@ def _robot_mm(p):
 
 
 class Track3D(tk.Canvas):
-    """The position estimate as a path, drawn in the robot frame (X right, Y up, Z out of the torso toward you; 0.8.81) in the same
-    oblique drafting style as the Sensors page's box. Auto-scaled to the path (or held: zoom); the newest point marked."""
+    """The position estimate as a path, drawn in the robot frame (X right, Y up, Z out of the back of the torso, toward you in the home view).
+    The view has a center (a robot-frame point, kept at the middle of the canvas), a half-width (ext, m) and two angles. Auto zoom
+    puts the center on the paths and the axes and fits them; Zoom in / out change the half-width about the center; the right mouse
+    button (or Ctrl + the left, or the arrow keys) turns the view about the center - so a zoomed-in view turns about what it shows,
+    not about the robot's origin; the left mouse button drags the view, the wheel zooms (toward you: in) and the scrollbars under and beside it move it over the
+    whole picture (0.8.85). The six orthogonal views (set_view); Home view puts the angles back."""
 
-    def __init__(self, parent, width=300, height=300):
+    def __init__(self, parent, width=300, height=300, xscroll=None, yscroll=None):
         from .gui_sensors import CANVAS_BG
         super().__init__(parent, width=width, height=height, bg=CANVAS_BG, highlightthickness=1, highlightbackground=T.EDGE)
         self.auto = True                                                          # Auto zoom: the view fits the path; off, ext holds the half-width shown (m)
         self.ext = None
+        self.center = [0.0, 0.0, 0.0]                                             # the robot-frame point at the middle of the canvas (m)
+        self.view = list(VIEW_DEFAULT)
+        self.xscroll, self.yscroll = xscroll, yscroll                              # the scrollbars' set(lo, hi), told after every draw
+        self._region = None                                                       # the picture's extent in screen px about the center: (x0, x1, y0, y1)
+        self._last = None                                                         # what draw() last showed, for a redraw when the view turns
+        self._drag = None
+        self.bind("<ButtonPress-3>", self._drag_start); self.bind("<B3-Motion>", self._drag_move); self.bind("<ButtonRelease-3>", self._drag_end)
+        self.bind("<Control-ButtonPress-1>", self._drag_start); self.bind("<Control-B1-Motion>", self._drag_move); self.bind("<Control-ButtonRelease-1>", self._drag_end)
+        self.bind("<ButtonPress-1>", self._pan_start); self.bind("<B1-Motion>", self._pan_move); self.bind("<ButtonRelease-1>", self._drag_end)
+        self.bind("<Left>", lambda e: self.turn(-5, 0)); self.bind("<Right>", lambda e: self.turn(5, 0))
+        self.bind("<Up>", lambda e: self.turn(0, 5)); self.bind("<Down>", lambda e: self.turn(0, -5))
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind(ev, self._wheel)
+        self.bind("<Configure>", lambda e: self.redraw())
+
+    # ---- the view
+    def set_view(self, name_or_angles):
+        v = VIEWS.get(name_or_angles, name_or_angles) if isinstance(name_or_angles, str) else name_or_angles
+        if v == "home" or v is None:
+            v = VIEW_DEFAULT
+        self.view = [float(v[0]), float(v[1])]; self.redraw()
+
+    def turn(self, d_az, d_el):
+        az = (self.view[0] + d_az + 180.0) % 360.0 - 180.0
+        el = max(-90.0, min(90.0, self.view[1] + d_el))
+        self.view = [az, el]; self.redraw()
+
+    def _drag_start(self, e):
+        try:
+            self.focus_set()
+        except Exception:
+            pass
+        self._drag = ("turn", e.x, e.y, self.view[0], self.view[1])
+
+    def _drag_move(self, e):
+        if self._drag is None or self._drag[0] != "turn":
+            return
+        _, x0, y0, az0, el0 = self._drag
+        az = (az0 + (e.x - x0) * 0.5 + 180.0) % 360.0 - 180.0
+        el = max(-90.0, min(90.0, el0 + (e.y - y0) * 0.5))
+        self.view = [az, el]; self.redraw()
+
+    def _pan_start(self, e):
+        try:
+            self.focus_set()
+        except Exception:
+            pass
+        self._drag = ("pan", e.x, e.y, list(self.center))
+
+    def _pan_move(self, e):
+        if self._drag is None or self._drag[0] != "pan":
+            return
+        _, x0, y0, c0 = self._drag
+        self.center = list(c0); self.pan_px(-(e.x - x0), -(e.y - y0))
+
+    def _drag_end(self, e):
+        self._drag = None
+
+    def _wheel(self, e):
+        n = getattr(e, "num", None); d = getattr(e, "delta", 0)
+        if n == 5 or d < 0:                                                       # the wheel toward you (clockwise): zoom in
+            self.zoom(0.8)
+        elif n == 4 or d > 0:
+            self.zoom(1.25)
+        self.redraw()
+
+    def _scale(self):
+        w = int(self.winfo_width() or int(self["width"])); h = int(self.winfo_height() or int(self["height"]))
+        if w < 40 or h < 40:
+            w, h = 300, 300
+        return w, h, min(w, h) * 0.36 / (self.ext or 0.01)
+
+    def pan_px(self, dx, dy):
+        """Move the view's center by (dx, dy) screen pixels (right, down); Auto zoom goes off (the view no longer follows the path)."""
+        from .kinematics import view_rows
+        _, _, scale = self._scale()
+        rx, ry, _ = view_rows(tuple(self.view))
+        self.center = [self.center[i] + (dx * rx[i] + dy * ry[i]) / scale for i in range(3)]
+        self.auto = False
+        self.redraw()
+
+    def xview(self, *args):
+        """The horizontal scrollbar's command: moveto <fraction> or scroll <n> units|pages, over the picture's extent."""
+        self._scroll(0, *args)
+
+    def yview(self, *args):
+        self._scroll(1, *args)
+
+    def _scroll(self, axis, *args):
+        if self._region is None or not args:
+            return
+        w, h, _ = self._scale(); size = (w, h)[axis]
+        lo, hi = (self._region[0], self._region[1]) if axis == 0 else (self._region[2], self._region[3])
+        total = max(hi - lo, 1e-9); vis_lo = -size / 2.0
+        if args[0] == "moveto":
+            want = lo + float(args[1]) * total; d = want - vis_lo
+        elif args[0] == "scroll":
+            n = float(args[1]); step = 20.0 if (len(args) < 3 or args[2] == "units") else size * 0.8; d = n * step
+        else:
+            return
+        self.pan_px(d if axis == 0 else 0.0, d if axis == 1 else 0.0)
+
+    def _tell_scrollbars(self, w, h):
+        """The scrollbars show the visible part of the picture's extent (the paths and the axes, about the center)."""
+        if self._region is None:
+            return
+        for axis, sb in ((0, self.xscroll), (1, self.yscroll)):
+            if sb is None:
+                continue
+            size = (w, h)[axis]
+            lo, hi = (self._region[0], self._region[1]) if axis == 0 else (self._region[2], self._region[3])
+            lo = min(lo, -size / 2.0); hi = max(hi, size / 2.0); total = max(hi - lo, 1e-9)
+            try:
+                sb.set((-size / 2.0 - lo) / total, (size / 2.0 - lo) / total)
+            except Exception:
+                pass
+
+    def redraw(self):
+        if self._last is not None:
+            self.draw(*self._last)
 
     def zoom(self, factor):
-        """Zoom in (factor 0.5: half the width across, the path twice as large) or out (2.0); Auto zoom goes off."""
+        """Zoom in (factor 0.5: half the width across, the path twice as large) or out (2.0) about the view's center; Auto zoom goes off."""
         if self.ext is None:
             self.ext = 0.01
         self.auto = False
@@ -182,48 +354,106 @@ class Track3D(tk.Canvas):
     def set_auto(self, on):
         self.auto = bool(on)
 
-    def draw(self, points, title="", kept=()):
-        """points: the track since the last clear; kept: earlier tracks (one list each), drawn dimmer behind it."""
+    def _view_name(self):
+        for k, v in VIEWS.items():
+            if abs(self.view[0] - v[0]) < 1e-6 and abs(self.view[1] - v[1]) < 1e-6:
+                return k
+        if abs(self.view[0] - VIEW_DEFAULT[0]) < 1e-6 and abs(self.view[1] - VIEW_DEFAULT[1]) < 1e-6:
+            return "home"
+        return "turn %+.0f deg, tilt %+.0f deg" % (self.view[0], self.view[1])
+
+    def draw(self, points, title="", kept=(), truth=(), origin_shown=True):
+        """points: the track since the last clear; kept: earlier tracks (one list each), drawn dimmer behind it; truth: the simulator's
+        real path over the same time (white, dashed) so the estimate can be judged against it. All in the tracker frame (m). With Auto
+        zoom the view centers on the paths and the robot frame's axes - which run from the origin (the hip rotary's center, 0.8.84)
+        through the motion's extent along each of them: +X as wide as the path goes, +Y as high, +Z as long, a negative reach dashed -
+        and fits them. origin_shown False (Re-zero at home): the origin is the home position."""
         from .gui_sensors import AX_COLORS
+        from .kinematics import robot_to_track, track_to_robot, project_robot
+        self._last = (points, title, kept, truth, origin_shown)
         self.delete("all"); w = int(self.winfo_width() or int(self["width"])); h = int(self.winfo_height() or int(self["height"]))
         if w < 40 or h < 40:
             w, h = 300, 300
-        cx, cy = w * 0.5, h * 0.5
+        view = tuple(self.view)
         self.create_text(8, 6, anchor="nw", text=title or "3-D track (position estimate)", fill="#adb5bd", font=("TkDefaultFont", 9, "bold"))
-        self.create_text(w - 8, 6, anchor="ne", text="robot frame: +X right  +Y up  +Z toward you", fill="#6c7a89", font=("TkFixedFont", 8))
+        self.create_text(w - 8, 6, anchor="ne", text="robot frame: +X right  +Y up  +Z out of the back   view: %s" % self._view_name(), fill="#6c7a89", font=("TkFixedFont", 8))
         kept = [k for k in kept if k]
         if not points and not kept:
-            self.create_text(cx, cy, text="no track yet", fill="#8a949b"); return
-        allpts = [p for k in kept for p in k] + list(points)
-        fit = max(max(abs(v) for p in allpts for v in p), 5e-4)                   # at least a millimeter across: a still IMU shows a dot, not noise blown up
+            self._region = None
+            self.create_text(w * 0.5, h * 0.5, text="no track yet", fill="#8a949b"); return
+        allpts = [p for k in kept for p in k] + list(points) + list(truth)
+        rob = [track_to_robot(p) for p in allpts]                                 # the paths in the robot frame
+        reach = [(min(min(r[i] for r in rob), 0.0), max(max(r[i] for r in rob), 0.0)) for i in range(3)]
+        span = max(hi - lo for lo, hi in reach) or 1e-3
+        for i in range(3):                                                        # every axis at least a fifth of the longest, so all three show
+            lo, hi = reach[i]
+            if hi - lo < 0.2 * span:
+                if hi >= -lo:
+                    hi = max(hi, 0.2 * span)
+                else:
+                    lo = min(lo, -0.2 * span)
+            reach[i] = (lo * 1.08 if lo < 0 else lo, hi * 1.08 if hi > 0 else hi)
+        ends = [[reach[j][k] if j == i else 0.0 for j in range(3)] for i in range(3) for k in (0, 1)]   # the axes' end points (robot frame)
+        scene = rob + ends + [[0.0, 0.0, 0.0]]
         if self.auto or self.ext is None:
-            self.ext = fit
+            lo3 = [min(q[i] for q in scene) for i in range(3)]; hi3 = [max(q[i] for q in scene) for i in range(3)]
+            self.center = [(lo3[i] + hi3[i]) / 2.0 for i in range(3)]
+        c = self.center
+        pr = [project_robot([q[i] - c[i] for i in range(3)], view) for q in scene]   # the scene about the center, on the screen (m)
+        if self.auto or self.ext is None:
+            self.ext = max(max(abs(q[i]) for q in pr for i in range(2)), 5e-4)    # at least a millimeter across: a still IMU shows a dot, not noise blown up
         ext = self.ext
         scale = min(w, h) * 0.36 / ext
+        cx, cy = w * 0.5, h * 0.5                                                 # the center of the view
+        self._region = (min(q[0] for q in pr) * scale, max(q[0] for q in pr) * scale, min(q[1] for q in pr) * scale, max(q[1] for q in pr) * scale)
+        self._tell_scrollbars(w, h)
+        def sp(p_track):                                                          # a tracker-frame point to canvas coordinates
+            q = track_to_robot(p_track); x, y, _ = project_robot([q[i] - c[i] for i in range(3)], view)
+            return cx + x * scale, cy + y * scale
+        def sr(q):                                                                # a robot-frame point to canvas coordinates
+            x, y, _ = project_robot([q[i] - c[i] for i in range(3)], view)
+            return cx + x * scale, cy + y * scale
         for k in kept:                                                            # the tracks kept, dimmer, oldest first
             coords = []
             for p in IT.thin(k):
-                x, y, _ = _project(p); coords.extend((cx + x * scale, cy + y * scale))
+                coords.extend(sp(p))
             if len(coords) >= 4:
                 self.create_line(*coords, fill="#2a6f78", width=1)
         if kept:
             self.create_text(w - 8, h - 8, anchor="se", text="%d earlier track%s kept" % (len(kept), "" if len(kept) == 1 else "s"), fill="#8a949b", font=("TkFixedFont", 8))
+        if truth:
+            coords = []
+            for p in IT.thin(truth):
+                coords.extend(sp(p))
+            if len(coords) >= 4:
+                self.create_line(*coords, fill="#c8ced4", width=1, dash=(4, 3))
+            self.create_text(w - 8, 20, anchor="ne", text="dashed: the simulator's true path", fill="#8a949b", font=("TkFixedFont", 8))
+        ox, oy = sr([0.0, 0.0, 0.0])
+        for i, name in enumerate("XYZ"):                                         # the axes through the motion's extents, through the origin
+            lo_r, hi_r = reach[i]
+            x0, y0 = sr([lo_r if j == i else 0.0 for j in range(3)]); x1, y1 = sr([hi_r if j == i else 0.0 for j in range(3)])
+            if abs(x1 - x0) < 2 and abs(y1 - y0) < 2:                            # the axis along the line of sight: a ring, toward you or away
+                d = project_robot([1.0 if j == i else 0.0 for j in range(3)], view)[2]
+                self.create_oval(ox - 5, oy - 5, ox + 5, oy + 5, outline=AX_COLORS[name], width=2)
+                self.create_text(ox + 12, oy - 10 - 10 * i, text=("+" if d > 0 else "-") + name + (" toward you" if d > 0 else " away"), fill=AX_COLORS[name], font=("TkDefaultFont", 8, "bold"), anchor="w")
+                continue
+            if lo_r < 0:
+                self.create_line(ox, oy, x0, y0, fill=AX_COLORS[name], width=1, dash=(2, 3))             # the negative reach, thin and dashed
+            self.create_line(ox, oy, x1, y1, fill=AX_COLORS[name], width=2, arrow="last", arrowshape=(8, 10, 3))
+            ux, uy = (x1 - ox), (y1 - oy); n = math.hypot(ux, uy) or 1.0
+            self.create_text(x1 + ux / n * 10, y1 + uy / n * 10, text="+" + name, fill=AX_COLORS[name], font=("TkDefaultFont", 8, "bold"))
+        self.create_text(ox + 6, oy + 4, anchor="nw", text="origin: the hip axis" if origin_shown else "origin: the home position", fill="#6c7a89", font=("TkFixedFont", 7))
         if not points:
             return
-        from .kinematics import robot_to_track
-        for v, name in ((robot_to_track((1, 0, 0)), "X"), (robot_to_track((0, 1, 0)), "Y"), (robot_to_track((0, 0, 1)), "Z")):
-            x, y, _ = _project(v); L = min(w, h) * 0.42
-            self.create_line(cx, cy, cx + x * L, cy + y * L, fill=AX_COLORS[name], width=2, arrow="last", arrowshape=(8, 10, 3))
-            self.create_text(cx + x * L * 1.1, cy + y * L * 1.1, text="+" + name, fill=AX_COLORS[name], font=("TkDefaultFont", 8, "bold"))
         coords = []
         for p in IT.thin(points):
-            x, y, _ = _project(p); coords.extend((cx + x * scale, cy + y * scale))
+            coords.extend(sp(p))
         if len(coords) >= 4:
             self.create_line(*coords, fill="#3bc9db", width=2, smooth=False)
-        x, y, _ = _project(points[-1]); px, py = cx + x * scale, cy + y * scale
+        px, py = sp(points[-1])
         self.create_oval(px - 4, py - 4, px + 4, py + 4, fill="#ffa94d", outline="")
         rx, ry, rz = _robot_mm(points[-1])
-        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across%s   now X %+.2f  Y %+.2f  Z %+.2f mm" % (2000 * ext, "" if self.auto else " (held)", rx, ry, rz),
+        self.create_text(8, h - 8, anchor="sw", text="scale: %.3g mm across%s   now X %+.1f  Y %+.1f  Z %+.1f mm%s" % (2000 * ext, "" if self.auto else " (held)", rx, ry, rz, "" if origin_shown else " (from home)"),
                          fill="#8a949b", font=("TkFixedFont", 8))
 
 
@@ -315,6 +545,7 @@ class MonitorPanel(ttk.Frame):
         self.btn_rec = self.ibuttons["rec"][0]
         self._ibutton(self.row_imu, "reset", "center", "Reset track", self._reset).pack(side="left", padx=3)
         self._ibutton(self.row_imu, "rescan", "rescan", "Rescan IMUs", self._rescan).pack(side="left", padx=(10, 3))
+        self._ibutton(self.row_imu, "align", "align", "Align mount", self._align).pack(side="left", padx=3)
         self.var_track3d = tk.BooleanVar(value=True)
         ttk.Checkbutton(self.row_imu, text="3-D track", variable=self.var_track3d, command=self._track_toggle).pack(side="left", padx=(10, 2))
         self.var_mode = tk.StringVar(value=TRACK_MODES[0])
@@ -381,15 +612,27 @@ class MonitorPanel(ttk.Frame):
         self.xscroll = ttk.Scrollbar(mid, orient="horizontal", command=self._xscroll); self.xscroll.pack(fill="x")
         self.split.add(mid, minsize=300, stretch="always")
         self.right = ttk.Frame(self.split); self._right_shown = False
-        self.track3d = Track3D(self.right, width=300, height=300); self.track3d.pack(fill="both", expand=True)
+        tf = ttk.Frame(self.right); tf.pack(fill="both", expand=True)
+        tf.rowconfigure(0, weight=1); tf.columnconfigure(0, weight=1)
+        self.track_hbar = ttk.Scrollbar(tf, orient="horizontal"); self.track_vbar = ttk.Scrollbar(tf, orient="vertical")
+        self.track3d = Track3D(tf, width=300, height=300, xscroll=self.track_hbar.set, yscroll=self.track_vbar.set)
+        self.track_hbar.configure(command=self.track3d.xview); self.track_vbar.configure(command=self.track3d.yview)
+        self.track3d.grid(row=0, column=0, sticky="nsew"); self.track_vbar.grid(row=0, column=1, sticky="ns"); self.track_hbar.grid(row=1, column=0, sticky="ew")
         trow = ttk.Frame(self.right); trow.pack(fill="x", pady=(4, 0))
         self.var_keep = tk.BooleanVar(value=False)
         ttk.Checkbutton(trow, text="Keep previous tracks", variable=self.var_keep, command=self._keep_changed).pack(side="left")
+        self.var_rezero = tk.BooleanVar(value=False)                                # 0.8.84: off, the track is drawn where the IMU is in the robot frame
+        ttk.Checkbutton(trow, text="Re-zero at home", variable=self.var_rezero, command=self._redraw_track).pack(side="left", padx=(8, 0))
         # the track's own buttons, icon buttons like the toolbar's (0.8.80): Clear tracks, Zoom in / out and Auto zoom of the 3-D view
         self._ibutton(trow, "t_clear", "clear", "Clear tracks", self.clear_tracks).pack(side="left", padx=(10, 3))
         self._ibutton(trow, "t_zoom_in", "zoom_in", "Zoom in", lambda: self._track_zoom(0.5)).pack(side="left", padx=3)
         self._ibutton(trow, "t_zoom_out", "zoom_out", "Zoom out", lambda: self._track_zoom(2.0)).pack(side="left", padx=3)
         self._ibutton(trow, "t_auto", "auto_zoom", "Auto zoom on", self._track_autozoom, "Green.TButton").pack(side="left", padx=3)
+        self._ibutton(trow, "t_save", "save_track", "Save track", self._save_track).pack(side="left", padx=(10, 3))
+        self.trow = trow
+        ttk.Separator(trow, orient="vertical").pack(side="left", fill="y", padx=(8, 5), pady=2)
+        for name, label in (("front", "Front"), ("back", "Back"), ("left", "Left"), ("right", "Right"), ("top", "Top"), ("bottom", "Bottom"), ("home", "Home view")):
+            self._ibutton(trow, "t_view_" + name, "view_" + name, label, lambda n=name: self.track3d.set_view(n)).pack(side="left", padx=3)
         lrow = ttk.Frame(self.right); lrow.pack(fill="x", pady=(2, 0))
         ttk.Label(lrow, text="IMU mount (mm) X").pack(side="left")
         from . import kinematics as K
@@ -958,6 +1201,75 @@ class MonitorPanel(ttk.Frame):
             self.rec.keep = bool(self.var_keep.get()); self.rec.reset(); self.frozen_newest = None
             self.lbl_since.configure(text="hold the IMU still for half a second: the bias is being measured")
 
+    def _save_track(self):
+        """Save track: the track being drawn (and the simulator's true path) to tracks/<date_time>_<system>_track.<ext> in the format the
+        Settings page chooses (trackfile.FORMATS), robot frame, mm; no dialog - the name says when and which system (0.8.85)."""
+        from . import trackfile as TF
+        from . import appsettings as A
+        if self.rec is None:
+            return
+        fmt = A.get("track_format")
+        try:
+            sysname = os.path.splitext(os.path.basename(getattr(self.app.syscfg, "path", "") or ""))[0] or "no_system"
+        except Exception:
+            sysname = "no_system"
+        d = self.app._data_dir("tracks")
+        path = os.path.join(d, "%s_%s_track.%s" % (time.strftime("%Y%m%d_%H%M%S"), sysname, TF.FORMATS[fmt]["ext"]))
+        ox, oy, oz = self._track_origin()
+        rows = self.rec.track.track_rows_since(self.rec.t0)
+        truth = self.rec.track.truth_since(self.rec.t0)
+        truth_t = [ts for ts, _ in self.rec.track.truth if self.rec.t0 is None or ts >= self.rec.t0]
+        meta = {"system": sysname, "imu": self.rec.label, "mode": self.rec.track.mode, "lever_mm": self._lever_mm(), "origin": "hip axis" if not self.var_rezero.get() else "home position",
+                "frame": "robot: X right, Y up, Z out of the back of the torso (right-handed); mm", "axondrive": __import__("src").__version__ if "src" in sys.modules else ""}
+        try:
+            n = TF.save(path, fmt, rows, list(zip(truth_t, truth)), (ox, oy, oz), meta)
+        except Exception as e:
+            self.app.log("track not saved: %s" % e); return
+        self.app.log("saved %d track points%s to %s (%s)" % (n, (" + the simulator's true path" if truth else ""), path, TF.FORMATS[fmt]["label"]))
+        try:
+            self.app._saved_note(self.trow, path)
+        except Exception:
+            pass
+
+    def _align(self):
+        """Align mount: measure how the IMU sits on its link from the motion recorded (Find Home All turns the hip and the bow) and write
+        it into the configuration's robot model; the arm mode's track then comes out in the robot frame (0.8.85)."""
+        if self.rec is None:
+            return
+        res = self.rec.align()
+        if res is None:
+            self.app.log("align: not enough motion yet - run Find Home All (the hip and the bow both turn), then press Align again")
+            try:
+                self.lbl_rec.configure(text="align: run Find Home All first (two different turns are needed)", foreground=BAD)
+            except Exception:
+                pass
+            return
+        self.app.log("align: mount roll %.1f pitch %.1f yaw %.1f deg from turns of %.0f and %.0f deg (spread %.1f deg); written to the robot model - Save System Config to keep it"
+                     % (res["mount_rpy_deg"][0], res["mount_rpy_deg"][1], res["mount_rpy_deg"][2], res["turns"][0], res["turns"][1], res["residual_deg"]))
+        try:
+            self.app._set_cfg_dirty()
+        except Exception:
+            pass
+
+    def _track_origin(self):
+        """Where the track's zero is in the robot frame, tracker-frame meters: the IMU's mount from the kinematic chain, so the track is
+        drawn where the IMU is - the origin at the hip rotary's center of rotation (0.8.84); 0 with Re-zero at home ticked."""
+        if self.var_rezero.get():
+            return (0.0, 0.0, 0.0)
+        from .kinematics import model_of, robot_to_track
+        try:
+            return tuple(v / 1000.0 for v in robot_to_track(model_of(self.app)["imu"]["mount_mm"]))
+        except Exception:
+            return (0.0, 0.0, 0.0)
+
+    def _redraw_track(self):
+        """The 3-D track from the recorder: the estimate, the kept tracks and the simulator's true path, all shifted to the origin chosen."""
+        if self.rec is None:
+            self.track3d.draw([], kept=()); return
+        ox, oy, oz = self._track_origin()
+        sh = (lambda pts: [(x + ox, y + oy, z + oz) for x, y, z in pts]) if (ox or oy or oz) else (lambda pts: pts)
+        self.track3d.draw(sh(self.rec.points()), kept=[sh(k) for k in self.rec.kept], truth=sh(self.rec.truth()), origin_shown=not self.var_rezero.get())
+
     def clear_tracks(self, reset=False):
         if self.rec is not None:
             self.rec.clear_tracks(reset)
@@ -967,15 +1279,13 @@ class MonitorPanel(ttk.Frame):
         """Zoom in / out of the 3-D track: the view holds that width (Auto zoom goes off) until Auto zoom is pressed again."""
         self.track3d.zoom(factor)
         self._set_ibutton("t_auto", "auto_zoom", "Auto zoom off", "TButton")
-        if self.rec is not None:
-            self.track3d.draw(self.rec.points(), kept=self.rec.kept)
+        self._redraw_track()
 
     def _track_autozoom(self):
         on = not self.track3d.auto
         self.track3d.set_auto(on)
         self._set_ibutton("t_auto", "auto_zoom", "Auto zoom on" if on else "Auto zoom off", "Green.TButton" if on else "TButton")
-        if self.rec is not None:
-            self.track3d.draw(self.rec.points(), kept=self.rec.kept)
+        self._redraw_track()
 
     def _keep_changed(self):
         if self.rec is not None:
@@ -1023,7 +1333,7 @@ class MonitorPanel(ttk.Frame):
         except (ValueError, tk.TclError):
             pass
         if self.is_imu:
-            d["track_mode"] = self._mode(); d["lever_mm"] = [round(v, 3) for v in self._lever_mm()]; d["keep_tracks"] = bool(self.var_keep.get()); d["track_3d"] = bool(self.var_track3d.get())
+            d["track_mode"] = self._mode(); d["lever_mm"] = [round(v, 3) for v in self._lever_mm()]; d["keep_tracks"] = bool(self.var_keep.get()); d["track_3d"] = bool(self.var_track3d.get()); d["track_rezero"] = bool(self.var_rezero.get())
         return d
 
     def apply_selection(self, d):
@@ -1054,6 +1364,8 @@ class MonitorPanel(ttk.Frame):
                 self.var_keep.set(bool(d["keep_tracks"])); self._keep_changed()
             if "track_3d" in d:
                 self.var_track3d.set(bool(d["track_3d"]))
+            if "track_rezero" in d:
+                self.var_rezero.set(bool(d["track_rezero"]))
             self._mode_changed(); self._track_toggle()
         group = d.get("group")
         if isinstance(group, str):
@@ -1331,13 +1643,20 @@ class MonitorPanel(ttk.Frame):
                                     v = st[col]
                                     self.stat_labels[(key, ax, col)].configure(text=("%+.3f" % v) if v == v else "-")
                     if self._right_shown:
-                        self.track3d.draw(self.rec.points(), kept=self.rec.kept)
+                        self._redraw_track()
                     if tr.reset_t is not None:
                         since = time.monotonic() - tr.reset_t
                         self.lbl_since.configure(text="statistics since Reset, %.0f s ago\n%d samples kept, %.1f s\nvelocity and position: %s" % (since, tr.samples, tr.history_span_s(),
                                                  "the lever turned by the attitude (arm)" if tr.mode == "arm" else ("held, the IMU is still" if tr.still else ("leaky (shaker)" if tr.mode == "shaker" else "integrated: they drift"))))
                     st = ("recording" if tr.running else "stopped") + (", streaming" if tr.ok else ", NO DATA") + (", still" if tr.still else ", moving") + ((" - " + tr.error) if tr.error and not tr.ok else "")
-                    self.lbl_rec.configure(text=st, foreground=OK if tr.ok else BAD)
+                    bad = not tr.ok
+                    if tr.mount_err_deg is not None and tr.ok:                     # the mount check (0.8.85): gravity as the IMU sees it against the model
+                        if tr.mount_err_deg > 10.0:
+                            st += "; mount MISMATCH %.0f deg: press Align mount (or set mount_rpy_deg)" % tr.mount_err_deg; bad = True
+                        else:
+                            st += "; mount agrees (%.0f deg)" % tr.mount_err_deg
+                    self.rec.sync_model()
+                    self.lbl_rec.configure(text=st, foreground=BAD if bad else OK)
                     self.lbl_status.configure(text="%d channel(s)" % len(self.selected), foreground=MUTED)
                 elif kind in ("motor", "all"):
                     m = self._master()

@@ -24,6 +24,7 @@ The channels, from one reading (rpy as the IMU reports it, accel, gyro) and the 
 Angles are kept in degrees and lengths in meters; the way out converts to the Settings page's units (angle deg / rad, length mm / in).
 """
 import csv
+import collections
 import math
 import threading
 import time
@@ -52,7 +53,7 @@ RATE_HZ = 100.0                      # sampling rate of the thread (an IMU that 
 # "angle" (deg / rad), "rate" (deg/s / rad/s), "aacc" (deg/s2 / rad/s2), "length" (mm / in), "speed" (mm/s / in/s); "m/s2" and "g" are
 # as they are. The history keeps degrees and meters; the page converts on the way out (history_window, save_history_csv).
 ATT = "Attitude, zero corrected (as the IMU reports)"; CAL = "Attitude, calibrated, not zeroed"; RAW = "Attitude, raw (the sensor's own axes, nothing stored applied)"
-RATE = "Angular velocity (the rate, as read)"; AACC = "Angular acceleration (from the rate)"; ACC = "Acceleration, as read (linear, gravity included)"
+RATE = "Angular velocity (the gyro's rate about the case's axes, and the attitude's pitch / roll / yaw rates)"; AACC = "Angular acceleration (from the rate, and from the attitude)"; ACC = "Acceleration, as read (linear, gravity included)"
 GI = "G force, gravity included (the accelerometer's reading in g)"; GL = "G force, gravity removed (the linear part: the shaker's figure)"
 LIN = "Linear acceleration, world frame (x forward, y right, z down)"; VEL = "Velocity estimate, world frame (integrated: drifts, Reset before a run)"
 POS = "Position estimate, world frame (3-D track; integrated twice: drifts)"
@@ -62,6 +63,8 @@ CHANNELS = [
     ("raw_pitch", "Pitch, raw (sensor axes)", "angle", RAW), ("raw_roll", "Roll, raw (sensor axes)", "angle", RAW), ("raw_yaw", "Yaw, raw (sensor axes)", "angle", RAW),
     ("rate_x", "Angular velocity x", "rate", RATE), ("rate_y", "Angular velocity y", "rate", RATE), ("rate_z", "Angular velocity z", "rate", RATE),
     ("aacc_x", "Angular acceleration x", "aacc", AACC), ("aacc_y", "Angular acceleration y", "aacc", AACC), ("aacc_z", "Angular acceleration z", "aacc", AACC),
+    ("drate_pitch", "Pitch rate (from the attitude)", "rate", RATE), ("drate_roll", "Roll rate (from the attitude)", "rate", RATE), ("drate_yaw", "Yaw rate (from the attitude)", "rate", RATE),
+    ("dacc_pitch", "Pitch acceleration (from the attitude)", "aacc", AACC), ("dacc_roll", "Roll acceleration (from the attitude)", "aacc", AACC), ("dacc_yaw", "Yaw acceleration (from the attitude)", "aacc", AACC),
     ("acc_x", "Acceleration x (as read)", "m/s2", ACC), ("acc_y", "Acceleration y (as read)", "m/s2", ACC), ("acc_z", "Acceleration z (as read)", "m/s2", ACC),
     ("g_x", "G force x (as read, gravity included)", "g", GI), ("g_y", "G force y (as read, gravity included)", "g", GI),
     ("g_z", "G force z (as read, gravity included)", "g", GI), ("g_vec", "G force vector (as read, gravity included)", "g", GI),
@@ -71,6 +74,8 @@ CHANNELS = [
     ("vel_x", "Velocity estimate x", "speed", VEL), ("vel_y", "Velocity estimate y", "speed", VEL), ("vel_z", "Velocity estimate z", "speed", VEL),
     ("pos_x", "Position estimate x", "length", POS), ("pos_y", "Position estimate y", "length", POS), ("pos_z", "Position estimate z", "length", POS),
 ]
+PAIRS_N = 600                           # the Align data: (chain attitude, IMU attitude) pairs kept, at PAIRS_HZ
+PAIRS_HZ = 10.0
 AACC_WINDOW = 5                      # the angular acceleration is the rate's slope over this many samples (a plain difference is all noise)
 UNIT_NAMES = {"angle": {"deg": "deg", "rad": "rad"}, "rate": {"deg": "deg/s", "rad": "rad/s"}, "aacc": {"deg": "deg/s\u00b2", "rad": "rad/s\u00b2"},
               "length": {"mm": "mm", "in": "in"}, "speed": {"mm": "mm/s", "in": "in/s"}, "m/s2": {None: "m/s\u00b2"}, "g": {None: "g"}}
@@ -106,12 +111,32 @@ for _c in CHANNELS:
     if _c[3] not in GROUPS:
         GROUPS.append(_c[3])
 PRESETS = {"Attitude": ("att_pitch", "att_roll", "att_yaw", "raw_pitch", "raw_roll", "raw_yaw"),
-           "Rates": ("rate_x", "rate_y", "rate_z", "aacc_x", "aacc_y", "aacc_z"),
+           "Rates": ("rate_x", "rate_y", "rate_z", "aacc_x", "aacc_y", "aacc_z", "drate_pitch", "drate_roll", "drate_yaw", "dacc_pitch", "dacc_roll", "dacc_yaw"),
            "G force": ("g_x", "g_y", "g_z", "g_vec"),
            "G linear": ("gl_x", "gl_y", "gl_z", "gl_vec"),
            "Velocity": ("vel_x", "vel_y", "vel_z"),
            "Track": ("pos_x", "pos_y", "pos_z")}
 STAT_AXES = (("x", "X"), ("y", "Y"), ("z", "Z"), ("vec", "Vector"))
+
+
+def _slopes(pts):
+    """The least-squares slope of each of the three values over the (t, [a, b, c]) samples; zeros with fewer than 3."""
+    if len(pts) < 3 or pts[-1][0] - pts[0][0] <= 1e-6:
+        return [0.0, 0.0, 0.0]
+    tm = sum(p[0] for p in pts) / len(pts); den = sum((p[0] - tm) ** 2 for p in pts)
+    out = []
+    for i in range(3):
+        m_ = sum(p[1][i] for p in pts) / len(pts)
+        out.append(sum((p[0] - tm) * (p[1][i] - m_) for p in pts) / den if den > 0 else 0.0)
+    return out
+
+
+def _mmul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _mtr(m):
+    return [[m[j][i] for j in range(3)] for i in range(3)]
 
 
 def thin(points, max_points=1500):
@@ -260,11 +285,13 @@ class History:
             ts = list(self.t); keys = [k for k in (names or NAMES) if k in self.cols]
             cols = {k: list(self.cols[k]) for k in keys}
         fac = {k: factor_of(k, units) for k in keys}
+        from .analysis import epoch_of, CLOCK_COLS
+        off = epoch_of(0.0)
         with open(path, "w", newline="") as fh:
-            w = csv.writer(fh); w.writerow(["t_s"] + ["%s [%s]" % (k, unit_of(k, units)) for k in keys])
+            w = csv.writer(fh); w.writerow(["t_s"] + ["%s [%s]" % (k, unit_of(k, units)) for k in keys] + list(CLOCK_COLS))   # 0.8.86: the clocks, as the motors' CSVs
             t0 = ts[0] if ts else 0.0
             for i, t in enumerate(ts):
-                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % (cols[k][i] * fac[k])) if i < len(cols[k]) and cols[k][i] == cols[k][i] else "" for k in keys])
+                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % (cols[k][i] * fac[k])) if i < len(cols[k]) and cols[k][i] == cols[k][i] else "" for k in keys] + ["%.4f" % t, "%.4f" % (t + off)])
         return len(ts)
 
 
@@ -278,15 +305,23 @@ class ImuTrack:
         self.sign = sign; self._sign_checked = sign is not None
         self.cal_frame = [row[:] for row in cal_frame] if cal_frame else None
         self.ref_frame = None; self._ref_t = 0.0
-        self.hist = History(NAMES, keep_s, rate_hz); self.rate_hz = rate_hz
+        self.hist = History(NAMES, keep_s, rate_hz); self.rate_hz = rate_hz; self.keep_s = keep_s
         self.stats = {k: Stat() for k in ("g_x", "g_y", "g_z", "g_vec", "gl_x", "gl_y", "gl_z", "gl_vec")}
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
         self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = None
         self.mode = "shaker"; self.still = False; self._recent = []                   # (t, rate magnitude, lin before the bias)
         self.lever = list(LEVER_DEFAULT); self._R0 = None; self._pos_prev = None        # the arm mode: the lever and the attitude at Reset
+        self.chain_fn = None                                                        # () -> the link's attitude from the motors (robot <- link, robot frame) or
+        self._Rhome = None                                                          # None: the arm mode's Reset is taken back to the home position through it
+        self.mount = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]            # robot <- case: how the IMU sits on its link (kinematics.mount_matrix; 0.8.85)
+        self._C = None                                                              # robot <- the IMU's world, found at Reset from the chain and the mount
+        self.pairs = collections.deque(maxlen=PAIRS_N)                              # (t, Rc, R) while a chain is there: the Align button's data (0.8.85)
+        self._pair_t = None
+        self.mount_err_deg = None                                                   # the mount check: gravity as the IMU sees it against the chain's prediction
         self.t0 = None; self.reset_t = None; self._last_t = None; self._last_id = None
-        self.samples = 0; self.running = False; self.ok = False; self.error = ""; self._rates = []
+        self.samples = 0; self.running = False; self.ok = False; self.error = ""; self._rates = []; self._atts = []; self._drates = []
         self.taps = []                                                              # callables fed every sample dict (the test's IMU log)
+        self.truth = collections.deque()                                            # (t, (x, y, z) m, tracker frame): where the simulator really put the IMU (0.8.81)
         self._stop = threading.Event(); self._thread = None
 
     # ---- control
@@ -307,8 +342,8 @@ class ImuTrack:
         """Velocity and position back to zero, the g-force statistics cleared, the bias measured anew: hold the IMU still for half a second."""
         now = time.monotonic() if now is None else now
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
-        self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = now + BIAS_S; self._rates = []; self._recent = []
-        self._R0 = None; self._pos_prev = None                                      # the arm mode starts over from the attitude now
+        self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = now + BIAS_S; self._rates = []; self._recent = []; self._atts = []; self._drates = []
+        self._R0 = None; self._pos_prev = None; self._C = None                      # the arm mode starts over from the attitude now
         for st in self.stats.values():
             st.reset()
         self.reset_t = now
@@ -323,6 +358,33 @@ class ImuTrack:
         if new != self.mode:
             self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]; self._R0 = None; self._pos_prev = None
         self.mode = new
+
+    def set_mount(self, m):
+        """robot <- case, the IMU's mount on its link (kinematics.mount_matrix); the arm mode starts over."""
+        self.mount = [[float(v) for v in row] for row in m]; self._R0 = None; self._C = None; self._pos_prev = None
+
+    def align(self, min_deg=5.0):
+        """The mount from the motion recorded (kinematics.align_mount over the (chain, IMU) pairs): the result dict, or None when the
+        motion has not turned about two different axes yet - run Find Home All (hip and bow) and press Align again."""
+        from .kinematics import align_mount
+        res = align_mount([(Rc, R) for _, Rc, R in list(self.pairs)], min_deg)
+        if res is not None:
+            self.set_mount(res["mount"])
+        return res
+
+    def track_rows_since(self, t0=None):
+        """[(t, x, y, z, roll, pitch, yaw, vx, vy, vz), ...] of the position estimate since t0 (tracker frame, m, deg, m/s), every
+        sample, t the host's monotonic clock: for the track files (0.8.86: the velocity estimate too)."""
+        newest = self.hist.newest_t()
+        if newest is None:
+            return []
+        ts, cols = self.hist.rows(t0, None, ["pos_x", "pos_y", "pos_z", "att_roll", "att_pitch", "att_yaw", "vel_x", "vel_y", "vel_z"])
+        out = []
+        for i, t in enumerate(ts):
+            x, y, z = cols["pos_x"][i], cols["pos_y"][i], cols["pos_z"][i]
+            if x == x and y == y and z == z:
+                out.append((t, x, y, z, cols["att_roll"][i], cols["att_pitch"][i], cols["att_yaw"][i], cols["vel_x"][i], cols["vel_y"][i], cols["vel_z"][i]))
+        return out
 
     def set_lever(self, lever):
         """The lever from the joint to the IMU, in the IMU's reported axes, meters (the arm mode)."""
@@ -369,6 +431,7 @@ class ImuTrack:
 
     def feed(self, t, r) -> Optional[Dict[str, float]]:
         """One reading at time t (monotonic seconds): the channels appended, or None when the reading is not new or not ok."""
+        from .kinematics import robot_to_track
         self.ok = bool(r.get("ok"))
         if not self.ok:
             return None
@@ -401,6 +464,23 @@ class ImuTrack:
                 v["aacc_" + ax] = sum((p[0] - tm) * (p[1][i] - m_) for p in self._rates) / den if den > 0 else 0.0
         else:
             v.update({"aacc_x": 0.0, "aacc_y": 0.0, "aacc_z": 0.0})
+        # the attitude's own rates and accelerations (0.8.87): pitch, roll and yaw unwrapped, their slope over the last AACC_WINDOW
+        # samples, and the slope of that - the joint's angular velocity and acceleration when the joint turns about one of the
+        # attitude's axes (the hip: yaw; the bow: pitch), where the gyro's x, y, z rates are about the case's axes
+        ang = [rpy[1], rpy[0], rpy[2]]                                      # pitch, roll, yaw
+        if self._atts:
+            prev = self._atts[-1][1]
+            ang = [a + 360.0 * round((p - a) / 360.0) for a, p in zip(ang, prev)]   # unwrapped against the last sample
+        self._atts.append((t, ang))
+        if len(self._atts) > AACC_WINDOW:
+            self._atts.pop(0)
+        drate = _slopes(self._atts)
+        self._drates.append((t, drate))
+        if len(self._drates) > AACC_WINDOW:
+            self._drates.pop(0)
+        dacc = _slopes(self._drates)
+        for i, ax in enumerate(("pitch", "roll", "yaw")):
+            v["drate_" + ax] = drate[i]; v["dacc_" + ax] = dacc[i]
         if C is not None:
             raw = S._mul(R, C)                                              # world <- sensor: body = C * sensor
             rr, rp, ry = S.quat_to_rpy(*S.matrix_to_quat(raw))
@@ -451,12 +531,40 @@ class ImuTrack:
         v.update({"lin_x": lin[0], "lin_y": lin[1], "lin_z": lin[2], "gl_x": gl[0], "gl_y": gl[1], "gl_z": gl[2], "gl_vec": math.sqrt(sum(x * x for x in gl))})
         # dead reckoning: the velocity and position integrated; held when still; in the shaker mode both leak back toward zero (the
         # still position is the origin), so a vibration shows at its amplitude and a drift dies away instead of running off
+        Rc = None
+        if self.chain_fn is not None and (self._pair_t is None or t - self._pair_t >= 1.0 / PAIRS_HZ or self.mode == "arm" and self._R0 is None):
+            try:
+                Rc = self.chain_fn()                                                # robot <- link, from the motors
+            except Exception:
+                Rc = None
+            if Rc is not None:
+                self._pair_t = t; self.pairs.append((t, Rc, R))
+                # the mount check: gravity as the IMU reports it (its world z, down, seen in the case) against what the chain and the
+                # configured mount predict (the robot's -Y seen in the case); the angle between them is the mount's roll / pitch error
+                g_imu = S.apply(S.transpose(R), (0.0, 0.0, 1.0))
+                Rcm = _mmul(Rc, self.mount)
+                g_pred = S.apply(S.transpose(Rcm), (0.0, -1.0, 0.0))
+                c = max(-1.0, min(1.0, sum(a * b for a, b in zip(g_imu, g_pred))))
+                self.mount_err_deg = math.degrees(math.acos(c))
         if self.mode == "arm":
-            # the IMU rides on a lever from a joint: its position is the lever turned by the attitude, from where it was at Reset
+            # the IMU rides on a lever from a joint: its position is the lever turned by the link's rotation since home. With a chain the
+            # rotation is found in the robot frame: R = C^T Rc M (C: robot <- the IMU's world, M: robot <- case, the mount), C is fixed at
+            # Reset from the chain's Rc and the mount, and from then on Rc_est = C R M^T, pos = Rc_est L - L (robot frame; 0.8.85). Without
+            # a chain the IMU's world is taken as the robot frame and the turn is measured from Reset, as before.
             if self._R0 is None:
-                self._R0 = R
-            p0 = S.apply(self._R0, self.lever); p1 = S.apply(R, self.lever)
-            pos = [p1[i] - p0[i] for i in range(3)]
+                self._R0 = R; self._C = None
+                if Rc is not None:
+                    self._C = _mmul(_mmul(Rc, self.mount), _mtr(R))
+            if self._C is not None:
+                from .kinematics import track_to_robot
+                Rc_est = _mmul(_mmul(self._C, R), _mtr(self.mount))
+                L = track_to_robot(self.lever)
+                p1 = S.apply(Rc_est, L)
+                pos = list(robot_to_track([p1[i] - L[i] for i in range(3)]))
+            else:
+                Rrel = _mmul(R, _mtr(self._R0))                                     # the turn since Reset, in the IMU's world
+                p0 = self.lever; p1 = S.apply(Rrel, self.lever)
+                pos = [p1[i] - p0[i] for i in range(3)]
             if dt > 0 and self._pos_prev is not None:
                 self.vel = [(pos[i] - self._pos_prev[i]) / dt for i in range(3)]
             self.pos = pos; self._pos_prev = pos
@@ -477,6 +585,15 @@ class ImuTrack:
         if self.t0 is None:
             self.t0 = t
         self.hist.append(t, v); self.samples += 1
+        tp = r.get("true_pos_mm")
+        if tp is not None:                                                         # the simulator's ground truth, kept beside the estimate
+            try:
+                from .kinematics import robot_to_track
+                self.truth.append((t, tuple(c / 1000.0 for c in robot_to_track(tp))))
+                while self.truth and t - self.truth[0][0] > self.keep_s * 4:
+                    self.truth.popleft()
+            except Exception:
+                pass
         v["t"] = t; v["still"] = 1 if still else 0
         for fn in list(self.taps):
             try:
@@ -499,6 +616,10 @@ class ImuTrack:
             return []
         _, cols = self.hist.rows(newest - seconds, None, ["pos_x", "pos_y", "pos_z"])
         return [(x, y, z) for x, y, z in zip(cols["pos_x"], cols["pos_y"], cols["pos_z"]) if x == x and y == y and z == z]
+
+    def truth_since(self, t0=None):
+        """The simulator's true IMU path since t0 (empty for a real IMU)."""
+        return [p for ts, p in self.truth if t0 is None or ts >= t0]
 
     def track_since(self, t0=None):
         """The position estimate since time t0 (monotonic seconds; None: all that is kept), at most a few hundred points."""

@@ -132,6 +132,7 @@ def read_ulog(path: str) -> Dict:
 # ------------------------------------------------------------------------------------------------------------ the IMU log of a test
 IMU_FIELDS = ["uint64_t timestamp", "float att_pitch", "float att_roll", "float att_yaw", "float cal_pitch", "float cal_roll", "float cal_yaw",
               "float raw_pitch", "float raw_roll", "float raw_yaw", "float rate_x", "float rate_y", "float rate_z", "float aacc_x", "float aacc_y", "float aacc_z",
+              "float drate_pitch", "float drate_roll", "float drate_yaw", "float dacc_pitch", "float dacc_roll", "float dacc_yaw",
               "float acc_x", "float acc_y", "float acc_z", "float g_x", "float g_y", "float g_z", "float g_vec", "float gl_x", "float gl_y", "float gl_z", "float gl_vec",
               "float lin_x", "float lin_y", "float lin_z", "float vel_x", "float vel_y", "float vel_z", "float pos_x", "float pos_y", "float pos_z", "uint8_t still"]
 IMU_NAMES = [f.split(" ", 1)[1] for f in IMU_FIELDS[1:-1]]
@@ -203,8 +204,11 @@ def write_imu_csv(path: str, samples: Sequence[Dict], t0: float) -> int:
     """The same samples as a CSV (t_s then every channel), for a spreadsheet or a quick look."""
     import csv
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    from .analysis import epoch_of, CLOCK_COLS
+    off = epoch_of(0.0)
     with open(path, "w", newline="") as fh:
-        wr = csv.writer(fh); wr.writerow(["t_s"] + IMU_NAMES + ["still"])
+        wr = csv.writer(fh); wr.writerow(["t_s"] + IMU_NAMES + ["still"] + list(CLOCK_COLS))      # 0.8.86: the clocks, as every recording
         for s in samples:
-            wr.writerow(["%.4f" % (s["t"] - t0)] + [("%.6g" % _f(s.get(k))) if _f(s.get(k)) == _f(s.get(k)) else "" for k in IMU_NAMES] + [int(bool(s.get("still", 0)))])
+            wr.writerow(["%.4f" % (s["t"] - t0)] + [("%.6g" % _f(s.get(k))) if _f(s.get(k)) == _f(s.get(k)) else "" for k in IMU_NAMES] + [int(bool(s.get("still", 0)))]
+                        + ["%.4f" % s["t"], "%.4f" % (s["t"] + off)])
     return len(samples)

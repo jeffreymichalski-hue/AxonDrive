@@ -35,7 +35,7 @@ The bar stays in view whichever page or window is showing.
 | **Monitor** | opens the **Monitor** in its own window beside the application window: the motors' and the IMUs' signals plotted live (one Monitor for every source since 0.8.79; its own window since 0.8.80) |
 | **Analyze** | opens the **Analyze** window beside the application window: a run's step-response analysis - the table over the step moves, the criteria, the PD tuning read-out, the IMU plot (0.8.81) |
 | **Configure** | opens the application in **developer mode**, on the **Robots** page (the robot first): the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
-| **Settings** | opens the **Settings** window: the default mode, the units and the color theme (how AxonDrive starts and looks on this computer; not robot parameters) |
+| **Settings** | opens the **Settings** window: the default mode, the units, the color theme and the track file format (how AxonDrive starts, looks and saves on this computer; not robot parameters) |
 | **Close** | shuts AxonDrive down in order: every motor is brought to a stop and de-energized first |
 | **Help** | this help (the last tile, under Settings and Close) |
 
@@ -70,7 +70,7 @@ The title bar says Configure (developer mode) or Test (user mode). The **Mode** 
 
 ### The simulator window
 
-With `--sim`, selecting the simulated motors opens a separate window, always on top, with a **drawn actuator for every simulated motor selected**, each under its motor's name: for the arm, two linear stages (ML_001, ML_002) and one rotary (MR_003). Each drawing follows its own motor live - the position, the target once a drive is enabled, the stops and center found, the effort and ENABLED / off - in degrees or radians for the rotary and millimeters or inches for the linear ones (the Units button). With one motor selected there is one drawing. The window has the same banner and E-STOP row as the others, and the **Simulator view** button on the application's top row brings it back if it was closed. Without a selected simulated motor it says so.
+With `--sim`, selecting the simulated motors opens a separate window, always on top, with a **drawn actuator for every simulated motor selected**, each under its motor's name: for the arm, two linear stages (ML_001, ML_002) and one rotary (MR_003). Each drawing follows its own motor live - the position, the target once a drive is enabled, the stops and center found, the effort and ENABLED / off - in degrees or radians for the rotary and millimeters or inches for the linear ones (the Units button). With one motor selected there is one drawing. The window has the same banner and E-STOP row as the others, and the **Simulator view** button on the application's top row brings it back if it was closed. Without a selected simulated motor it says so. Under the drawings, the **Simulated IMU errors** panel (0.8.90) injects a mount tilt, a mount offset, a gyro bias and noise into the simulated VN-100 - all zero by default, a perfect sensor on a perfect mount; Apply keeps them for the next start, Zero clears them.
 
 ## 6. Colors
 

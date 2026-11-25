@@ -1,7 +1,7 @@
 {
   "test_id": "tD_TORSO_001",
   "name": "Torso demo: bow steps, then hip rotation steps, measured by the IMU",
-  "description": "The combined torso step demo (0.8.81): zero the IMU on the torso (0, 1200, +100 mm), find both centers, then five bow steps of +-30 mm on the coupled linear pair (Group A) with the Monitor on the linear motor - commanded and measured position and velocity; the IMU's velocity and position estimates on its tab - then the bow to its top (+60 mm) and five hip rotation steps of +-25 deg with the Monitor on the rotary (in degrees), then All motors; home, hold. Pass / fail on the step analysis over all ten steps: overshoot at most 25 %, settling time (2 % band) at most 1.5 s, rise time at most 1 s - placeholders to tune from real runs.",
+  "description": "The combined torso step demo (0.8.81): zero the IMU on the torso (0, 1200, -150 mm: the back plate, forward of the hip axis), find both centers, then five bow steps of +-30 mm on the coupled linear pair (Group A) with the Monitor on the linear motor - commanded and measured position and velocity; the IMU's velocity and position estimates on its tab - then the bow to its top (+60 mm) and five hip rotation steps of +-25 deg with the Monitor on the rotary (in degrees), then All motors; home, hold. Pass / fail on the step analysis over all ten steps: overshoot at most 25 %, settling time (2 % band) at most 1.5 s, rise time at most 1 s - placeholders to tune from real runs.",
   "type": "sequential",
   "dut": {
     "name": "TORSO_DEMO",
@@ -109,7 +109,7 @@
           "lever_mm": [
             0.0,
             1200.0,
-            100.0
+            -150.0
           ]
         }
       }
@@ -270,7 +270,7 @@
           "lever_mm": [
             0.0,
             1200.0,
-            100.0
+            -150.0
           ]
         }
       }
@@ -410,7 +410,7 @@
           "lever_mm": [
             0.0,
             1200.0,
-            100.0
+            -150.0
           ]
         }
       }
@@ -506,7 +506,7 @@
     "lever_mm": [
       0.0,
       1200.0,
-      100.0
+      -150.0
     ]
   }
 }

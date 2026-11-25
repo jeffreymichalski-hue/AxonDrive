@@ -724,6 +724,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.sim_body = ttk.Frame(w); self.sim_body.pack(fill="both", expand=True)
             ttk.Label(w, text="red: hard stops   orange: move limits   green: center   teal: target   -   follows the simulated actuators live; leave it open while using the Move or Test page",
                       foreground=MUTED).pack(anchor="w", padx=6, pady=(0, 4))
+            self._build_sim_error_panel(w)
             w.protocol("WM_DELETE_WINDOW", w.withdraw)          # hide; the header button brings it back
             self.sim_win = w
             self.sim_views = []
@@ -731,12 +732,83 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.sim_win.deiconify(); self.sim_win.lift()
         self._sim_sync_views()
 
+    def _sim_imu(self):
+        """The simulated external VN-100 (the Sensors page makes it), or None."""
+        try:
+            from . import config_pages as CP
+            return getattr(self.page_widgets[CP.PAGE["sensors"]], "sim_imu", None)
+        except Exception:
+            return None
+
+    def _build_sim_error_panel(self, w):
+        """IMU errors (0.8.90): what the simulated VN-100 gets wrong that the robot model does not know - a mount tilt, a mount offset,
+        a gyro bias and noise. All zero by default (a perfect sensor on a perfect mount); Apply injects them and keeps them in the
+        settings file for the next start; Zero clears them. The Monitor's mount check and Align mount, and the track against the
+        simulator's true path, then show what each error does."""
+        from . import motion as _motion
+        box = ttk.LabelFrame(w, text="Simulated IMU errors (the model does not know these)"); box.pack(fill="x", padx=6, pady=(0, 6))
+        e = (_motion.load_settings().get("sim_imu_errors") or {})
+        self.v_sim_err = {}
+        rows = (("Mount tilt roll / pitch / yaw (deg)", "tilt_rpy_deg", 3, (0.0, 0.0, 0.0)), ("Mount offset X / Y / Z (mm)", "offset_mm", 3, (0.0, 0.0, 0.0)),
+                ("Gyro bias x / y / z (rad/s)", "gyro_bias", 3, (0.0, 0.0, 0.0)), ("Accelerometer noise (m/s², 1 sigma)", "noise", 1, (0.0,)))
+        for i, (lab, key, n, dflt) in enumerate(rows):
+            ttk.Label(box, text=lab).grid(row=i, column=0, sticky="w", padx=(6, 8), pady=1)
+            vals = e.get(key, dflt)
+            vals = list(vals) if isinstance(vals, (list, tuple)) else [vals]
+            self.v_sim_err[key] = []
+            for j in range(n):
+                v = tk.StringVar(value="%g" % float(vals[j] if j < len(vals) else 0.0))
+                ttk.Entry(box, textvariable=v, width=8).grid(row=i, column=1 + j, padx=2, pady=1)
+                self.v_sim_err[key].append(v)
+        bar = ttk.Frame(box); bar.grid(row=len(rows), column=0, columnspan=4, sticky="w", padx=6, pady=(4, 4))
+        ttk.Button(bar, text="Apply", style="Green.TButton", command=self._apply_sim_errors).pack(side="left")
+        ttk.Button(bar, text="Zero", command=self._zero_sim_errors).pack(side="left", padx=6)
+        self.lbl_sim_err = ttk.Label(bar, text="", foreground=MUTED); self.lbl_sim_err.pack(side="left", padx=6)
+        self._show_sim_errors()
+
+    def _sim_error_values(self):
+        out = {}
+        for key, vars_ in self.v_sim_err.items():
+            vals = []
+            for v in vars_:
+                try:
+                    vals.append(float(v.get() or 0.0))
+                except ValueError:
+                    vals.append(0.0)
+            out[key] = vals[0] if key == "noise" else vals
+        return out
+
+    def _apply_sim_errors(self):
+        from . import motion as _motion
+        e = self._sim_error_values()
+        _motion.save_settings({"sim_imu_errors": e})
+        imu = self._sim_imu()
+        if imu is not None:
+            imu.set_errors(e["tilt_rpy_deg"], e["offset_mm"], e["gyro_bias"], e["noise"])
+        self.log("simulator: IMU errors %s%s" % (("tilt %s deg, offset %s mm, gyro bias %s rad/s, noise %g m/s2" % (e["tilt_rpy_deg"], e["offset_mm"], e["gyro_bias"], e["noise"])),
+                                                 "" if imu is not None else " (kept for when the simulated IMU is made: open the Sensors page)"))
+        self._show_sim_errors()
+
+    def _zero_sim_errors(self):
+        for vars_ in self.v_sim_err.values():
+            for v in vars_:
+                v.set("0")
+        self._apply_sim_errors()
+
+    def _show_sim_errors(self):
+        e = self._sim_error_values()
+        perfect = not any(e["tilt_rpy_deg"]) and not any(e["offset_mm"]) and not any(e["gyro_bias"]) and not e["noise"]
+        try:
+            self.lbl_sim_err.configure(text="perfect sensor, perfect mount" if perfect else "errors injected", foreground=OK if perfect else WARN)
+        except Exception:
+            pass
+
     def _sim_height(self, n):
         try:
             cap = max(420, self.winfo_screenheight() - 140)
         except Exception:
             cap = 900
-        return min(cap, 150 + n * (self.SIM_VIEW_H + 22))
+        return min(cap, 290 + n * (self.SIM_VIEW_H + 22))
 
     def _sim_sync_views(self):
         """One drawing per simulated motor, in selection order, each under its motor's name; rebuilt when the selected motors change."""

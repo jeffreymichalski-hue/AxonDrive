@@ -48,6 +48,8 @@ def test_recorder_captures_the_whole_test_and_analysis_finds_the_tracking_error(
     files = rec.stop()
     f = files["ML_001"]; assert f["path"].endswith("_monitor_ML_001.csv") and f["rows"] == 1200 and f["drive"] == "rotary"      # only what happened during the test
     t, cols = AN.read_csv(f["path"]); assert len(t) == 1200 and abs(t[-1] - 2.9975) < 1e-6 and set(cols) == set(m.hist)
+    head = open(f["path"]).readline().strip().split(","); assert head[-2:] == ["t_mono_s", "t_epoch_s"]               # 0.8.86: the clocks per row, dropped by read_csv
+    row = open(f["path"]).read().splitlines()[1].split(","); assert float(row[-1]) - float(row[-2]) > 1.7e9
     a = AN.analyze(t, cols, "rotary")
     tr = a["tracking"]["actuator__position__fxp_rad"]
     assert abs(tr["max_abs"] - 0.01) < 1e-6 and abs(tr["rms"] - 0.01) < 1e-6 and tr["label"] == "Output position tracking error" and tr["unit"] == "rad"

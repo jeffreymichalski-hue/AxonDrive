@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.81"
+__version__ = "0.8.90"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -1775,12 +1775,14 @@ class AxonMaster:
             ts = list(self.hist_t)
             keys = sorted(names or self.hist.keys())
             cols = {k: list(self.hist[k]) for k in keys if k in self.hist}
+        from .analysis import epoch_of, CLOCK_COLS
+        off = epoch_of(0.0)
         with open(path, "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["t_s"] + keys)
+            w.writerow(["t_s"] + keys + list(CLOCK_COLS))                    # 0.8.86: the host's monotonic and wall clocks per row, so the files of one run line up
             t0 = ts[0] if ts else 0.0
             for i, t in enumerate(ts):
-                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % cols[k][i]) if k in cols and i < len(cols[k]) else "" for k in keys])
+                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % cols[k][i]) if k in cols and i < len(cols[k]) else "" for k in keys] + ["%.4f" % t, "%.4f" % (t + off)])
         return len(ts)
 
     POS_RAIL = 32760   # int16 counts: at or beyond this the actuator position telemetry is saturated

@@ -175,6 +175,68 @@
       "att_roll",
       "att_yaw"
     ],
-    "window_s": 10.0
+    "window_s": 10.0,
+    "track_mode": "arm",
+    "lever_mm": [
+      0.0,
+      1200.0,
+      -150.0
+    ]
+  },
+  "robot_model": {
+    "frame": "origin at the hip rotary's center of rotation; X right, Y up, Z out of the back (right-handed)",
+    "joints": [
+      {
+        "id": "hip_yaw",
+        "label": "Hip rotation",
+        "motor": "MR_003",
+        "type": "revolute",
+        "origin_mm": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      {
+        "id": "bow",
+        "label": "Torso bow",
+        "motors": [
+          "ML_001",
+          "ML_002"
+        ],
+        "type": "pushrod",
+        "origin_mm": [
+          0.0,
+          50.0,
+          0.0
+        ],
+        "axis": [
+          -1.0,
+          0.0,
+          0.0
+        ],
+        "arm_mm": 150.0,
+        "note": "arm_mm is a placeholder: the actuator's moment arm about the pivot (travel / arm = bow angle); the axis is -X so that extending the pair bows the torso forward (toward -Z) - flip it if the rig bows the other way"
+      }
+    ],
+    "imu": {
+      "mount_mm": [
+        0.0,
+        1200.0,
+        -150.0
+      ],
+      "link": "bow",
+      "mount_rpy_deg": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "note": "mount_rpy_deg: the case's roll, pitch, yaw from level; [0, 0, 0] (level) is right for the simulator. The VN-100 as photographed on the torso (printed X to the robot's left, Y up, Z into the plate) is [270, 0, 270]: set it with the Sensors page's ORIENTATION and Save orientation, then refine with the Monitor's Align mount after a Find Home All and Save System Config. The IMU's own stored orientation (Sensors page, Write to IMU) stays 'No rotation'; the mount lives here."
+    }
   }
 }
