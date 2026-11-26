@@ -80,11 +80,17 @@ def draw(kind, size=22, S=4):
             d.polygon(poly, outline=WHITE, width=lw2)
         if face == "home":
             d.ellipse([pt(6.5, 11.5), pt(9.5, 14.5)], fill=WHITE)
-    elif kind == "save_track":                              # a floppy with an arc across its label: the track to a file
-        d.rectangle([pt(3, 3), pt(19, 19)], outline=WHITE, width=lw)
-        d.rectangle([pt(7, 3), pt(15, 8)], fill=WHITE)
-        d.arc([pt(5, 9), pt(17, 21)], start=200, end=340, fill=WHITE, width=int(2 * k))
-        d.ellipse([pt(15, 10.5), pt(18, 13.5)], fill=WHITE)
+    elif kind == "load_track":                              # the same sheet with an arrow coming out of it to the right: a track from a file (0.8.94)
+        d.rectangle([pt(4, 2), pt(15, 20)], outline=WHITE, width=lw)
+        d.rectangle([pt(6.5, 1), pt(12.5, 4)], fill=WHITE)
+        d.arc([pt(5.5, 8), pt(14.5, 20)], start=195, end=345, fill=WHITE, width=int(2 * k))
+        d.line([pt(11, 14), pt(20, 14)], fill=WHITE, width=int(2.4 * k))
+        d.line([pt(16.5, 10.5), pt(20, 14), pt(16.5, 17.5)], fill=WHITE, width=int(2.4 * k), joint="curve")
+    elif kind == "save_track":                              # the Moves page's sheet (save_test) with a track's arc and its dot on it: the track to a file (0.8.94)
+        d.rectangle([pt(4, 2), pt(18, 20)], outline=WHITE, width=lw)
+        d.rectangle([pt(7.5, 1), pt(14.5, 4)], fill=WHITE)
+        d.arc([pt(5.5, 8), pt(16.5, 22)], start=195, end=345, fill=WHITE, width=int(2.2 * k))
+        d.ellipse([pt(13.5, 8.5), pt(16.5, 11.5)], fill=WHITE)
     elif kind == "align":                                   # a tilted square snapping onto an upright one: the mount measured
         d.rectangle([pt(6, 6), pt(16, 16)], outline=WHITE, width=lw)
         cx, cy, r = 11, 11, 7.8
@@ -101,6 +107,6 @@ def draw(kind, size=22, S=4):
 
 if __name__ == "__main__":
     for kind in ("pause", "record", "zoom_in", "zoom_out", "newest", "rescan", "cfg", "save_test", "auto_zoom", "find_home", "go_home", "find_home_all", "go_home_all",
-                 "view_front", "view_back", "view_left", "view_right", "view_top", "view_bottom", "view_home", "save_track", "align"):
+                 "view_front", "view_back", "view_left", "view_right", "view_top", "view_bottom", "view_home", "save_track", "load_track", "align"):
         p = os.path.join(HERE, "images", "icon_%s.png" % kind)
         draw(kind).save(p); print("wrote", p)

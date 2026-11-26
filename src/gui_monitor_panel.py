@@ -362,15 +362,16 @@ class Track3D(tk.Canvas):
             return "home"
         return "turn %+.0f deg, tilt %+.0f deg" % (self.view[0], self.view[1])
 
-    def draw(self, points, title="", kept=(), truth=(), origin_shown=True):
+    def draw(self, points, title="", kept=(), truth=(), origin_shown=True, loaded=(), loaded_label=""):
         """points: the track since the last clear; kept: earlier tracks (one list each), drawn dimmer behind it; truth: the simulator's
         real path over the same time (white, dashed) so the estimate can be judged against it. All in the tracker frame (m). With Auto
         zoom the view centers on the paths and the robot frame's axes - which run from the origin (the hip rotary's center, 0.8.84)
         through the motion's extent along each of them: +X as wide as the path goes, +Y as high, +Z as long, a negative reach dashed -
-        and fits them. origin_shown False (Re-zero at home): the origin is the home position."""
+        and fits them. origin_shown False (Re-zero at home): the origin is the home position. loaded: a track read from a file
+        (Load track, 0.8.94), amber, drawn under everything else so the live track can be laid over it; loaded_label names it."""
         from .gui_sensors import AX_COLORS
         from .kinematics import robot_to_track, track_to_robot, project_robot
-        self._last = (points, title, kept, truth, origin_shown)
+        self._last = (points, title, kept, truth, origin_shown, loaded, loaded_label)
         self.delete("all"); w = int(self.winfo_width() or int(self["width"])); h = int(self.winfo_height() or int(self["height"]))
         if w < 40 or h < 40:
             w, h = 300, 300
@@ -378,10 +379,12 @@ class Track3D(tk.Canvas):
         self.create_text(8, 6, anchor="nw", text=title or "3-D track (position estimate)", fill="#adb5bd", font=("TkDefaultFont", 9, "bold"))
         self.create_text(w - 8, 6, anchor="ne", text="robot frame: +X right  +Y up  +Z out of the back   view: %s" % self._view_name(), fill="#6c7a89", font=("TkFixedFont", 8))
         kept = [k for k in kept if k]
-        if not points and not kept:
+        if not points and not kept and not loaded:
             self._region = None
             self.create_text(w * 0.5, h * 0.5, text="no track yet", fill="#8a949b"); return
-        allpts = [p for k in kept for p in k] + list(points) + list(truth)
+        kept = [IT.thin(k) for k in kept]                                         # 0.8.94: thinned once, here, so a long recording costs the
+        points = IT.thin(points); truth = IT.thin(truth); loaded = IT.thin(loaded)   # same per redraw as a short one (the GUI tick starved at 10 000 points: the deadman tripped)
+        allpts = [p for k in kept for p in k] + list(points) + list(truth) + list(loaded)
         rob = [track_to_robot(p) for p in allpts]                                 # the paths in the robot frame
         reach = [(min(min(r[i] for r in rob), 0.0), max(max(r[i] for r in rob), 0.0)) for i in range(3)]
         span = max(hi - lo for lo, hi in reach) or 1e-3
@@ -413,6 +416,13 @@ class Track3D(tk.Canvas):
         def sr(q):                                                                # a robot-frame point to canvas coordinates
             x, y, _ = project_robot([q[i] - c[i] for i in range(3)], view)
             return cx + x * scale, cy + y * scale
+        if loaded:                                                                # the track loaded from a file: amber, underneath
+            coords = []
+            for p in IT.thin(loaded):
+                coords.extend(sp(p))
+            if len(coords) >= 4:
+                self.create_line(*coords, fill="#e8a33d", width=2)
+            self.create_text(8, h - 8, anchor="sw", text="amber: %s" % (loaded_label or "the track loaded"), fill="#e8a33d", font=("TkFixedFont", 8))
         for k in kept:                                                            # the tracks kept, dimmer, oldest first
             coords = []
             for p in IT.thin(k):
@@ -468,6 +478,8 @@ class MonitorPanel(ttk.Frame):
         self.sources = []                                       # [("motor", mo) | ("all", None) | ("imu", imu)], the tabs' order
         self.src = None
         self.rec = None                                         # the ImuRecorder of the IMU shown
+        self.loaded_track = None                                # (label, points in the tracker frame, m): a track file shown under the live one (0.8.94)
+        self._ticks = 0                                         # the panel's ticks: the 3-D track is redrawn on every other one (0.8.94)
         self.motor_vars = {}; self.imu_vars = {}                # signal name -> BooleanVar of the list: ticked = shown for the source picked
         self.sel = {}                                           # source id -> {"shown": [names], "hidden": [names]}: the selection, per source (0.8.80)
         self._seen = set()                                      # the sources shown so far (the first time starts on the default set)
@@ -629,6 +641,8 @@ class MonitorPanel(ttk.Frame):
         self._ibutton(trow, "t_zoom_out", "zoom_out", "Zoom out", lambda: self._track_zoom(2.0)).pack(side="left", padx=3)
         self._ibutton(trow, "t_auto", "auto_zoom", "Auto zoom on", self._track_autozoom, "Green.TButton").pack(side="left", padx=3)
         self._ibutton(trow, "t_save", "save_track", "Save track", self._save_track).pack(side="left", padx=(10, 3))
+        self._ibutton(trow, "t_load", "load_track", "Load track", self._load_track).pack(side="left", padx=3)          # 0.8.94
+        self.btn_unload = ttk.Button(trow, text="x", width=2, command=self._unload_track)                               # shown while a track is loaded
         self.trow = trow
         ttk.Separator(trow, orient="vertical").pack(side="left", fill="y", padx=(8, 5), pady=2)
         for name, label in (("front", "Front"), ("back", "Back"), ("left", "Left"), ("right", "Right"), ("top", "Top"), ("bottom", "Bottom"), ("home", "Home view")):
@@ -1203,7 +1217,7 @@ class MonitorPanel(ttk.Frame):
 
     def _save_track(self):
         """Save track: the track being drawn (and the simulator's true path) to tracks/<date_time>_<system>_track.<ext> in the format the
-        Settings page chooses (trackfile.FORMATS), robot frame, mm; no dialog - the name says when and which system (0.8.85)."""
+        Settings page chooses (trackfile.FORMATS), robot frame, mm; a file dialog with that name filled in, so it can be changed (0.8.92)."""
         from . import trackfile as TF
         from . import appsettings as A
         if self.rec is None:
@@ -1214,12 +1228,22 @@ class MonitorPanel(ttk.Frame):
         except Exception:
             sysname = "no_system"
         d = self.app._data_dir("tracks")
-        path = os.path.join(d, "%s_%s_track.%s" % (time.strftime("%Y%m%d_%H%M%S"), sysname, TF.FORMATS[fmt]["ext"]))
+        name = "%s_%s_track.%s" % (time.strftime("%Y%m%d_%H%M%S"), sysname, TF.FORMATS[fmt]["ext"])
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(defaultextension="." + TF.FORMATS[fmt]["ext"], initialdir=d, initialfile=name,
+                                            filetypes=[(TF.FORMATS[fmt]["label"], "*." + TF.FORMATS[fmt]["ext"]), ("All files", "*")])   # 0.8.92: the name can be changed
+        if not path:
+            return
         ox, oy, oz = self._track_origin()
         rows = self.rec.track.track_rows_since(self.rec.t0)
         truth = self.rec.track.truth_since(self.rec.t0)
         truth_t = [ts for ts, _ in self.rec.track.truth if self.rec.t0 is None or ts >= self.rec.t0]
-        meta = {"system": sysname, "imu": self.rec.label, "mode": self.rec.track.mode, "lever_mm": self._lever_mm(), "origin": "hip axis" if not self.var_rezero.get() else "home position",
+        try:
+            from .kinematics import model_of
+            mount_note = list(model_of(self.app)["imu"].get("mount_rpy_deg", [0, 0, 0]))
+        except Exception:
+            mount_note = None
+        meta = {"system": sysname, "imu": self.rec.label, "mode": self.rec.track.mode, "lever_mm": self._lever_mm(), "mount_rpy_deg": mount_note, "origin": "hip axis" if not self.var_rezero.get() else "home position",
                 "frame": "robot: X right, Y up, Z out of the back of the torso (right-handed); mm", "axondrive": __import__("src").__version__ if "src" in sys.modules else ""}
         try:
             n = TF.save(path, fmt, rows, list(zip(truth_t, truth)), (ox, oy, oz), meta)
@@ -1264,16 +1288,54 @@ class MonitorPanel(ttk.Frame):
 
     def _redraw_track(self):
         """The 3-D track from the recorder: the estimate, the kept tracks and the simulator's true path, all shifted to the origin chosen."""
+        lname, lpts = self.loaded_track if self.loaded_track else ("", [])
         if self.rec is None:
-            self.track3d.draw([], kept=()); return
+            self.track3d.draw([], kept=(), loaded=lpts, loaded_label=lname); return
         ox, oy, oz = self._track_origin()
         sh = (lambda pts: [(x + ox, y + oy, z + oz) for x, y, z in pts]) if (ox or oy or oz) else (lambda pts: pts)
-        self.track3d.draw(sh(self.rec.points()), kept=[sh(k) for k in self.rec.kept], truth=sh(self.rec.truth()), origin_shown=not self.var_rezero.get())
+        self.track3d.draw(sh(self.rec.points()), kept=[sh(k) for k in self.rec.kept], truth=sh(self.rec.truth()), origin_shown=not self.var_rezero.get(),
+                          loaded=lpts, loaded_label=lname)
 
     def clear_tracks(self, reset=False):
+        """Clear tracks: the live tracks go (a loaded file stays until its x is pressed, so a run can be drawn over it again)."""
         if self.rec is not None:
             self.rec.clear_tracks(reset)
-        self.track3d.draw([], kept=())
+        self._redraw_track()
+
+    def _load_track(self):
+        """Load track (0.8.94): a saved track file - csv, TUM txt, ply or pcd, as Save track writes them, or one replayed by
+        tools/retrack.py - drawn in amber under the live track, as its file has it (the robot frame about the file's origin), so the
+        run being drawn can be laid over a saved one: the simulator's Find Home over the rig's. The x beside the button takes it off."""
+        import os
+        from tkinter import filedialog
+        from . import trackfile as TF
+        from .kinematics import robot_to_track
+        d = self.app._data_dir("tracks")
+        path = filedialog.askopenfilename(initialdir=d, filetypes=[("Track files", "*.csv *.txt *.ply *.pcd"), ("All files", "*")])
+        if not path:
+            return
+        try:
+            rows, truth, meta = TF.load(path)
+        except Exception as e:
+            self.app.log("load track: %s: %s" % (os.path.basename(path), e)); return
+        pts = [tuple(robot_to_track((x / 1000.0, y / 1000.0, z / 1000.0))) for _, x, y, z in rows]      # the file is the robot frame, mm; the view takes the tracker frame, m
+        name = os.path.basename(path)
+        self.loaded_track = ("%s (%d points%s)" % (name, len(pts), (", mount %s" % meta["mount_rpy_deg"].split(" (")[0]) if meta.get("mount_rpy_deg") else ""), pts)
+        self.app.log("load track: %s: %d points%s%s" % (name, len(pts), (", %d true" % len(truth)) if truth else "", (", " + ", ".join("%s %s" % (k, meta[k]) for k in ("system", "mode", "lever_mm", "mount_rpy_deg") if k in meta)) if meta else ""))
+        self._show_loaded(); self.track3d.auto = True; self.track3d.ext = None; self._redraw_track()
+
+    def _unload_track(self):
+        self.loaded_track = None; self._show_loaded(); self._redraw_track()
+
+    def _show_loaded(self):
+        """The x that takes the loaded track off: shown only while one is loaded."""
+        b = getattr(self, "btn_unload", None)
+        if b is None:
+            return
+        if self.loaded_track:
+            b.pack(side="left", padx=(0, 3), after=self.ibuttons["t_load"][0].master)
+        else:
+            b.pack_forget()
 
     def _track_zoom(self, factor):
         """Zoom in / out of the 3-D track: the view holds that width (Auto zoom goes off) until Auto zoom is pressed again."""
@@ -1608,6 +1670,7 @@ class MonitorPanel(ttk.Frame):
         if self._closed:
             return
         period = 100
+        self._ticks += 1
         try:
             if self.winfo_ismapped():
                 now = time.monotonic()
@@ -1642,7 +1705,7 @@ class MonitorPanel(ttk.Frame):
                                 for col, _ in self.STAT_COLS:
                                     v = st[col]
                                     self.stat_labels[(key, ax, col)].configure(text=("%+.3f" % v) if v == v else "-")
-                    if self._right_shown:
+                    if self._right_shown and (self._ticks % 2 == 1):               # the 3-D track at 5 Hz (0.8.94): half the tick's work
                         self._redraw_track()
                     if tr.reset_t is not None:
                         since = time.monotonic() - tr.reset_t

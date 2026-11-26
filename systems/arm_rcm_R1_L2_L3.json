@@ -3,7 +3,7 @@
   "robot": "torso_arm",
   "motors": [
     {
-      "id": "MR_001",
+      "id": "MR_003",
       "type": "rotary",
       "part": "RB430",
       "name": "MR_003",
@@ -56,16 +56,16 @@
       },
       "hold_on_enable": true,
       "manual": {
-        "jog": 10.0,
+        "jog": 3.0,
         "amplitude": 5.0,
         "period_s": 8.0,
-        "ramp_speed": 15.0,
-        "sweep_speed": 4.5,
+        "ramp_speed": 5.0,
+        "sweep_speed": 3.0,
         "margin": 5.0
       }
     },
     {
-      "id": "ML_002",
+      "id": "ML_001",
       "type": "linear",
       "part": "PB320",
       "name": "ML_001",
@@ -144,7 +144,7 @@
       }
     },
     {
-      "id": "ML_003",
+      "id": "ML_002",
       "type": "linear",
       "part": "PB320",
       "name": "ML_002",
@@ -228,14 +228,21 @@
       "skew": 12.0
     }
   },
-  "imus": {
-    "serial:0100133994": {
-      "mount": [
-        270,
-        0,
-        270
-      ]
-    }
+  "monitor": {
+    "source": "imu:serial:100426",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0,
+    "track_mode": "arm",
+    "lever_mm": [
+      0.0,
+      1200.0,
+      -150.0
+    ]
   },
   "robot_model": {
     "frame": "origin at the hip rotary's center of rotation; X right, Y up, Z out of the back (right-handed)",
@@ -266,16 +273,16 @@
         "type": "pushrod",
         "origin_mm": [
           0.0,
-          50.0,
-          0.0
-        ],
-        "axis": [
-          -1.0,
           0.0,
           0.0
         ],
-        "arm_mm": 150.0,
-        "note": "arm_mm is a placeholder: the actuator's moment arm about the pivot (travel / arm = bow angle); the axis is -X so that extending the pair bows the torso forward (toward -Z) - flip it if the rig bows the other way"
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "arm_mm": 44.7,
+        "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm 44.7 fitted from the rig's find-home track of 2026-11-25 (69.7 mm of stroke, 89.3 deg of bow) until the measured moment arm replaces it; the axis is +X: retracting the pair bows the torso forward and down (toward -Z), extending lays it back"
       }
     ],
     "imu": {
@@ -288,53 +295,9 @@
       "mount_rpy_deg": [
         270.0,
         0.0,
-        270.0
+        90.0
       ],
-      "note": "mount_rpy_deg: the case's roll, pitch, yaw from level; [0, 0, 0] (level) is right for the simulator. The VN-100 as photographed on the torso (printed X to the robot's left, Y up, Z into the plate) is [270, 0, 270]: set it with the Sensors page's ORIENTATION and Save orientation, then refine with the Monitor's Align mount after a Find Home All and Save System Config. The IMU's own stored orientation (Sensors page, Write to IMU) stays 'No rotation'; the mount lives here."
+      "note": "mount_rpy_deg: the case's roll, pitch, yaw from level; [0, 0, 0] (level) is right for the simulator. The VN-100 on the torso's plate, label toward the front (photographed from the front: printed X to the robot's right, Y up, Z into the plate toward the back) is [270, 0, 90]: set it with the Sensors page's ORIENTATION and Save orientation, then refine with the Monitor's Align mount after a Find Home All and Save System Config. The IMU's own stored orientation (Sensors page, Write to IMU) stays 'No rotation'; the mount lives here."
     }
-  },
-  "monitor": {
-    "source": "imu:serial:0100133994",
-    "signals": [
-      "att_pitch",
-      "att_roll",
-      "att_yaw",
-      "rate_x",
-      "rate_y",
-      "rate_z"
-    ],
-    "group": "Rates",
-    "selections": {
-      "motor:MR_001": {
-        "shown": [
-          "position_rad",
-          "actuator__velocity__fxp_radps",
-          "motor__effort__a__fxp"
-        ],
-        "hidden": []
-      },
-      "imu:serial:0100133994": {
-        "shown": [
-          "att_pitch",
-          "att_roll",
-          "att_yaw",
-          "rate_x",
-          "rate_y",
-          "rate_z"
-        ],
-        "hidden": []
-      }
-    },
-    "selection_list": false,
-    "window_s": 10.0,
-    "track_mode": "arm",
-    "lever_mm": [
-      0.0,
-      1200.0,
-      -150.0
-    ],
-    "keep_tracks": false,
-    "track_3d": true,
-    "track_rezero": false
   }
 }

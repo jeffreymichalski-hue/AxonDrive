@@ -18,6 +18,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from . import kinematics as K
 from . import sensors as S
 from . import theme as T
 
@@ -186,6 +187,7 @@ class SensorsPage(ttk.Frame):
         self._busy = False
         self._cal = None                                # the running calibration: {"stop": Event, "machine": ..., "kind": ...}
         self._stored = None                             # the mount orientation the IMU stores, as (roll, pitch, yaw), once read
+        self._view_ref = None                           # the live view's reference attitude (0.8.92): the case is drawn as mounted at it, and turns with the IMU from it
         self._stored_m = None                           # and the matrix itself
         self.cal_state = {"gyro": None, "accel": None, "zero": None}    # from what the IMU stores: None unknown, True, False
         self.records = load_records()                   # when each IMU was calibrated here, by serial number
@@ -369,12 +371,11 @@ class SensorsPage(ttk.Frame):
             self.lbl_when[key].configure(text=("Calibrated %s" % when) if when else "")
 
     def _chamfer(self):
-        """Where the box's nose is drawn, and its shape, for the IMU shown - it follows the IMU's side model (see _simulated): the
-        simulated IMU is long in Y with the chamfered nose at the +Y end (its sides are the sensor's own: nose up = +Y up; proven in
-        --sim, not changed); a real IMU is the block as it is held - longer in Y than in X with the nose, the chamfered edge, at +X,
-        since its sides are the body's as it reports them (nose up = +X up, left side = +Y up), so Nose up lifts the chamfer and Left
-        side stands the long side up, as the bench showed."""
-        return ("+y", False) if self._simulated() else ("+x", True)
+        """Where the box's bevelled end is drawn, and its shape, for the IMU shown. One shape for both (0.8.94): the VN-100's case, a
+        little longer in X than in Y, the bevelled end at +X - on the torso (roll 270, yaw 90) it stands on its side, the bevel to the
+        right, the BOTTOM showing from behind - the label on TOP. (The simulated IMU was drawn long in Y with its nose at +Y until
+        0.8.93, the real one with the bevel at -X in 0.8.92-0.8.93.)"""
+        return ("+x", True)
 
     # ------------------------------------------------------------------ mount orientation from the drop-downs
     def _mount_angles(self):
@@ -725,7 +726,7 @@ class SensorsPage(ttk.Frame):
         if new is not self.cur:
             if self._cal is not None:
                 self._wizard_close()                                   # a calibration belongs to the IMU it started on
-            self.cur = new
+            self.cur = new; self._view_ref = None
             self.cal_state = {"gyro": None, "accel": None, "zero": None}
             self._stored = None; self._stored_m = None; self.lbl_mount_stored.configure(text="stored in the IMU: not read yet")
             self._refresh_cards(new.last if new is not None else {})
@@ -826,12 +827,18 @@ class SensorsPage(ttk.Frame):
         R = S.rpy_to_matrix(*rpy) if r.get("ok") else S.rpy_to_matrix(0, 0, 0)
         ch, wide = self._chamfer()
         mr, mp, my = self._mount_angles()
-        Rbox = S._mul(R, S.mount_rotation(mr, mp, my)) if (mr or mp or my) else None      # the block as the case is mounted (0.8.88)
-        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, R, dim=not r.get("ok"), chamfer=ch, wide=wide, Rbox=Rbox, faces_named=True)
+        # 0.8.92: the robot frame, seen from behind the torso (X right, Y up, Z toward you - the Track's Back view, the photographs'):
+        # the case as the ORIENTATION mounts it on the back plate, tilted as the gravity the IMU reports says; the arrows its axes
+        if not r.get("ok"):
+            self._view_ref = None                                                  # the reference: the attitude when the IMU was first seen (as mounted); Set zero and a change of IMU start it over
+        elif self._view_ref is None:
+            self._view_ref = R
+        Rbox, Rax = K.case_in_robot(R, (mr, mp, my), getattr(self, "_stored_m", None), self._view_ref)
+        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, K._mul(K.DRAW_FROM_BEHIND, Rax), dim=not r.get("ok"), chamfer=ch, wide=wide,
+                 Rbox=K._mul(K.DRAW_FROM_BEHIND, Rbox), faces_named=True)
         c.create_text(8, 6, anchor="nw", text=self._imu_name(self.cur) if self.cur else "IMU", fill="#adb5bd", font=("TkFixedFont", 9))
-        c.create_text(w - 8, 6, anchor="ne", text="+X right  +Y toward you  +Z down   (arrows: the axes reported; block: the case as the ORIENTATION mounts it)", fill="#6c7a89", font=("TkFixedFont", 8))
-        if Rbox is not None:
-            c.create_text(w - 8, 20, anchor="ne", text="orientation %s" % S.mount_label(mr, mp, my), fill="#adb5bd", font=("TkFixedFont", 8))
+        c.create_text(w - 8, 6, anchor="ne", text="robot frame from behind: +X right  +Y up  +Z toward you   (block: the case as the ORIENTATION mounts it, turning with the IMU from where it was when first seen; arrows: the axes it reports)", fill="#6c7a89", font=("TkFixedFont", 8))
+        c.create_text(w - 8, 20, anchor="ne", text="orientation %s" % S.mount_label(mr, mp, my), fill="#adb5bd", font=("TkFixedFont", 8))
         if not r.get("ok"):
             c.create_text(w / 2, h - 10, text="no data", fill="#ff6b6b", font=("TkDefaultFont", 9))
 
@@ -1264,6 +1271,7 @@ class SensorsPage(ttk.Frame):
             return
         self._cal = None
         before = machine.mean_rpy()
+        self._view_ref = None                                          # the zero changes what the IMU reports: the live view's reference starts over
         self.cardp["zero"]["msg"].configure(text="Storing the zero in the IMU ...", fg=T.TEXT)
         def fn(imu):
             if hasattr(imu, "tare"):                                   # a VN-100 on USB zeroes itself ($VNTAR) and reports the frame it made

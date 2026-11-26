@@ -1271,7 +1271,7 @@ def test_sensors_page_lists_the_simulated_vn100():
             assert tabs and tabs[-1][2]["text"] == "Simulated VN100  -  simulator"
             assert _drain(app, 3.0, lambda: page._stored is not None)                                            # identity read, then the stored calibration
             assert page._stored == (0, 0, 0) and "No rotation" in page.lbl_mount.opts["text"] and page.cur.serial_no == 100426
-            assert page._chamfer() == ("+y", False)                                                          # the simulated sensor's shape: long, the nose at +Y
+            assert page._chamfer() == ("+x", True)                                                           # 0.8.94: the VN-100's shape for the simulated one too, the bevel at +X
             assert page._rec_key() == "serial:100426"
             page._tick(); assert "serial 100426" in page.lbl_status.opts["text"] and "status OK" in page.lbl_status.opts["text"]
             sim = page.sim_imu; sim.set_errors((1.5, 0.0, 0.0), (0.0, 0.0, 0.0), (0.012, -0.008, 0.004), 0.02)                                     # the classic errors the calibration finds (0.8.90: none by default)
@@ -1317,7 +1317,7 @@ def test_sensors_page_lists_the_simulated_vn100():
             assert page.records["serial:100426"].get("accel")                                                  # (the 1.5 deg between sensor and body is not a bench matter)
             # No rotation (this sensor sits straight) written, then calibrated: the sensor's 1.5 deg is what is stored
             page.v_roll.set("0"); page.v_yaw.set("0"); page._compile_mount(); page._run(page._do_mount, "Write to IMU")
-            assert _drain(app, 3.0, lambda: page._stored == (0, 0, 0)) and page._chamfer() == ("+y", False)
+            assert _drain(app, 3.0, lambda: page._stored == (0, 0, 0)) and page._chamfer() == ("+x", True)
             page._start_accel(); assert page._cal is not None and page._cal["kind"] == "accel" and page._cal["machine"].correct is None
             assert page.segbar.called("pack") and page.banner.opts["text"] == "Ready to calibrate"            # the six bars above the live view
             assert page.cal_buttons["accel"].opts["text"] == "Cancel"
@@ -1991,10 +1991,20 @@ def test_the_monitor_records_the_simulated_vn100():
             assert "t_save" in panel.ibuttons and "align" in panel.ibuttons
             old_dd = G.AxonGui.__dict__["_data_dir"]; G.AxonGui._data_dir = staticmethod(lambda sub: (os.makedirs(os.path.join(tmp, sub), exist_ok=True) or os.path.join(tmp, sub)))
             try:
+                TK.filedialog.save_to = os.path.join(tmp, "tracks", time.strftime("%Y%m%d_%H%M%S") + "_no_system_track.csv")   # 0.8.92: a dialog, the default name filled in
                 panel._save_track()
                 files = os.listdir(os.path.join(tmp, "tracks")); assert len(files) == 1 and files[0].endswith("_track.csv") and "_track" in files[0], files
                 txt = open(os.path.join(tmp, "tracks", files[0])).read(); assert "t_s,t_mono_s,t_epoch_s,x_mm,y_mm,z_mm,vx_mmps" in txt and "# frame:" in txt and "# time:" in txt and any("track points" in l for l in _log_lines(app))
-                M.save_settings({"track_format": "ply"}); panel._save_track()
+                M.save_settings({"track_format": "ply"}); TK.filedialog.save_to = os.path.join(tmp, "tracks", "second_track.ply"); panel._save_track()
+                # 0.8.94: Load track draws a saved file in amber under the live track; the x takes it off; Clear tracks leaves it
+                TK.filedialog.open_from = os.path.join(tmp, "tracks", "second_track.ply"); panel._load_track()
+                assert panel.loaded_track and panel.loaded_track[0].startswith("second_track.ply (") and len(panel.loaded_track[1]) > 0
+                assert any("load track: second_track.ply" in l for l in _log_lines(app))
+                assert panel.track3d._last[5] == panel.loaded_track[1] and panel.track3d._last[6] == panel.loaded_track[0]
+                panel.clear_tracks(); assert panel.loaded_track and panel.track3d._last[5]
+                TK.filedialog.open_from = os.path.join(tmp, "nothing.csv"); open(TK.filedialog.open_from, "w").write("a,b\n1,2\n"); panel._load_track()
+                assert panel.loaded_track[0].startswith("second_track.ply") and any("load track: nothing.csv: not a track file" in l for l in _log_lines(app))
+                panel._unload_track(); assert panel.loaded_track is None and not panel.track3d._last[5]
                 files = sorted(os.listdir(os.path.join(tmp, "tracks"))); assert len(files) == 2 and any(f.endswith("_track.ply") for f in files), files
                 M.save_settings({"track_format": "csv"})
                 # Align mount: no chain under this bench (no motors selected): nothing to align, and it says so

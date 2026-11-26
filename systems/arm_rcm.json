@@ -212,16 +212,16 @@
         "type": "pushrod",
         "origin_mm": [
           0.0,
-          50.0,
-          0.0
-        ],
-        "axis": [
-          -1.0,
           0.0,
           0.0
         ],
-        "arm_mm": 150.0,
-        "note": "arm_mm is a placeholder: the actuator's moment arm about the pivot (travel / arm = bow angle); the axis is -X so that extending the pair bows the torso forward (toward -Z) - flip it if the rig bows the other way"
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "arm_mm": 44.7,
+        "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm 44.7 fitted from the rig's find-home track of 2026-11-25 (69.7 mm of stroke, 89.3 deg of bow) until the measured moment arm replaces it; the axis is +X: retracting the pair bows the torso forward and down (toward -Z), extending lays it back"
       }
     ],
     "imu": {
@@ -232,11 +232,11 @@
       ],
       "link": "bow",
       "mount_rpy_deg": [
+        270.0,
         0.0,
-        0.0,
-        0.0
+        90.0
       ],
-      "note": "mount_rpy_deg: the case's roll, pitch, yaw from level; [0, 0, 0] (level) is right for the simulator. The VN-100 as photographed on the torso (printed X to the robot's left, Y up, Z into the plate) is [270, 0, 270]: set it with the Sensors page's ORIENTATION and Save orientation, then refine with the Monitor's Align mount after a Find Home All and Save System Config. The IMU's own stored orientation (Sensors page, Write to IMU) stays 'No rotation'; the mount lives here."
+      "note": "mount_rpy_deg: the case's roll, pitch, yaw from level. The simulated VN-100 is mounted as the torso's real one (0.8.94): on the plate 150 mm forward of the hip axis, label toward the front, printed X to the robot's right, Y up, Z into the plate toward the back - [270, 0, 90] - so the simulator reports what the rig's IMU reports and the Sensors page shows the block as it sits. [0, 0, 0] would be level. Set it with the Sensors page's ORIENTATION and Save orientation; the Monitor's Align mount measures the exact angles after a Find Home All."
     }
   }
 }

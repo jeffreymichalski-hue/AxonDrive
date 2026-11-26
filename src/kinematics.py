@@ -6,8 +6,10 @@ right-hand rule (Z = X x Y), Z out of the BACK of the torso: the cameras face -Z
 tracker's frame was a reflection, and a hip turn came out mirrored). Each joint has an origin and an axis in that frame and is driven by a motor: a revolute joint
 by the motor's angle (rad, from the center found by Find Home), a bow joint by a linear pair through a pushrod - angle = travel /
 arm (the actuator's moment arm about the pivot). The IMU is a point on the last link. The model lives in the system configuration
-("robot_model"); DEFAULT is the torso rig: the hip yaw at the origin, the bow pivot 50 mm up, the IMU at (0, 1200, -150) mm: on the torso's back plate, which stands 150 mm forward of the hip axis (0.8.89). The actuator's
-arm (150 mm) is a placeholder until a URDF or the Joints page carries the measured value.
+("robot_model"); DEFAULT is the torso rig: the hip yaw at the origin, the bow about the same pivot - the linear pair pulls the torso down about the hip
+rotary's pivot (0.8.92; the pivot was modelled 50 mm up before) - the IMU at (0, 1200, -150) mm: on the torso's back plate, which stands 150 mm
+forward of the hip axis (0.8.89). The actuator's arm, 44.7 mm, is fitted from the rig's find-home track (69.7 mm of stroke, 89.3 deg of bow)
+until the measured moment arm replaces it.
 
 The simulator's external VN-100 rides this chain (sensors.SimImu), and the Monitor shows the 3-D track and the arm-mode lever in this
 frame. The tracker (imu_track) works in its own world frame - x forward, y right, z down - and robot_to_track / track_to_robot
@@ -22,18 +24,22 @@ DEFAULT = {
     "frame": "origin at the hip rotary's center of rotation; X right, Y up, Z out of the back (right-handed)",
     "joints": [
         {"id": "hip_yaw", "label": "Hip rotation", "motor": "MR_003", "type": "revolute", "origin_mm": [0.0, 0.0, 0.0], "axis": [0.0, 1.0, 0.0]},
-        {"id": "bow", "label": "Torso bow", "motors": ["ML_001", "ML_002"], "type": "pushrod", "origin_mm": [0.0, 50.0, 0.0], "axis": [-1.0, 0.0, 0.0],
-         "arm_mm": 150.0, "note": "arm_mm is a placeholder: the actuator's moment arm about the pivot (travel / arm = bow angle); the axis is -X so that "
-                                  "extending the pair bows the torso forward (toward -Z) - flip it if the rig bows the other way"},
+        {"id": "bow", "label": "Torso bow", "motors": ["ML_001", "ML_002"], "type": "pushrod", "origin_mm": [0.0, 0.0, 0.0], "axis": [1.0, 0.0, 0.0],
+         "arm_mm": 44.7, "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm from the rig's find-home track of "
+                                 "2026-11-25: 69.7 mm of stroke bowed the torso 89.3 deg, so travel / arm = bow angle with arm 44.7 mm (to be replaced by the "
+                                 "measured moment arm); the axis is +X: retracting the pair bows the torso forward and down (toward -Z), extending lays it back"},
     ],
     "imu": {"mount_mm": [0.0, 1200.0, -150.0], "link": "bow", "mount_rpy_deg": [0.0, 0.0, 0.0]},
 }
 # mount_rpy_deg (0.8.85): how the IMU's case sits on the link, as roll, pitch, yaw (degrees) from LEVEL - level being the case the way
 # an IMU is normally read, x forward (the robot's -Z), y right (+X), z down (-Y), which reports zero attitude at home. Roll is about the
 # case's own x, then pitch about its y, then yaw about its z. [0, 0, 0] is level: what the simulator and every test assume. The torso's
-# VN-100 sits on the back plate with its label toward the back: the printed X points to the robot's left, Y up, Z into the plate
-# (toward the front) - roll 270, pitch 0, yaw 270 from level (the Sensors page's ORIENTATION, Save orientation) - and the Monitor's
-# Align mount button measures the exact angles from a Find Home All (kinematics.align_mount); Save System Config keeps them. Until then the Monitor's status line says "mount MISMATCH" when the IMU's gravity disagrees with this model.
+# VN-100 sits on the plate 150 mm forward of the hip axis with its label toward the FRONT (the photographs are taken from the front):
+# the printed X points to the robot's right, Y up, Z into the plate, toward the back - roll 270, pitch 0, yaw 90 from level (0.8.92;
+# read as yaw 270, X to the left, from the photograph before, which laid the torso back for a forward bow). The Sensors page's
+# ORIENTATION and Save orientation set it, the Monitor's Align mount button measures the exact angles from a Find Home All
+# (kinematics.align_mount); Save System Config keeps them. Until then the Monitor's status line says "mount MISMATCH" when the IMU's
+# gravity disagrees with this model.
 
 
 def load(d: Optional[Dict]) -> Dict:
@@ -50,7 +56,7 @@ def load(d: Optional[Dict]) -> Dict:
     for j in out["joints"]:
         j.setdefault("type", "revolute"); j.setdefault("origin_mm", [0.0, 0.0, 0.0]); j.setdefault("axis", [0.0, 1.0, 0.0])
         if j["type"] == "pushrod":
-            j.setdefault("arm_mm", 150.0)
+            j.setdefault("arm_mm", 44.7)
     return out
 
 
@@ -102,7 +108,7 @@ def joint_angles(model: Dict, positions: Dict[str, float]) -> Dict[str, float]:
             ids = j.get("motors") or ([j["motor"]] if j.get("motor") else [])
             travel = [positions[i] for i in ids if i in positions]
             trav = (sum(travel) / len(travel)) if travel else 0.0                     # m: the pair moves together
-            arm = float(j.get("arm_mm", 150.0) or 150.0) / 1000.0
+            arm = float(j.get("arm_mm", 44.7) or 44.7) / 1000.0
             out[j["id"]] = trav / arm if arm else 0.0
         else:
             out[j["id"]] = float(positions.get(j.get("motor", ""), 0.0))
@@ -234,6 +240,40 @@ def _cross(a: Sequence[float], b: Sequence[float]) -> Vec:
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
+
+
+def rotation_between(a: Sequence[float], b: Sequence[float]) -> Mat:
+    """The smallest rotation taking direction a to direction b (identity when they agree; a half turn about a perpendicular when
+    they oppose)."""
+    a = _unit(a); b = _unit(b)
+    c = _cross(a, b); s = math.sqrt(_dot(c, c)); d = _dot(a, b)
+    if s < 1e-9:
+        if d > 0:
+            return [row[:] for row in IDENTITY]
+        p = _cross(a, (1.0, 0.0, 0.0))
+        if math.sqrt(_dot(p, p)) < 1e-6:
+            p = _cross(a, (0.0, 1.0, 0.0))
+        return _rot_axis(p, math.pi)
+    return _rot_axis(c, math.atan2(s, d))
+
+
+DRAW_FROM_BEHIND = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]]   # robot -> the Sensors page's drawing frame (x right, y toward you, z down): the view from behind the torso
+
+
+def case_in_robot(R: Mat, mount_rpy_deg: Sequence[float], stored: Optional[Mat] = None, R_ref: Optional[Mat] = None) -> Tuple[Mat, Mat]:
+    """The IMU's case in the robot frame, as the Sensors page draws it (0.8.92): (the case, the axes the IMU reports), both robot <- .
+    R: the attitude the IMU reports (level <- its body frame); mount_rpy_deg: the case's mount from level (the ORIENTATION
+    drop-downs, robot_model.imu.mount_rpy_deg); stored: the reference-frame rotation stored in the sensor (body <- case; None or
+    the identity when it reports in the case's own axes); R_ref: the attitude the IMU reported when the case was as mounted - the
+    reference (None: now, so the case is drawn exactly as mounted). The case is the mount turned by the IMU's rotation since the
+    reference, the Monitor's arm-mode formula: robot <- level is fixed by the mount and R_ref, and from then on the case follows R.
+    No gravity in it: the simulator's level IMU with the drop-downs at roll 90 shows a case rolled 90, and a yaw, a pitch or a roll of
+    the IMU since the reference turns the case about that axis of the robot frame."""
+    Mt = rpy_to_matrix(*mount_rpy_deg)
+    Rhome = _mul(M_LEVEL, Mt)                                                      # robot <- case, as mounted
+    Ft = _transpose(stored) if stored is not None else [row[:] for row in IDENTITY]
+    Rbox = Rhome if R_ref is None else _mul(_mul(Rhome, _transpose(R_ref)), R)   # (robot <- level) R, the level frame fixed at the reference
+    return Rbox, _mul(Rbox, Ft)
 
 
 def triad(a1: Sequence[float], a2: Sequence[float], b1: Sequence[float], b2: Sequence[float]) -> Mat:
