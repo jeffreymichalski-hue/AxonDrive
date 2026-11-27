@@ -57,7 +57,7 @@ def test_the_simulated_vn100_rides_the_chain():
     assert r2["true_pos_mm"] == imu.ride_pos                                                           # the chain's position rides along for the Monitor
     from src import imu_track as IT
     tr = IT.ImuTrack(imu); tr.feed(1.0, r0); tr.feed(1.01, r2)
-    assert len(tr.truth) == 2 and len(tr.truth_since(1.005)) == 1 and abs(tr.truth[0][1][2] + 1.2) < 1e-9        # tracker frame: 1200 mm up is z = -1.2 m
+    assert len(tr.truth) == 2 and len(tr.truth_since(1.0)) == 1 and abs(tr.truth[0][1][2] + 1.2) < 1e-9          # tracker frame: 1200 mm up is z = -1.2 m; the drawing path keeps one point per 50 ms (0.8.97)
     # a move produces a linear acceleration the accelerometer feels (the third read of a changing position)
     time.sleep(0.02); imu.read(); state["ML_001"] = state["ML_002"] = 0.0; time.sleep(0.02); imu.read(); time.sleep(0.02); r3 = imu.read()
     assert r3["ok"] and len(r3["accel"]) == 3
@@ -332,3 +332,30 @@ def test_the_simulators_homing_track_matches_the_rig():
     assert abs(ang(ry[-1], rz[-1]) - ang(sim[-1][1], sim[-1][2])) < 1.5                               # both end at the stroke's center, 52 deg forward (the rig's pair 0.6 mm short)
     assert all(abs(math.hypot(a, b) - 1209.0) < 2.0 for a, b in zip(ry, rz)) and all(abs(math.hypot(p[1], p[2]) - 1209.0) < 0.5 for p in sim)
     assert all(abs(p[0]) < 1e-6 for p in sim) and max(abs(float(r["x_mm"])) for r in real) < 70.0      # in the Y-Z plane (the rig wobbles 60 mm in X)
+
+
+def test_a_zero_stored_in_the_sensor_leaves_the_arm_track_unchanged():
+    """0.8.97: a Set zero / imu_zero with the IMU mounted stores the mount in the sensor's reference frame; the arm mode takes the case's
+    attitude, R C, so the track is the same with the zero stored as without (it came out turned 90 deg before)."""
+    import time
+    from src import imu_track as IT
+    model = K.load(None); model["imu"]["mount_rpy_deg"] = [270.0, 0.0, 90.0]
+    def run(zero_first):
+        state = {"MR_003": 0.0, "ML_001": 0.03485, "ML_002": 0.03485}
+        imu = S.SimImu(); imu.imu_noise = 0.0; imu.state_fn = lambda: (model, state)
+        if zero_first:
+            ok, detail, info = S.set_zero_attitude(imu) if hasattr(S, "set_zero_attitude") else (None, None, None)
+            if ok is None:                                                                   # the store as the Sensors page does it
+                r = imu.read(); imu.write_ref_frame(S.zero_attitude(r["rpy"], imu.read_ref_frame()))
+            r = imu.read(); assert all(abs(v) < 0.01 for v in r["rpy"]), r["rpy"]              # reads level now
+        tr = IT.ImuTrack(imu); tr.set_mode("arm"); tr.set_lever([v / 1000.0 for v in K.robot_to_track(model["imu"]["mount_mm"])]); tr.set_mount(K.mount_matrix(model))
+        tr.chain_fn = lambda: K.imu_pose(model, K.joint_angles(model, state))[0]
+        tr.refresh_ref_frame(); tr.reset(0.0); t = [0.0]; out = []
+        for ang in (0, 30, 60, 90, 60, 0, -60):
+            state["MR_003"] = math.radians(ang); time.sleep(0.004); r = imu.read(); t[0] += 0.1; tr.feed(t[0], r)
+            out.append([1000.0 * v for v in K.track_to_robot(tr.pos)])
+        return out
+    plain, zeroed = run(False), run(True)
+    for a, b in zip(plain, zeroed):
+        assert all(abs(x - y) < 0.5 for x, y in zip(a, b)), (a, b)
+    assert abs(plain[3][0] + 150.0) < 1.0 and abs(plain[3][2] - 150.0) < 1.0 and abs(plain[3][1]) < 1e-6    # 90 deg of hip: the IMU's -150 z swings to -X... on its 150 mm arc

@@ -2,7 +2,7 @@
 step move (rise time, time to the peak, overshoot, settling time, ripple, peak, final value), their max / min / mean, the pass / fail
 criteria, what they say about the PD gains (damping ratio, natural frequency, the Kd / Kp ratio from the second-order fit), and the
 IMU channel plotted over the run with the steps marked. It reads the result files the tests write (results/<stem>.json) and the IMU
-log beside them (imu_data/<stem>.csv); nothing here touches a motor. Opened beside the application window, like the Monitor."""
+log beside them (test_results/<run>/<run>_imu_monitor_<NNN>.csv; imu_data/<stem>.csv before 0.8.97); nothing here touches a motor. Opened beside the application window, like the Monitor."""
 import json
 import math
 import os
@@ -23,7 +23,13 @@ def list_results(limit=200):
     """[(path, label)] of the result files, newest first."""
     d = results_dir()
     try:
-        names = [n for n in os.listdir(d) if n.endswith(".json")]
+        names = []
+        for n in os.listdir(d):                                                   # 0.8.97: one folder per run, the report inside; older reports flat
+            p = os.path.join(d, n)
+            if n.endswith(".json"):
+                names.append(n)
+            elif os.path.isdir(p):
+                names.extend(os.path.join(n, m) for m in os.listdir(p) if m.endswith("_report_%s.json" % n.rsplit("_", 1)[-1]) or (m.endswith(".json") and "_report_" in m))
     except OSError:
         return []
     names.sort(reverse=True)
@@ -40,8 +46,12 @@ def list_results(limit=200):
 
 
 def imu_log_for(result_path):
-    """The IMU log written for this run (imu_data/<stem>.csv), if there is one."""
+    """The IMU log written for this run, if there is one: test_results/<run>_imu_<NNN>.csv beside a 0.8.97 report
+    (<run>_report_<NNN>.json), or imu_data/<stem>.csv beside an older one."""
     stem = os.path.splitext(os.path.basename(result_path))[0]
+    if "_report_" in stem:
+        p = os.path.join(os.path.dirname(result_path), stem.replace("_report_", "_imu_monitor_") + ".csv")
+        return p if os.path.exists(p) else None
     folder = os.path.join(os.path.dirname(os.path.dirname(result_path)), "imu_data")
     p = os.path.join(folder, stem + ".csv")
     return p if os.path.exists(p) else None
@@ -106,7 +116,7 @@ class StepPlot(tk.Canvas):
             w, h = 900, 260
         pts = [(a, b) for a, b in zip(t, y) if b == b]
         if len(pts) < 2:
-            self.create_text(w / 2, h / 2, text="no IMU log for this run (imu_data/<stem>.csv)", fill=T.PLOT_TEXT); return
+            self.create_text(w / 2, h / 2, text="no IMU log for this run (<run>_imu_monitor_<NNN>.csv beside the report)", fill=T.PLOT_TEXT); return
         t0, t1 = pts[0][0], pts[-1][0]; lo, hi = min(b for _, b in pts), max(b for _, b in pts)
         if hi - lo < 1e-9:
             hi, lo = hi + 0.5, lo - 0.5

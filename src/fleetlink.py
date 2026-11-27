@@ -172,10 +172,11 @@ class FleetLink:
         try:
             for m in masters:
                 m.label = getattr(m, "label", None) or "node%d" % getattr(m, "node", 0)
-            rec = SessionRecorder(masters, stem)
+            name_fn = (lambda lab: eng.run_file(lab + "_monitor", "csv")) if hasattr(eng, "run_file") else None
+            rec = SessionRecorder(masters, stem, name_fn=name_fn)
             rec.start()
             self.recorder = rec
-            self._log("fleet link: recording %d motor(s) for the test (%s_monitor_*.csv)" % (len(masters), os.path.basename(stem)))
+            self._log("fleet link: recording %d motor(s) for the test (%s)" % (len(masters), os.path.basename(name_fn("<motor>")) if name_fn else os.path.basename(stem) + "_monitor_*.csv"))
             return rec
         except Exception as e:
             self._log("fleet link: the session recording could not start (%s)" % e)
@@ -323,10 +324,12 @@ class _QuietServer(ThreadingHTTPServer):
 
 class SessionRecorder:
     """Records every motor's 400 Hz history to a CSV for the whole of a test, however long: a thread drains each master's ring every second,
-    from the moment the test starts to the moment it ends. Files: reports/<test stem>_monitor_<motor>.csv, next to the test's report."""
-    def __init__(self, masters, stem, drive_of=None):
+    from the moment the test starts to the moment it ends. Files: test_results/<run>/<start stamp>_<serial>_<motor>_monitor_<NNN>.csv, next
+    to the test's report (0.8.97; <stem>_monitor_<motor>.csv before)."""
+    def __init__(self, masters, stem, drive_of=None, name_fn=None):
         self.masters = list(masters)
         self.stem = stem
+        self.name_fn = name_fn                   # label -> path (0.8.97: the test run's names, test_results/<run>/<run>_<motor>_monitor_<NNN>.csv); None: <stem>_monitor_<label>.csv
         self.drive_of = drive_of or (lambda m: getattr(m, "drive_kind", None) or getattr(m, "motor_type", "rotary"))   # drive_kind: from the system configuration
         self.paths = {}
         self._stop = threading.Event()
@@ -341,7 +344,7 @@ class SessionRecorder:
         self._state = {}
         for m in self.masters:
             lab = self._label(m)
-            path = "%s_monitor_%s.csv" % (self.stem, lab)
+            path = self.name_fn(lab) if self.name_fn else "%s_monitor_%s.csv" % (self.stem, lab)
             with m.lock:
                 keys = sorted(m.hist.keys())
                 last_t = m.hist_t[-1] if m.hist_t else None

@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.96.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.97.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -14,7 +14,14 @@ engine reads and writes, their units and semantics, and how a test executes.
   moves/          mR_B001.json, mR_B002.json ...   one Move per file, named <move_id>.json
   tests/          tR_B001.json, tR_B002.json ...   one Test per file, named <test_id>.json
   nodes.json                                 per-node calibration written by find_center
-  axddata/        20261023_101047-tR_B001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
+  test_results/   20261127_093012_SN0042_017/           one folder per run (0.8.97), every file in it <start stamp>_<serial>_<what>_<run no>.<ext>:
+                    ..._report_017.csv, .json           the report
+                    ..._status_log_017.txt              the status log as it stands when the run ends
+                    ..._ML_001_monitor_017.csv ...      the 400 Hz telemetry of every motor for the whole run
+                    ..._imu_monitor_017.ulg, .csv       every IMU sample of the run
+                    ..._find_home_all_track_017.csv     the tracks the test's imu_track_save steps name (<label>_track)
+                  the run number counts every run on the computer (run_counter.txt); the test id stands in for a serial the test does not ask for.
+                  (axddata/ and imu_data/ hold the reports and IMU logs of earlier versions.)
 
   monitor_data/   CSV exports of the 400 Hz telemetry history
   status_logs/    saved Status Log text
@@ -297,8 +304,8 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | `require_serial` | `true`: pressing **Run** opens a modal dialog showing the DUT name and part number and asking for the serial number, typed or scanned (a barcode scanner types it and sends Enter, which also runs). **Cancel** abandons the run. `false`: the test runs without asking. |
 
 The serial number is written into every report (CSV header rows `dut_name`, `dut_part_number`,
-`dut_serial`; the JSON `dut` object; the text rendering) and appended to the report file name as
-`-SN<serial>`, so results for one unit can be found by name. Tests for a bench rig or a fixture
+`dut_serial`; the JSON `dut` object; the text rendering) and is the second part of every file name of the run
+(`test_results/<start stamp>_<serial>_<run no>/<start stamp>_<serial>_<what>_<run no>.<ext>`, 0.8.97), so the files of one unit can be found by name. Tests for a bench rig or a fixture
 rather than a tracked unit leave `require_serial` false.
 
 ### 4.2 Step object
@@ -326,8 +333,9 @@ rather than a tracked unit leave `require_serial` false.
 | `halt` | Stops any running generator and holds. | — |
 | `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
 | `imu_zero` | Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Monitor's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
-| `monitor` | Switches every Monitor to the step's selection (`params.selection`, as Save to Test writes it): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81). The editor's palette records what the Monitor shows when the step is added | - |
+| `monitor` | Switches every Monitor to the step's selection (`params.selection`, as Save to Test writes it): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81); opens the Monitor window when none is up (0.8.97; `open: false` leaves it closed - the IMU named is recorded either way). The editor's palette records what the Monitor shows when the step is added | `selection`, `open` |
 | `imu_track_clear` | Clears the Monitor's IMU tracks (the kept ones too) and starts its velocity / position and g-force statistics over; the IMU's own zero is not touched. A lane step: it runs where it is put - after the home, before the moves under test (in a parallel test put it after the sync that follows both homes). Passes with nothing to do when no IMU is being recorded. | — |
+| `imu_track_save` | Saves the Monitor's IMU track since the last `imu_zero` / `imu_track_clear` to the run's folder as `<start stamp>_<serial>_<label>_track_<run no>.<ext>` in the Settings page's track format (0.8.97): `find_home_all` after the sync that follows both homes, `sine_move` after the moves. The Monitor need not be open - the recording is; fails when no IMU is being recorded. The editor's label entry names it. | `label` |
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
 Steps run against whichever master is current: a test that starts with `connect` and `select` is
@@ -369,7 +377,7 @@ RCM fixture's rotary). A step move for this analysis should hold its target for 
 overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
 linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar). It names
 `arm_rcm_R1_L2_L3.json` - the rig's wiring, the rotary on node 1 - so the system step refuses it where the motors come up in another
-order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.96) is the same fifteen steps with the coupled
+order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.97) is the same fifteen steps with the coupled
 linears on nodes 1 and 2 and the rotary on node 3, naming `arm_rcm.json`: the one to run under `--sim`.
 
 ### 4.6 The Monitor selection of a test

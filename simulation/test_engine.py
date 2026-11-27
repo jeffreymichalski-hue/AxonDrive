@@ -35,3 +35,25 @@ def test_engine_smoke(tmp_root=None):
 
 if __name__ == "__main__":
     test_engine_smoke(); print("ok test_engine_smoke")
+
+
+def test_the_run_files_are_named_for_the_run(tmp_path, monkeypatch):
+    """0.8.97: every file of a test run is test_results/<start stamp>_<serial>_<what>_<NNN>.<ext>; the run number counts up in
+    test_results/run_counter.txt; the test id stands in for a serial the test does not ask for."""
+    import re
+    from src import testplan as TP
+    monkeypatch.setattr(TP, "results_dir", lambda: str(tmp_path))
+    assert TP.next_run_no() == 1 and TP.next_run_no() == 2 and open(str(tmp_path / "run_counter.txt")).read().strip() == "2"
+    eng = TP.TestEngine(lambda: None, None, lambda m: None)
+    t = TP.Test("t_X", "a test", steps=[TP.Step("dwell", 1, duration_s=0.01)])
+    assert eng.start(t, {}, dut_serial="SN 12/3")
+    eng.thread.join(10.0)
+    assert eng.run_no == 3 and re.match(r"^\d{8}_\d{6}_SN_12_3$", eng.run_base), eng.run_base
+    folder = tmp_path / (eng.run_base + "_003")                                                       # one folder per run
+    assert eng.csv_path == str(folder / (eng.run_base + "_report_003.csv")) and eng.result_path == str(folder / (eng.run_base + "_report_003.json"))
+    assert eng.run_file("status_log", "txt") == str(folder / (eng.run_base + "_status_log_003.txt")) and eng.run_file("ML_001_monitor", "csv").endswith("_003/" + eng.run_base + "_ML_001_monitor_003.csv")
+    assert eng.run_file("find home all_track", ".csv").endswith("_find_home_all_track_003.csv")
+    import os
+    assert os.path.exists(eng.csv_path) and os.path.exists(eng.result_path)
+    eng2 = TP.TestEngine(lambda: None, None, lambda m: None)
+    assert eng2.start(t, {}) and eng2.thread.join(10.0) is None and eng2.run_no == 4 and eng2.run_base.endswith("_t_X")

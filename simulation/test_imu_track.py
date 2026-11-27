@@ -76,7 +76,7 @@ def test_dead_reckoning_integrates_the_linear_acceleration():
     assert abs(v["vel_z"] + 1.0) < 0.02 and abs(v["pos_z"] + 0.75) < 0.03 and not tr.still               # coasting at 1 m/s (not yet still)
     v, t = _run(tr, imu, 1.85, 2.6)
     assert tr.still and abs(v["vel_z"]) < 0.02 and abs(v["pos_z"] + 0.85) < 0.1                           # steady for 0.3 s: still - the velocity is zeroed, the position held
-    pts = tr.track(5.0); assert len(pts) > 100 and pts[-1][2] < -0.7
+    pts = tr.track(5.0); assert 40 <= len(pts) <= 110 and pts[-1][2] < -0.7                  # 0.8.97: the drawing path, PATH_HZ (20 Hz) over 5 s
     tr.reset(t); assert tr.vel == [0.0, 0.0, 0.0] and tr.pos == [0.0, 0.0, 0.0] and tr.stats["gl_z"].n == 0
     # a bias is taken from the half second after Reset: a steady offset then reads as nothing
     imu.accel = [0.2, 0.0, -G]; v, t = _run(tr, imu, t, t + 1.5)

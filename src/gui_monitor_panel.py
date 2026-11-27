@@ -63,6 +63,35 @@ def cal_frame_of(imu):
         return None
 
 
+def save_track_file(app, rec, path, fmt, rezero=False, lever_mm=None):
+    """Write an IMU recording's track (since its last Reset / clear) to path in trackfile format fmt: the Monitor's Save track and the
+    test's imu_track_save step share it (0.8.97). Returns (points written, the simulator's true path rows). rezero: the track's zero at
+    the home position instead of the hip axis; lever_mm: the lever the arm mode uses (the Monitor's boxes; the model's mount when None)."""
+    from . import trackfile as TF
+    from .kinematics import model_of, robot_to_track
+    try:
+        sysname = os.path.splitext(os.path.basename(getattr(app.syscfg, "path", "") or ""))[0] or "no_system"
+    except Exception:
+        sysname = "no_system"
+    try:
+        model = model_of(app)
+        mount_mm = [float(v) for v in model["imu"]["mount_mm"]]
+        mount_note = list(model["imu"].get("mount_rpy_deg", [0, 0, 0]))
+    except Exception:
+        mount_mm, mount_note = [0.0, 0.0, 0.0], None
+    origin = (0.0, 0.0, 0.0) if rezero else tuple(v / 1000.0 for v in robot_to_track(mount_mm))
+    rows = rec.track.track_rows_since(rec.t0)
+    truth = rec.truth()                                                          # relative to the same zero as the estimate, as the view draws it
+    truth_t = [e[0] for e in rec.track.truth_path if rec.t0 is None or e[0] >= rec.t0]   # (0.8.97: the files carried the truth 1200 mm high - the mount added twice)
+    if len(truth_t) != len(truth):
+        truth_t = truth_t[-len(truth):] if truth else []
+    meta = {"system": sysname, "imu": rec.label, "mode": rec.track.mode, "lever_mm": list(lever_mm) if lever_mm is not None else mount_mm, "mount_rpy_deg": mount_note,
+            "origin": "home position" if rezero else "hip axis",
+            "frame": "robot: X right, Y up, Z out of the back of the torso (right-handed); mm", "axondrive": __import__("src").__version__ if "src" in sys.modules else ""}
+    n = TF.save(path, fmt, rows, list(zip(truth_t, truth)), origin, meta)
+    return n, truth
+
+
 class ImuRecorder:
     """An IMU recorded for the Monitor: the imu_track.ImuTrack and the 3-D view's bookkeeping (the tracks kept, where the one being
     drawn started, the Keep previous tracks choice). Owned by the application (recorder_for), shared by every Monitor and the test."""
@@ -1238,19 +1267,8 @@ class MonitorPanel(ttk.Frame):
                                             filetypes=[(TF.FORMATS[fmt]["label"], "*." + TF.FORMATS[fmt]["ext"]), ("All files", "*")])   # 0.8.92: the name can be changed
         if not path:
             return
-        ox, oy, oz = self._track_origin()
-        rows = self.rec.track.track_rows_since(self.rec.t0)
-        truth = self.rec.track.truth_since(self.rec.t0)
-        truth_t = [ts for ts, _ in self.rec.track.truth if self.rec.t0 is None or ts >= self.rec.t0]
         try:
-            from .kinematics import model_of
-            mount_note = list(model_of(self.app)["imu"].get("mount_rpy_deg", [0, 0, 0]))
-        except Exception:
-            mount_note = None
-        meta = {"system": sysname, "imu": self.rec.label, "mode": self.rec.track.mode, "lever_mm": self._lever_mm(), "mount_rpy_deg": mount_note, "origin": "hip axis" if not self.var_rezero.get() else "home position",
-                "frame": "robot: X right, Y up, Z out of the back of the torso (right-handed); mm", "axondrive": __import__("src").__version__ if "src" in sys.modules else ""}
-        try:
-            n = TF.save(path, fmt, rows, list(zip(truth_t, truth)), (ox, oy, oz), meta)
+            n, truth = save_track_file(self.app, self.rec, path, fmt, rezero=bool(self.var_rezero.get()), lever_mm=self._lever_mm())
         except Exception as e:
             self.app.log("track not saved: %s" % e); return
         self.app.log("saved %d track points%s to %s (%s)" % (n, (" + the simulator's true path" if truth else ""), path, TF.FORMATS[fmt]["label"]))

@@ -47,6 +47,7 @@ MODES = ("shaker", "free", "arm")    # shaker: vibration about a point (leaky, t
                                      # which repeats move for move, where the accelerometer cannot resolve a slow swing at all
 LEVER_DEFAULT = (0.3, 0.0, 0.0)      # the lever from the joint to the IMU, in the IMU's reported axes (m): 300 mm along +X
 KEEP_S = 120.0                       # seconds of history kept
+PATH_HZ = 20.0                       # the drawing paths' rate (0.8.97): the Monitor's 3-D track is drawn from these, not from the 100 Hz history
 RATE_HZ = 100.0                      # sampling rate of the thread (an IMU that repeats a sample is not recorded twice)
 
 # (name, label, unit kind, group), in the order the page lists them. The unit kind is what the Settings page's units apply to:
@@ -322,6 +323,12 @@ class ImuTrack:
         self.samples = 0; self.running = False; self.ok = False; self.error = ""; self._rates = []; self._atts = []; self._drates = []
         self.taps = []                                                              # callables fed every sample dict (the test's IMU log)
         self.truth = collections.deque()                                            # (t, (x, y, z) m, tracker frame): where the simulator really put the IMU (0.8.81)
+        # 0.8.97: the paths the Monitor draws, decimated to PATH_HZ as they are fed - (t, x, y, z) of the estimate and of the simulator's
+        # truth - so a redraw walks a few thousand points instead of copying the whole 100 Hz history (the GUI stalled 0.4 s per
+        # redraw after two minutes of recording and the drives' deadman tripped)
+        self.path = collections.deque(maxlen=int(self.keep_s * PATH_HZ) + 10)
+        self.truth_path = collections.deque(maxlen=int(self.keep_s * 4 * PATH_HZ) + 10)
+        self._path_t = None; self._truth_path_t = None
         self._stop = threading.Event(); self._thread = None
 
     # ---- control
@@ -531,6 +538,10 @@ class ImuTrack:
         v.update({"lin_x": lin[0], "lin_y": lin[1], "lin_z": lin[2], "gl_x": gl[0], "gl_y": gl[1], "gl_z": gl[2], "gl_vec": math.sqrt(sum(x * x for x in gl))})
         # dead reckoning: the velocity and position integrated; held when still; in the shaker mode both leak back toward zero (the
         # still position is the origin), so a vibration shows at its amplitude and a drift dies away instead of running off
+        # 0.8.97: the mount is the CASE's, so the arm mode and the mount check take the case's attitude, R C (world <- case), where C is
+        # the reference frame stored in the sensor (body = C case: a Set zero / imu_zero with the IMU mounted stored the whole mount
+        # there, and the track came out turned 90 deg; with nothing stored, C is the identity and R C = R)
+        Rcase = _mmul(R, self.ref_frame) if self.ref_frame is not None else R
         Rc = None
         if self.chain_fn is not None and (self._pair_t is None or t - self._pair_t >= 1.0 / PAIRS_HZ or self.mode == "arm" and self._R0 is None):
             try:
@@ -538,10 +549,10 @@ class ImuTrack:
             except Exception:
                 Rc = None
             if Rc is not None:
-                self._pair_t = t; self.pairs.append((t, Rc, R))
+                self._pair_t = t; self.pairs.append((t, Rc, Rcase))
                 # the mount check: gravity as the IMU reports it (its world z, down, seen in the case) against what the chain and the
                 # configured mount predict (the robot's -Y seen in the case); the angle between them is the mount's roll / pitch error
-                g_imu = S.apply(S.transpose(R), (0.0, 0.0, 1.0))
+                g_imu = S.apply(S.transpose(Rcase), (0.0, 0.0, 1.0))
                 Rcm = _mmul(Rc, self.mount)
                 g_pred = S.apply(S.transpose(Rcm), (0.0, -1.0, 0.0))
                 c = max(-1.0, min(1.0, sum(a * b for a, b in zip(g_imu, g_pred))))
@@ -552,17 +563,17 @@ class ImuTrack:
             # Reset from the chain's Rc and the mount, and from then on Rc_est = C R M^T, pos = Rc_est L - L (robot frame; 0.8.85). Without
             # a chain the IMU's world is taken as the robot frame and the turn is measured from Reset, as before.
             if self._R0 is None:
-                self._R0 = R; self._C = None
+                self._R0 = Rcase; self._C = None
                 if Rc is not None:
-                    self._C = _mmul(_mmul(Rc, self.mount), _mtr(R))
+                    self._C = _mmul(_mmul(Rc, self.mount), _mtr(Rcase))
             if self._C is not None:
                 from .kinematics import track_to_robot
-                Rc_est = _mmul(_mmul(self._C, R), _mtr(self.mount))
+                Rc_est = _mmul(_mmul(self._C, Rcase), _mtr(self.mount))
                 L = track_to_robot(self.lever)
                 p1 = S.apply(Rc_est, L)
                 pos = list(robot_to_track([p1[i] - L[i] for i in range(3)]))
             else:
-                Rrel = _mmul(R, _mtr(self._R0))                                     # the turn since Reset, in the IMU's world
+                Rrel = _mmul(Rcase, _mtr(self._R0))                                 # the turn since Reset, in the IMU's world
                 p0 = self.lever; p1 = S.apply(Rrel, self.lever)
                 pos = [p1[i] - p0[i] for i in range(3)]
             if dt > 0 and self._pos_prev is not None:
@@ -585,13 +596,19 @@ class ImuTrack:
         if self.t0 is None:
             self.t0 = t
         self.hist.append(t, v); self.samples += 1
+        px, py, pz = v.get("pos_x", float("nan")), v.get("pos_y", float("nan")), v.get("pos_z", float("nan"))
+        if px == px and py == py and pz == pz and (self._path_t is None or t - self._path_t >= 1.0 / PATH_HZ):
+            self.path.append((t, px, py, pz)); self._path_t = t
         tp = r.get("true_pos_mm")
         if tp is not None:                                                         # the simulator's ground truth, kept beside the estimate
             try:
                 from .kinematics import robot_to_track
-                self.truth.append((t, tuple(c / 1000.0 for c in robot_to_track(tp))))
+                tt = tuple(c / 1000.0 for c in robot_to_track(tp))
+                self.truth.append((t, tt))
                 while self.truth and t - self.truth[0][0] > self.keep_s * 4:
                     self.truth.popleft()
+                if self._truth_path_t is None or t - self._truth_path_t >= 1.0 / PATH_HZ:
+                    self.truth_path.append((t, tt[0], tt[1], tt[2])); self._truth_path_t = t
             except Exception:
                 pass
         v["t"] = t; v["still"] = 1 if still else 0
@@ -607,27 +624,34 @@ class ImuTrack:
         """{"g": {axis: {now, min, max, mean}}, "gl": {...}} for X, Y, Z and the vector."""
         return {"g": {ax: self.stats["g_" + ax].as_dict() for ax, _ in STAT_AXES}, "gl": {ax: self.stats["gl_" + ax].as_dict() for ax, _ in STAT_AXES}}
 
+    @staticmethod
+    def _since(dq, t0):
+        """The (x, y, z) of a path deque's entries with t >= t0, walked from the newest end: the cost is the points returned, not the
+        points kept (0.8.97)."""
+        out = []
+        for e in reversed(dq):
+            if t0 is not None and e[0] < t0:
+                break
+            out.append((e[1], e[2], e[3]))
+        out.reverse()
+        return out
+
     def track(self, seconds):
-        """The position estimate over the last seconds: [(x, y, z), ...], every sample (thin() for drawing). The chart's min / max
+        """The position estimate over the last seconds: [(x, y, z), ...] at PATH_HZ (thin() for drawing). The chart's min / max
         decimation is not used here: min and max of x, y and z fall on different samples, and a path drawn through them zigzags
         (the jagged tracks of 0.8.74-0.8.78)."""
-        newest = self.hist.newest_t()
-        if newest is None:
+        if not self.path:
             return []
-        _, cols = self.hist.rows(newest - seconds, None, ["pos_x", "pos_y", "pos_z"])
-        return [(x, y, z) for x, y, z in zip(cols["pos_x"], cols["pos_y"], cols["pos_z"]) if x == x and y == y and z == z]
+        return self._since(self.path, self.path[-1][0] - seconds)
 
     def truth_since(self, t0=None):
-        """The simulator's true IMU path since t0 (empty for a real IMU)."""
-        return [p for ts, p in self.truth if t0 is None or ts >= t0]
+        """The simulator's true IMU path since t0 (empty for a real IMU), at PATH_HZ."""
+        return self._since(self.truth_path, t0)
 
     def track_since(self, t0=None):
-        """The position estimate since time t0 (monotonic seconds; None: all that is kept), at most a few hundred points."""
-        newest = self.hist.newest_t()
-        if newest is None:
-            return []
-        seconds = KEEP_S if t0 is None else max(0.0, newest - t0)
-        return self.track(seconds) if seconds > 0 else []
+        """The position estimate since time t0 (monotonic seconds; None: all that is kept), at PATH_HZ: a couple of thousand points
+        at most for the 120 s kept."""
+        return self._since(self.path, t0)
 
     def history_window(self, names, t_end_offset_s, window_s, max_points=1200, units=None):
         """As the History's, converted to the Settings page's units ({"angle": "deg"|"rad", "length": "mm"|"in"}; none: deg and mm)."""

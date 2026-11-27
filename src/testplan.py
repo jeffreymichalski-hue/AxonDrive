@@ -38,7 +38,7 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear", "monitor")
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear", "imu_track_save", "monitor")
 SETUP_OPS = ("system", "imu_zero")      # in a parallel or timed test these run first, in file order, before any node's list starts (the IMU is zeroed before anything moves)
 TEST_TYPES = ("sequential", "parallel", "timed")
 
@@ -50,9 +50,37 @@ def tests_dir() -> str:
 
 
 def results_dir() -> str:
-    d = os.path.join(project_dir(), "axddata")
+    """test_results/ (0.8.97; axddata/ before): one folder per test run, <start stamp>_<serial>_<run no>/, holding the report (.csv,
+    .json), the status log, the motors' and the IMU's monitor data and the tracks the test saves, each <start stamp>_<serial>_<what>_<run
+    no>.<ext>."""
+    d = os.path.join(project_dir(), "test_results")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def next_run_no() -> int:
+    """The test run number (0.8.97): counts every run started on this computer, kept in test_results/run_counter.txt; 001, 002, ..."""
+    path = os.path.join(results_dir(), "run_counter.txt")
+    try:
+        with open(path) as fh:
+            n = int(fh.read().strip() or "0")
+    except Exception:
+        n = 0
+    n += 1
+    try:
+        with open(path, "w") as fh:
+            fh.write("%d\n" % n)
+    except Exception:
+        pass
+    return n
+
+
+def run_file_name(base: str, what: str, run_no: int, ext: str) -> str:
+    """test_results/<start stamp>_<serial>_<NNN>/<start stamp>_<serial>_<what>_<NNN>.<ext> (0.8.97): one folder per run, the files in
+    it named for the run - report, status_log, <motor>_monitor, imu_monitor, <label>_track."""
+    folder = os.path.join(results_dir(), "%s_%03d" % (base, run_no))
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "%s_%s_%03d.%s" % (base, _safe(what), run_no, ext.lstrip(".")))
 
 
 def _safe(s: str) -> str:
@@ -87,6 +115,8 @@ class Step:
             return "imu_zero: reset the IMU to the origin (%s, %s)" % (self.params.get("imu", "any"), self.who())
         if self.op == "imu_track_clear":
             return "imu_track_clear: clear the Monitor's IMU track and statistics (%s)" % self.who()
+        if self.op == "imu_track_save":
+            return "imu_track_save: save the Monitor's IMU track as %s (%s)" % (self.params.get("label", "track"), self.who())
         if self.op == "monitor":
             sel = self.params.get("selection") if isinstance(self.params.get("selection"), dict) else self.params
             return "monitor: show %s" % (sel.get("source", "the selection") if isinstance(sel, dict) else "the selection")
@@ -220,7 +250,7 @@ class TestEngine:
 
     def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None,
                  imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None, metrics: Optional[Callable] = None,
-                 monitor: Optional[Callable] = None):
+                 monitor: Optional[Callable] = None, imu_track_save: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
@@ -228,6 +258,7 @@ class TestEngine:
         self.system_setup = system_setup         # params -> (ok, detail): connect, load the system configuration, select every motor (the GUI)
         self.imu_zero = imu_zero                 # (node, params, abort) -> (ok, detail): zero the IMU's attitude where it is and reset the Analyze track (the GUI's Sensors page)
         self.imu_track_clear = imu_track_clear   # (node, params) -> (ok, detail): clear the Monitor's IMU tracks and start its statistics over (the GUI)
+        self.imu_track_save = imu_track_save     # (node, params, path_fn) -> (ok, detail): save the Monitor's IMU track to a file of the run (the GUI, 0.8.97)
         self.monitor = monitor                   # (node, params) -> (ok, detail): the Monitor shows the step's selection (the GUI, 0.8.81)
         self.metrics_fn = metrics                # (engine) -> {metric: value}: the analysis at the end of the run, for the test's criteria (the GUI)
         self.metrics = {}                        # what it returned
@@ -245,6 +276,8 @@ class TestEngine:
         self.csv_path = ""
         self.dut_serial = ""
         self.started_str = ""
+        self.run_base = ""                                                   # 0.8.97: <start stamp>_<serial>, the stem of every file of the run
+        self.run_no = 0
         self.duration_s = 0.0
 
     # ---- control ----
@@ -263,10 +296,11 @@ class TestEngine:
             if s.op == "sync":
                 self._barriers.setdefault(s.params.get("label", ""), {"expected": set(), "arrived": {}})["expected"].add(s.node)
         self.abort.clear()
-        stem = "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), test.test_id, _safe(test.name))
-        if dut_serial:
-            stem += "-SN" + _safe(dut_serial)
-        self.csv_path = os.path.join(results_dir(), stem + ".csv")           # the report's name is fixed when the test starts (the session recording uses it)
+        # 0.8.97: every file of the run is <start stamp>_<serial>_<what>_<run no>.<ext> in test_results/ (the test id stands in for a
+        # serial the test does not ask for); the report's name is fixed when the test starts (the session recording uses it)
+        self.run_no = next_run_no()
+        self.run_base = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), _safe(dut_serial) if dut_serial else _safe(test.test_id))
+        self.csv_path = self.run_file("report", "csv")
         self.result_path = ""
         self.running = True
         self.outcome = "running"
@@ -506,6 +540,12 @@ class TestEngine:
             if self.imu_track_clear is None:
                 return False, "the imu_track_clear step needs the GUI (the Analyze window)"
             return self.imu_track_clear(s.node, dict(s.params))
+        if s.op == "imu_track_save":
+            # the track since the last imu_zero / imu_track_clear goes to test_results/<run>_<label>_<NNN>.<ext>, the Settings page's
+            # format - the homing's track, the moves' track, each under its own name (0.8.97)
+            if self.imu_track_save is None:
+                return False, "the imu_track_save step needs the GUI (the Monitor)"
+            return self.imu_track_save(s.node, dict(s.params), lambda label, ext: self.run_file(label + "_track", ext))
         if s.op == "monitor":
             # the Monitor switches to the step's selection (params["selection"], as the Monitor's Save to Test writes it, or the params
             # themselves): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81)
@@ -639,11 +679,17 @@ class TestEngine:
             missing = sorted(b["expected"] - set(b["arrived"]))
         return False, "sync '%s': node(s) %s did not arrive within %.1f s" % (label, ", ".join(str(n) for n in missing), timeout)
 
+    def run_file(self, what: str, ext: str) -> str:
+        """A file of this run: test_results/<start stamp>_<serial>_<what>_<NNN>.<ext> (0.8.97)."""
+        if not getattr(self, "run_base", ""):
+            self.run_no = getattr(self, "run_no", 0) or next_run_no()
+            self.run_base = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), _safe(self.dut_serial) if self.dut_serial else _safe(self.test.test_id if self.test else "test"))
+        return run_file_name(self.run_base, what, self.run_no, ext)
+
     def _write_result(self, t: Test, t0: float):
-        stem = os.path.splitext(os.path.basename(self.csv_path))[0] if self.csv_path else "%s-%s-%s" % (time.strftime("%Y%m%d_%H%M%S"), t.test_id, _safe(t.name))
-        path = os.path.join(results_dir(), stem + ".json")
+        path = self.run_file("report", "json")
         # CSV report: header block then one row per step
-        self.csv_path = os.path.join(results_dir(), stem + ".csv")
+        self.csv_path = self.run_file("report", "csv")
         try:
             import csv
             with open(self.csv_path, "w", newline="") as fh:

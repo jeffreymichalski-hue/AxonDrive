@@ -2097,15 +2097,30 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             ok, detail = out2["r"]; assert ok, detail
             assert "cleared" in detail and rec.kept == [] and panel.track.stats["g_vec"].n < 20, (detail, rec.kept, panel.track.stats["g_vec"].n, n0)   # the statistics started over (a few samples since)
             r2 = sim.read(); assert all(abs(v) < 0.5 for v in r2["rpy"])                                          # the IMU's zero untouched
+            # 0.8.97: the imu_track_save step writes the track since the clear to the run's file, test_results/<run>_<label>_<NNN>.<ext>
+            assert _drain(app, 1.5, lambda: panel.track.samples > 30)
+            run_dir = os.path.join(tmp, "test_results"); os.makedirs(run_dir, exist_ok=True)
+            path_fn = lambda what, ext: os.path.join(run_dir, "20261127_090000_SN7_%s_004.%s" % (what, ext))
+            out3 = {}
+            th3 = threading.Thread(target=lambda: out3.setdefault("r", app._imu_track_save_from_test(3, {"label": "find_home_all"}, path_fn)), daemon=True); th3.start()
+            assert _drain(app, 5.0, lambda: "r" in out3)
+            ok, detail = out3["r"]; assert ok and detail.endswith("20261127_090000_SN7_find_home_all_004.csv"), (ok, detail)   # the engine adds _track to the label
+            from src import trackfile as TF
+            rows_, truth_, meta_ = TF.load(os.path.join(run_dir, "20261127_090000_SN7_find_home_all_004.csv"))
+            app._drain_log()
+            assert len(rows_) > 3 and meta_.get("imu") == rec.label and any("saved %d track points" % len(rows_) in l for l in _log_lines(app)), (len(rows_), meta_, [l for l in _log_lines(app) if "track" in l][-3:])
             ok, detail = app._imu_zero_from_test(3, {"imu": "usb"}, threading.Event()); assert not ok and "no IMU for 'usb'" in detail
             ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail
             # the step is on the Test page's palette and in a test file's steps
             from src.testplan import Test, Step, OPS
             from dataclasses import asdict
             assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero" and app.PALETTE_ORDER[2] == "imu_track_clear"
+            assert "imu_track_save" in OPS and "imu_track_save" in app.ACTIONS and app.PALETTE_ORDER[3] == "imu_track_save"
+            assert Step("imu_track_save", 3, params={"label": "sine_move"}).label().startswith("imu_track_save: save the Monitor's IMU track as sine_move")
             from src.gui_monitor_panel import stop_recorders
             panel.close(); stop_recorders(app); app.imu_recorders.clear()                                        # no recording left: nothing to clear
             ok, detail = app._imu_track_clear_from_test(3, {}); assert ok and "nothing to clear" in detail
+            ok, detail = app._imu_track_save_from_test(3, {"label": "x"}, path_fn); assert not ok and "no IMU is being recorded" in detail
             t = Test("t902", "zero first", steps=[Step("imu_zero", 3, params={"imu": "any"}), Step("hold", 3)])
             path = os.path.join(tmp, "t902.json"); json.dump({"test_id": "t902", "name": "zero first", "steps": [asdict(st) for st in t.steps]}, open(path, "w")); t2 = Test.load(path)
             assert t2.steps[0].op == "imu_zero" and t2.steps[0].params == {"imu": "any"} and t2.steps[0].label().startswith("imu_zero: reset the IMU to the origin")
@@ -2240,10 +2255,12 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
             try:
                 app._imu_capture_start(); assert app._imu_capture_tracks == [panel.track] and app._imu_tap in panel.track.taps
                 assert _drain(app, 1.5, lambda: len(app._imu_capture) > 50)
-                eng.csv_path = os.path.join(tmp, "20261120_080000-tS_T01-step test.csv"); eng.outcome = "PASS"
+                run_dir_ = os.path.join(tmp, "test_results", "20261120_080000_SN7_003"); os.makedirs(run_dir_, exist_ok=True)   # 0.8.97: one folder per run
+                eng.csv_path = os.path.join(run_dir_, "20261120_080000_SN7_report_003.csv"); eng.outcome = "PASS"
+                eng.run_file = lambda what, ext: os.path.join(run_dir_, "20261120_080000_SN7_%s_003.%s" % (what, ext))
                 app._imu_capture_stop(); assert app._imu_tap not in panel.track.taps
                 n_cap = len(app._imu_capture); app._imu_log_write(eng)
-                ulg = os.path.join(tmp, "imu_data", "20261120_080000-tS_T01-step test.ulg")
+                ulg = os.path.join(run_dir_, "20261120_080000_SN7_imu_monitor_003.ulg")
                 assert _drain(app, 5.0, lambda: os.path.exists(ulg) and any("IMU log of the run" in l for l in _log_lines(app)))
                 from src import ulog as UL
                 d = UL.read_ulog(ulg)
@@ -2255,9 +2272,9 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
                 # 0.8.81: the Analyze window reads a result file beside its IMU log - the step table, the criteria, the tuning read-out, the plot
                 import json
                 from src import testplan as TPm
-                old_rd = TPm.results_dir; TPm.results_dir = lambda: os.path.join(tmp, "results"); os.makedirs(TPm.results_dir(), exist_ok=True)
+                old_rd = TPm.results_dir; TPm.results_dir = lambda: os.path.join(tmp, "test_results"); os.makedirs(TPm.results_dir(), exist_ok=True)
                 try:
-                    res = os.path.join(TPm.results_dir(), "20261120_080000-tS_T01-step test.json")
+                    res = os.path.join(run_dir_, "20261120_080000_SN7_report_003.json")                                             # the IMU log is <run>_imu_monitor_003.csv beside it
                     with open(res, "w") as fh:
                         json.dump({"test_id": "tS_T01", "name": "step test", "outcome": "PASS", "started": "2026-11-20 08:00:00", "criteria": IA.evaluate([{"metric": "step.overshoot_pct.max", "max": 30.0}], m),
                                    "metrics": m, "steps": []}, fh)
