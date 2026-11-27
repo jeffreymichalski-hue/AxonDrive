@@ -12,17 +12,22 @@ from src import kinematics as K, sensors as S    # noqa: E402
 def test_the_default_chain_is_the_torso():
     m = K.load(None)
     assert [j["id"] for j in m["joints"]] == ["hip_yaw", "bow"] and m["imu"]["mount_mm"] == [0.0, 1200.0, -150.0] and m["joints"][1]["origin_mm"] == [0.0, 0.0, 0.0] and m["joints"][1]["arm_mm"] == 44.7
-    R, p = K.imu_pose(m, K.joint_angles(m, {"MR_003": 0.0, "ML_001": 0.0, "ML_002": 0.0}))
+    R, p = K.imu_pose(m, K.joint_angles(m, {"MR_003": 0.0, "ML_001": 0.03485, "ML_002": 0.03485}))   # the pair at its + stroke end: upright (0.8.96)
     assert p == [0.0, 1200.0, -150.0] and R == K.IDENTITY
     R, p = K.imu_pose(m, K.joint_angles(m, {"MR_003": math.radians(90)}))                     # the hip turns the 150 mm offset (forward) onto -X
     assert all(abs(a - b) < 1e-9 for a, b in zip(p, [-150.0, 1200.0, 0.0]))
-    ang = K.joint_angles(m, {"ML_001": 0.0447, "ML_002": 0.0447})                               # 44.7 mm of travel over the 44.7 mm arm: 1 rad of bow
+    ang = K.joint_angles(m, {"ML_001": 0.07955, "ML_002": 0.07955})                             # 44.7 mm past the zero (the + stroke end, 34.85) over the 44.7 mm arm: 1 rad
     assert abs(ang["bow"] - 1.0) < 1e-12 and ang["hip_yaw"] == 0.0
+    assert abs(K.joint_angles(m, {"ML_001": 0.03485, "ML_002": 0.03485})["bow"]) < 1e-12          # at the + stroke end the torso is upright (0.8.96)
+    assert abs(K.joint_angles(m, {"ML_001": 0.0, "ML_002": 0.0})["bow"] + 0.7796) < 1e-3          # at the stroke's center it is 44.7 deg forward
+    assert K.joint_angles(m, {})["bow"] == 0.0                                                     # the pair not homed: taken as upright
     R, p = K.imu_pose(m, ang)
     assert p[0] == 0.0 and p[1] < 1200.0 and p[2] > -150.0                                        # extended: laid back (+Z) and down
     assert abs(math.hypot(p[1], p[2]) - math.hypot(1200.0, 150.0)) < 1e-9                        # on its arc about the hip pivot, the origin
-    R, p = K.imu_pose(m, K.joint_angles(m, {"ML_001": -0.0349, "ML_002": -0.0349}))             # the pair retracted 34.9 mm (its stroke end): the torso bowed forward
-    assert abs(p[1] - 747.0) < 1.0 and abs(p[2] + 951.0) < 1.0, p                                # 44.7 deg forward and down about the hip pivot: (0, 747, -951)
+    R, p = K.imu_pose(m, K.joint_angles(m, {"ML_001": -0.0349, "ML_002": -0.0349}))             # the pair at its - stroke end: the torso 89.4 deg forward, lying flat
+    assert abs(p[1] + 137.0) < 1.0 and abs(p[2] + 1201.5) < 1.0, p                               # (0, -137, -1202): the rig's track's far end
+    R, p = K.imu_pose(m, K.joint_angles(m, {"ML_001": 0.0, "ML_002": 0.0}))                       # the pair at its center, home: 44.7 deg forward
+    assert abs(p[1] - 747.0) < 1.0 and abs(p[2] + 951.0) < 1.0, p
     # the frames: robot (X right, Y up, Z out of the back) <-> tracker (x forward, y right, z down): a proper rotation
     assert K.robot_to_track([1, 0, 0]) == [0.0, 1.0, 0.0] and K.robot_to_track([0, 1, 0]) == [0.0, 0.0, -1.0] and K.robot_to_track([0, 0, 1]) == [-1.0, 0.0, 0.0]
     c = K.C_ROBOT_TO_TRACK; det = sum(c[0][i] * (c[1][(i + 1) % 3] * c[2][(i + 2) % 3] - c[1][(i + 2) % 3] * c[2][(i + 1) % 3]) for i in range(3)); assert abs(det - 1.0) < 1e-12
@@ -35,7 +40,7 @@ def test_the_default_chain_is_the_torso():
 
 def test_the_simulated_vn100_rides_the_chain():
     imu = S.SimImu()
-    state = {"MR_003": 0.0, "ML_001": 0.0, "ML_002": 0.0}
+    state = {"MR_003": 0.0, "ML_001": 0.03485, "ML_002": 0.03485}                                    # the pair at its + stroke end: the torso upright (0.8.96)
     imu.state_fn = lambda: (K.load(None), state)
     r0 = imu.read()
     R0 = S.rpy_to_matrix(*r0["rpy"]); M = K.mount_matrix(K.load(None))
@@ -45,7 +50,7 @@ def test_the_simulated_vn100_rides_the_chain():
     state["MR_003"] = math.radians(30); time.sleep(0.02); r1 = imu.read()
     R1 = S.rpy_to_matrix(*r1["rpy"]); ax, ang = K.axis_angle(K._mul(R1, K._transpose(R0)))
     assert abs(math.degrees(ang) - 30.0) < 1.5 and abs(abs(ax[2]) - 1.0) < 0.02                      # the hip turned it 30 deg about the vertical (tracker z)
-    state["MR_003"] = 0.0; state["ML_001"] = state["ML_002"] = 0.03; time.sleep(0.02); r2 = imu.read()
+    state["MR_003"] = 0.0; state["ML_001"] = state["ML_002"] = 0.06485; time.sleep(0.02); r2 = imu.read()
     R2 = S.rpy_to_matrix(*r2["rpy"]); ax, ang = K.axis_angle(K._mul(R2, K._transpose(R0)))
     assert abs(math.degrees(ang) - math.degrees(0.03 / 0.0447)) < 1.5 and abs(abs(ax[1]) - 1.0) < 0.02     # the bow pitched it 38.5 deg about the tracker's y (the robot's X)
     assert imu.ride_pos[2] > -150.0 and imu.ride_pos[1] < 1200.0                                      # extended: laid back
@@ -64,7 +69,7 @@ def test_the_arm_mode_is_anchored_to_the_home_position():
     IMU on the back plate, a half turn about X, tracks in the robot frame (0.8.85)."""
     from src import imu_track as IT
     imu = S.SimImu(); imu.imu_noise = 0.0; imu.imu_true_mount = K.IDENTITY                             # (a tilt the model does not know is what Align measures)
-    state = {"MR_003": math.radians(30), "ML_001": 0.0, "ML_002": 0.0}
+    state = {"MR_003": math.radians(30), "ML_001": 0.03485, "ML_002": 0.03485}                      # the hip 30 deg, the pair at its + end: upright
     model = K.load(None)
     assert model["imu"]["mount_rpy_deg"] == [0.0, 0.0, 0.0] and K.mount_matrix(model) == K.M_LEVEL      # level: reads zero at home
     imu.state_fn = lambda: (model, state)
@@ -80,12 +85,12 @@ def test_the_arm_mode_is_anchored_to_the_home_position():
     state["MR_003"] = 0.0; time.sleep(0.02); r = imu.read(); tr.feed(1.1, r)
     p0 = [1000.0 * v for v in K.track_to_robot(tr.pos)]
     assert all(abs(v) < 12.0 for v in p0), p0                                                   # back at home: the origin
-    state["ML_001"] = state["ML_002"] = 0.03; time.sleep(0.02); r = imu.read(); tr.feed(1.2, r)   # the pair extended: laid back and down, in Y and Z only
+    state["ML_001"] = state["ML_002"] = 0.06485; time.sleep(0.02); r = imu.read(); tr.feed(1.2, r)   # the pair extended: laid back and down, in Y and Z only
     pb = [1000.0 * v for v in K.track_to_robot(tr.pos)]
     _, want = K.imu_pose(model, K.joint_angles(model, state)); want = [a - b for a, b in zip(want, model["imu"]["mount_mm"])]
     assert all(abs(a - b) < 12.0 for a, b in zip(pb, want)) and pb[2] > 300 and pb[1] < -30, (pb, want)       # back and down about the hip pivot: (0, -168, +780)
     # the wrong mount in the model: the check says so (the IMU's gravity does not agree) - at home, where the error is the mount's alone
-    state["ML_001"] = state["ML_002"] = 0.0; time.sleep(0.02); r = imu.read()
+    state["ML_001"] = state["ML_002"] = 0.03485; time.sleep(0.02); r = imu.read()                 # upright: the error is the mount's alone
     tr2 = IT.ImuTrack(imu); tr2.set_mode("arm"); tr2.set_lever(tr.lever); tr2.chain_fn = tr.chain_fn; tr2.set_mount(K.mount_matrix(K.load({"imu": {"mount_rpy_deg": [90, 0, 0]}})))
     tr2.reset(0.0); tr2.feed(1.0, r); assert abs(tr2.mount_err_deg - 90.0) < 3.0
     # without a chain the Reset position is the origin, as before
@@ -222,7 +227,7 @@ def test_an_unhomed_motor_is_taken_as_at_home():
     pos = K.positions_from_app(app)
     assert set(pos) == {"ML_001"} and abs(pos["ML_001"] - 0.044) < 1e-9                    # only the homed one, relative to its center
     assert K.unhomed_motors(app) == ["ML_002", "MR_003"]
-    ang = K.joint_angles(K.load(None), pos); assert abs(ang["bow"] - 0.044 / 0.0447) < 1e-9 and ang["hip_yaw"] == 0.0
+    ang = K.joint_angles(K.load(None), pos); assert abs(ang["bow"] - (0.044 - 0.03485) / 0.0447) < 1e-9 and ang["hip_yaw"] == 0.0
 
 
 def _close(a, b, tol=1e-6):
@@ -296,7 +301,7 @@ def test_the_simulators_homing_track_matches_the_rig():
     """0.8.93: the linear pair's Find Home on the rig (tracks/20261125_151356_..., the VN-100's attitudes replayed with the mount
     roll 270 / yaw 90 and the chain's anchor at the + stroke end) against the simulated VN-100 riding the chain through the same
     stroke, tracked in the arm mode as the Monitor does: the same arc about the hip pivot in the Y-Z plane - radius 1209 mm, from
-    37.5 deg back through -51.8 deg forward, back to home. Skipped when the rig's track is not in the tree."""
+    upright (the + stroke end, 0.8.96) through 96 deg forward, back to the stroke's center 52 deg forward. Skipped when the rig's track is not in the tree."""
     import csv
     import os
     import subprocess
@@ -322,8 +327,8 @@ def test_the_simulators_homing_track_matches_the_rig():
         state["ML_001"] = state["ML_002"] = trav; time.sleep(0.004); r = imu.read(); t[0] += 0.1; tr.feed(t[0], r)
         p = [1000.0 * v for v in K.track_to_robot(tr.pos)]; return [p[0], p[1] + m[1], p[2] + m[2]]
     sim = [step(v) for v in [0.03485] * 3 + [0.03485 - 0.0697 * k / 40 for k in range(41)] + [-0.03486 + 0.03486 * k / 20 for k in range(21)]]
-    assert abs(ang(ry[0], rz[0]) - ang(sim[0][1], sim[0][2])) < 0.5                                   # both start 37.5 deg back
-    assert abs(min(ang(a, b) for a, b in zip(ry, rz)) - min(ang(p[1], p[2]) for p in sim)) < 0.5      # both reach -51.8 deg forward
-    assert abs(ang(ry[-1], rz[-1]) - ang(sim[-1][1], sim[-1][2])) < 1.5                               # both end at home (the rig's pair 0.6 mm short of center)
+    assert abs(ang(ry[0], rz[0]) - ang(sim[0][1], sim[0][2])) < 0.5 and abs(ang(ry[0], rz[0]) + 7.1) < 0.5   # both start upright (the mount's own -7.1 deg)
+    assert abs(min(ang(a, b) for a, b in zip(ry, rz)) - min(ang(p[1], p[2]) for p in sim)) < 0.5      # both reach 96 deg forward, lying flat
+    assert abs(ang(ry[-1], rz[-1]) - ang(sim[-1][1], sim[-1][2])) < 1.5                               # both end at the stroke's center, 52 deg forward (the rig's pair 0.6 mm short)
     assert all(abs(math.hypot(a, b) - 1209.0) < 2.0 for a, b in zip(ry, rz)) and all(abs(math.hypot(p[1], p[2]) - 1209.0) < 0.5 for p in sim)
     assert all(abs(p[0]) < 1e-6 for p in sim) and max(abs(float(r["x_mm"])) for r in real) < 70.0      # in the Y-Z plane (the rig wobbles 60 mm in X)

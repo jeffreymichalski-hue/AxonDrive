@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.95.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.96.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -367,7 +367,10 @@ RCM fixture's rotary). A step move for this analysis should hold its target for 
 `timeout_s` of a few seconds (`mS_R001` / `mS_R002` and `mS_L001` / `mS_L002`: +-5 deg and +-5 mm, held 3 s). The step tests `tS_R001`
 (rotary) and `tS_L001` (coupled linears) run three +5 / -5 pairs after `imu_zero`, home and `imu_track_clear`, with criteria on the
 overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
-linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar).
+linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar). It names
+`arm_rcm_R1_L2_L3.json` - the rig's wiring, the rotary on node 1 - so the system step refuses it where the motors come up in another
+order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.96) is the same fifteen steps with the coupled
+linears on nodes 1 and 2 and the rotary on node 3, naming `arm_rcm.json`: the one to run under `--sim`.
 
 ### 4.6 The Monitor selection of a test
 

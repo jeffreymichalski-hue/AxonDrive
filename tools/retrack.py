@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--first-travel-mm", type=float, default=None, metavar="MM", help="the linear pair's travel from its center at the first point (the chain's "
                     "anchor, as the Monitor's Reset uses it after a Find Home; default: the first point is home). +34.85 for a track that starts at the + stroke end")
     ap.add_argument("--first-hip-deg", type=float, default=0.0, metavar="DEG", help="the hip's angle from its center at the first point (default 0)")
+    ap.add_argument("--model", metavar="SYSTEM.json", help="the system configuration whose robot model anchors the chain (default: the built-in torso rig)")
     ap.add_argument("-o", "--out", help="output file (default: <name>_mount_<r>_<p>_<y>.csv)")
     a = ap.parse_args()
     head, rows = [], []
@@ -51,6 +52,10 @@ def main():
     M = K.mount_matrix({"imu": {"mount_rpy_deg": list(a.mount)}})
     R0 = K.rpy_to_matrix(float(data[0][ix["roll_deg"]]), float(data[0][ix["pitch_deg"]]), float(data[0][ix["yaw_deg"]]))
     model = K.load(None)
+    if a.model:
+        import json
+        with open(a.model) as f:
+            model = K.load(json.load(f).get("robot_model"))
     pos = {"MR_003": math.radians(a.first_hip_deg)}
     if a.first_travel_mm is not None:
         pos["ML_001"] = pos["ML_002"] = a.first_travel_mm / 1000.0

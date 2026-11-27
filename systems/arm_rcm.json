@@ -221,7 +221,8 @@
           0.0
         ],
         "arm_mm": 44.7,
-        "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm 44.7 fitted from the rig's find-home track of 2026-11-25 (69.7 mm of stroke, 89.3 deg of bow) until the measured moment arm replaces it; the axis is +X: retracting the pair bows the torso forward and down (toward -Z), extending lays it back"
+        "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm 44.7 fitted from the rig's find-home track of 2026-11-25 (69.7 mm of stroke, 89.3 deg of bow) until the measured moment arm replaces it; zero_travel_mm 34.85 (0.8.96): the torso is upright with the pair at its + stroke end, so the stroke's center (the pair's home) is 45 deg forward; the axis is +X: retracting the pair bows the torso forward and down (toward -Z), extending raises it",
+        "zero_travel_mm": 34.85
       }
     ],
     "imu": {

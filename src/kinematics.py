@@ -8,8 +8,10 @@ by the motor's angle (rad, from the center found by Find Home), a bow joint by a
 arm (the actuator's moment arm about the pivot). The IMU is a point on the last link. The model lives in the system configuration
 ("robot_model"); DEFAULT is the torso rig: the hip yaw at the origin, the bow about the same pivot - the linear pair pulls the torso down about the hip
 rotary's pivot (0.8.92; the pivot was modelled 50 mm up before) - the IMU at (0, 1200, -150) mm: on the torso's back plate, which stands 150 mm
-forward of the hip axis (0.8.89). The actuator's arm, 44.7 mm, is fitted from the rig's find-home track (69.7 mm of stroke, 89.3 deg of bow)
-until the measured moment arm replaces it.
+forward of the hip axis (0.8.89), with the torso upright. The actuator's arm, 44.7 mm, is fitted from the rig's find-home track (69.7 mm of
+stroke, 89.3 deg of bow) until the measured moment arm replaces it; the torso is upright with the pair at its + stroke end (zero_travel_mm
+34.85, 0.8.96: the rig's track starts upright and lies 90 deg forward at the - end, so the stroke's center, the pair's home, is 45 deg
+forward - the simulator was bowing 45 deg either way about upright before).
 
 The simulator's external VN-100 rides this chain (sensors.SimImu), and the Monitor shows the 3-D track and the arm-mode lever in this
 frame. The tracker (imu_track) works in its own world frame - x forward, y right, z down - and robot_to_track / track_to_robot
@@ -25,9 +27,11 @@ DEFAULT = {
     "joints": [
         {"id": "hip_yaw", "label": "Hip rotation", "motor": "MR_003", "type": "revolute", "origin_mm": [0.0, 0.0, 0.0], "axis": [0.0, 1.0, 0.0]},
         {"id": "bow", "label": "Torso bow", "motors": ["ML_001", "ML_002"], "type": "pushrod", "origin_mm": [0.0, 0.0, 0.0], "axis": [1.0, 0.0, 0.0],
-         "arm_mm": 44.7, "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm from the rig's find-home track of "
-                                 "2026-11-25: 69.7 mm of stroke bowed the torso 89.3 deg, so travel / arm = bow angle with arm 44.7 mm (to be replaced by the "
-                                 "measured moment arm); the axis is +X: retracting the pair bows the torso forward and down (toward -Z), extending lays it back"},
+         "arm_mm": 44.7, "zero_travel_mm": 34.85,
+         "note": "the pair pulls the torso down about the hip rotary's pivot, the origin (0.8.92); arm_mm from the rig's find-home track of 2026-11-25: 69.7 mm "
+                 "of stroke bowed the torso 89.3 deg, so (travel - zero_travel) / arm = bow angle with arm 44.7 mm (to be replaced by the measured moment arm); "
+                 "zero_travel_mm 34.85 (0.8.96): the torso is upright with the pair at its + stroke end, the stroke's center is 45 deg forward; the axis is +X: "
+                 "retracting the pair bows the torso forward and down (toward -Z), extending raises it"},
     ],
     "imu": {"mount_mm": [0.0, 1200.0, -150.0], "link": "bow", "mount_rpy_deg": [0.0, 0.0, 0.0]},
 }
@@ -56,7 +60,7 @@ def load(d: Optional[Dict]) -> Dict:
     for j in out["joints"]:
         j.setdefault("type", "revolute"); j.setdefault("origin_mm", [0.0, 0.0, 0.0]); j.setdefault("axis", [0.0, 1.0, 0.0])
         if j["type"] == "pushrod":
-            j.setdefault("arm_mm", 44.7)
+            j.setdefault("arm_mm", 44.7); j.setdefault("zero_travel_mm", 0.0)
     return out
 
 
@@ -107,9 +111,12 @@ def joint_angles(model: Dict, positions: Dict[str, float]) -> Dict[str, float]:
         if j.get("type") == "pushrod":
             ids = j.get("motors") or ([j["motor"]] if j.get("motor") else [])
             travel = [positions[i] for i in ids if i in positions]
-            trav = (sum(travel) / len(travel)) if travel else 0.0                     # m: the pair moves together
             arm = float(j.get("arm_mm", 44.7) or 44.7) / 1000.0
-            out[j["id"]] = trav / arm if arm else 0.0
+            if not travel:                                                          # the pair not there or not homed: the link at its zero (upright)
+                out[j["id"]] = 0.0; continue
+            trav = sum(travel) / len(travel)                                         # m from the stroke's center: the pair moves together
+            zero = float(j.get("zero_travel_mm", 0.0) or 0.0) / 1000.0              # 0.8.96: the travel at which the link is at its zero (the rig: the + stroke end)
+            out[j["id"]] = (trav - zero) / arm if arm else 0.0
         else:
             out[j["id"]] = float(positions.get(j.get("motor", ""), 0.0))
     return out
