@@ -370,7 +370,7 @@ class Track3D(tk.Canvas):
         and fits them. origin_shown False (Re-zero at home): the origin is the home position. loaded: a track read from a file
         (Load track, 0.8.94), amber, drawn under everything else so the live track can be laid over it; loaded_label names it."""
         from .gui_sensors import AX_COLORS
-        from .kinematics import robot_to_track, track_to_robot, project_robot
+        from .kinematics import robot_to_track, track_to_robot, view_rows, project_robot
         self._last = (points, title, kept, truth, origin_shown, loaded, loaded_label)
         self.delete("all"); w = int(self.winfo_width() or int(self["width"])); h = int(self.winfo_height() or int(self["height"]))
         if w < 40 or h < 40:
@@ -402,7 +402,11 @@ class Track3D(tk.Canvas):
             lo3 = [min(q[i] for q in scene) for i in range(3)]; hi3 = [max(q[i] for q in scene) for i in range(3)]
             self.center = [(lo3[i] + hi3[i]) / 2.0 for i in range(3)]
         c = self.center
-        pr = [project_robot([q[i] - c[i] for i in range(3)], view) for q in scene]   # the scene about the center, on the screen (m)
+        rx, ry, rd = view_rows(view)                                              # 0.8.95: the view's rows once, not per point
+        def proj(q):
+            x0, x1, x2 = q[0] - c[0], q[1] - c[1], q[2] - c[2]
+            return (rx[0] * x0 + rx[1] * x1 + rx[2] * x2, ry[0] * x0 + ry[1] * x1 + ry[2] * x2, rd[0] * x0 + rd[1] * x1 + rd[2] * x2)
+        pr = [proj(q) for q in scene]                                              # the scene about the center, on the screen (m)
         if self.auto or self.ext is None:
             self.ext = max(max(abs(q[i]) for q in pr for i in range(2)), 5e-4)    # at least a millimeter across: a still IMU shows a dot, not noise blown up
         ext = self.ext
@@ -411,10 +415,10 @@ class Track3D(tk.Canvas):
         self._region = (min(q[0] for q in pr) * scale, max(q[0] for q in pr) * scale, min(q[1] for q in pr) * scale, max(q[1] for q in pr) * scale)
         self._tell_scrollbars(w, h)
         def sp(p_track):                                                          # a tracker-frame point to canvas coordinates
-            q = track_to_robot(p_track); x, y, _ = project_robot([q[i] - c[i] for i in range(3)], view)
+            x, y, _ = proj(track_to_robot(p_track))
             return cx + x * scale, cy + y * scale
         def sr(q):                                                                # a robot-frame point to canvas coordinates
-            x, y, _ = project_robot([q[i] - c[i] for i in range(3)], view)
+            x, y, _ = proj(q)
             return cx + x * scale, cy + y * scale
         if loaded:                                                                # the track loaded from a file: amber, underneath
             coords = []
@@ -1379,6 +1383,21 @@ class MonitorPanel(ttk.Frame):
         if self.rec is not None and self.rec.track.lever != self._lever():
             self.rec.track.set_lever(self._lever())
 
+    def _follow_model_lever(self):
+        """The IMU mount boxes follow the loaded configuration's robot model when it changes (0.8.95: a configuration loaded after the
+        Monitor opened, or Align / Save orientation rewriting the model)."""
+        try:
+            from .kinematics import model_of
+            want = [float(v) for v in model_of(self.app)["imu"]["mount_mm"]]
+        except Exception:
+            return
+        if want != getattr(self, "_model_lever", None):
+            self._model_lever = want
+            if any(abs(a - b) > 1e-6 for a, b in zip(self._lever_mm(), want)):
+                for v, x in zip(self.v_lever, want):
+                    v.set("%g" % x)
+                self._lever_changed()
+
     def _track_toggle(self):
         self._show_imu_widgets(self.is_imu)
 
@@ -1418,10 +1437,18 @@ class MonitorPanel(ttk.Frame):
             for m in TRACK_MODES:
                 if m.startswith(mode):
                     self.cmb_mode.set(m); self.var_mode.set(m)
-            lever = d.get("lever_mm")
-            if isinstance(lever, (list, tuple)) and len(lever) == 3:
-                for v, x in zip(self.v_lever, lever):
-                    v.set("%g" % float(x))
+            lever = d.get("lever_mm")                                                              # 0.8.95: the boxes follow the configuration's robot model;
+            if isinstance(lever, (list, tuple)) and len(lever) == 3:                              # a saved lever that differs is not used (a stale +150 mirrored
+                try:                                                                               # the hip's arc to +Z)
+                    from .kinematics import model_of
+                    want = [float(v) for v in model_of(self.app)["imu"]["mount_mm"]]
+                except Exception:
+                    want = None
+                if want is not None and any(abs(float(a) - b) > 1e-6 for a, b in zip(lever, want)):
+                    self.app.log("IMU mount boxes follow the configuration's robot model %s mm; the saved %s is not used" % ([round(v, 1) for v in want], [round(float(v), 1) for v in lever]))
+                else:
+                    for v, x in zip(self.v_lever, lever):
+                        v.set("%g" % float(x))
             if "keep_tracks" in d:
                 self.var_keep.set(bool(d["keep_tracks"])); self._keep_changed()
             if "track_3d" in d:
@@ -1696,6 +1723,7 @@ class MonitorPanel(ttk.Frame):
                 self._redraw()
                 self.lbl_values.configure(text=self._values_line())
                 if kind == "imu" and self.rec is not None:
+                    self._follow_model_lever()
                     tr = self.rec.track
                     if self._bottom_shown:
                         tab = tr.stat_table()

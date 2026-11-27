@@ -256,6 +256,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.after(50, self._tick)
         self._tick_seen = 0
         self.after(1000, self._watchdog)
+        self._start_stall_reporter()
         from .trace import watch_main_thread
         watch_main_thread(lambda: getattr(self, "_tick_n", 0))         # AXONDRIVE_TRACE=1: a plain thread that prints where the Tk thread is stuck
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -3207,6 +3208,39 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except tk.TclError:
             pass
 
+    STALL_S = 0.3                                                    # a tick later than this is a stall: the drives' deadman is 0.5 s
+
+    def _start_stall_reporter(self):
+        """A thread that watches the GUI's tick (0.8.95): when the next tick is more than STALL_S late it takes the GUI thread's stack
+        and, once the GUI runs again, logs how long it stood and where - the line the drives' deadman ("GUI stopped kicking") cannot
+        say. One line per stall, at most one every 5 s."""
+        import sys
+        import threading
+        import traceback
+        main = threading.get_ident()
+        self._tick_at = time.monotonic()
+        def run():
+            last_report = 0.0
+            while not self.closing:
+                time.sleep(0.1)
+                try:
+                    since = time.monotonic() - self._tick_at
+                    if since < self.STALL_S:
+                        continue
+                    frames = sys._current_frames().get(main)
+                    where = traceback.extract_stack(frames)[-6:] if frames is not None else []
+                    t_seen = self._tick_at
+                    while not self.closing and self._tick_at == t_seen:          # wait for the GUI to come back
+                        time.sleep(0.05)
+                    stood = self._tick_at - t_seen
+                    if time.monotonic() - last_report >= 5.0:
+                        last_report = time.monotonic()
+                        chain = " <- ".join("%s:%d %s" % (os.path.basename(f.filename), f.lineno, f.name) for f in reversed(where))
+                        self.log("GUI stalled %.1f s at %s" % (stood, chain or "?"))
+                except Exception:
+                    pass
+        threading.Thread(target=run, name="stall-reporter", daemon=True).start()
+
     def _watchdog(self):
         """A second, independent timer: when the _tick chain stops (seen in 0.8.34 after a test's system step ran on the Tk thread) it is
         restarted, the deadman is fed, and the trace says so. Never blocks."""
@@ -3230,6 +3264,7 @@ class AxonGui(TestPagesMixin, tk.Tk):
         if self.closing:
             return
         self._tick_n = getattr(self, "_tick_n", 0) + 1
+        self._tick_at = time.monotonic()                                 # the stall reporter watches this
         if self._tick_n % 40 == 0:
             from .trace import trace, configure_report
             trace("configure events: " + configure_report())

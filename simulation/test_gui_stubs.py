@@ -1996,6 +1996,15 @@ def test_the_monitor_records_the_simulated_vn100():
                 files = os.listdir(os.path.join(tmp, "tracks")); assert len(files) == 1 and files[0].endswith("_track.csv") and "_track" in files[0], files
                 txt = open(os.path.join(tmp, "tracks", files[0])).read(); assert "t_s,t_mono_s,t_epoch_s,x_mm,y_mm,z_mm,vx_mmps" in txt and "# frame:" in txt and "# time:" in txt and any("track points" in l for l in _log_lines(app))
                 M.save_settings({"track_format": "ply"}); TK.filedialog.save_to = os.path.join(tmp, "tracks", "second_track.ply"); panel._save_track()
+                # 0.8.95: the IMU mount boxes follow the configuration's robot model; a saved lever that differs is not used
+                assert [float(v.get()) for v in panel.v_lever] == [0.0, 1200.0, -150.0]
+                stale = dict(panel.selection()); stale["lever_mm"] = [0.0, 1200.0, 150.0]; panel._apply_rest(stale); app._drain_log()
+                assert [float(v.get()) for v in panel.v_lever] == [0.0, 1200.0, -150.0] and any("the saved [0.0, 1200.0, 150.0] is not used" in l for l in _log_lines(app))
+                for v in panel.v_lever[2:]:
+                    v.set("150")
+                panel._lever_changed(); assert abs(panel.rec.track.lever[0] + 0.15) < 1e-9             # typed: z +150 is tracker x -0.15
+                panel._model_lever = None; panel._follow_model_lever()
+                assert [float(v.get()) for v in panel.v_lever] == [0.0, 1200.0, -150.0] and abs(panel.rec.track.lever[0] - 0.15) < 1e-9     # the model's again when it (re)loads
                 # 0.8.94: Load track draws a saved file in amber under the live track; the x takes it off; Clear tracks leaves it
                 TK.filedialog.open_from = os.path.join(tmp, "tracks", "second_track.ply"); panel._load_track()
                 assert panel.loaded_track and panel.loaded_track[0].startswith("second_track.ply (") and len(panel.loaded_track[1]) > 0
