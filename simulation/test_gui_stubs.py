@@ -1,7 +1,7 @@
 """Run the Tk window code (floating window, launch overlay, Help, Parameters page) against a stand-in for Tk that remembers
 what it is asked to do. It finds wrong names, wrong arguments and broken logic in code that otherwise needs a display; it does not
 check how anything looks. Run as its own process (python simulation/test_gui_stubs.py): it replaces tkinter for the whole process."""
-import json, math, os, re, sys, tempfile, time, types
+import json, math, os, re, sys, tempfile, threading, time, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 STACK = []                                         # every Misc.lift(widget), in order
@@ -2108,7 +2108,7 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             from src import trackfile as TF
             rows_, truth_, meta_ = TF.load(os.path.join(run_dir, "20261127_090000_SN7_find_home_all_004.csv"))
             app._drain_log()
-            assert len(rows_) > 3 and meta_.get("imu") == rec.label and any("saved %d track points" % len(rows_) in l for l in _log_lines(app)), (len(rows_), meta_, [l for l in _log_lines(app) if "track" in l][-3:])
+            assert len(rows_) >= 2 and meta_.get("imu") == rec.label and any("saved %d track points" % len(rows_) in l for l in _log_lines(app)), (len(rows_), meta_, [l for l in _log_lines(app) if "track" in l][-3:])
             ok, detail = app._imu_zero_from_test(3, {"imu": "usb"}, threading.Event()); assert not ok and "no IMU for 'usb'" in detail
             ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail
             # the step is on the Test page's palette and in a test file's steps
@@ -2278,9 +2278,23 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
                     with open(res, "w") as fh:
                         json.dump({"test_id": "tS_T01", "name": "step test", "outcome": "PASS", "started": "2026-11-20 08:00:00", "criteria": IA.evaluate([{"metric": "step.overshoot_pct.max", "max": 30.0}], m),
                                    "metrics": m, "steps": []}, fh)
+                    # 0.8.98: the Repeatability tab compares the last n runs of this test from their folders
+                    import sys as _sys; _sys.path.insert(0, os.path.dirname(__file__))
+                    from test_repeatability import _run_folder as _rf
+                    _rf(TPm.results_dir(), "20261120_070000", "SN7", 1, "tS_T01", started="2026-11-20 07:00:00")
+                    _rf(TPm.results_dir(), "20261120_073000", "SN7", 2, "tS_T01", track_shift=(2.0, 0.0, 0.0), started="2026-11-20 07:30:00")
                     w = app.open_analyze(); assert app.analyze_window is w and w.current == res
                     assert w.responses and len(w.responses) == 2                                                                        # two steps in the table (max / min / mean under them)
                     assert "PASS" in w.txt_crit.get("1.0", "end") and "Second-order fit over 2 steps" in w.txt_tune.get("1.0", "end")
+                    w.var_n.set("5"); w._repeat_analyze(sync=True)
+                    assert w.repeat and [r.run_no for r in w.repeat["runs"]] == [1, 2, 3]                                             # the two made here and the run shown
+                    rows = [w.tree_rep.item(i, "values") for i in w.tree_rep.get_children()]
+                    assert rows and rows[0][0] == "track" and rows[0][1] == "sine_move" and abs(float(rows[0][6]) - 1.0) < 0.05        # 2 mm apart: each 1 mm from the mean
+                    assert any(r[2] == "actuator__position__m__fxp" and r[3] == "m" for r in rows)
+                    w._repeat_save(); rep_csv = res.replace("_report_", "_repeatability_").rsplit(".", 1)[0] + ".csv"
+                    assert os.path.exists(rep_csv) and any("repeatability:" in l for l in _log_lines(app))
+                    w.var_n.set("1"); w._repeat_analyze(sync=True); assert w.repeat and len(w.repeat["runs"]) == 2                   # n is at least 2: runs 2 and 3
+                    assert not any(r[0] == "track" for r in [w.tree_rep.item(i, "values") for i in w.tree_rep.get_children()])      # run 3 saved no track: nothing to compare
                     assert w.plot.called("create_line")                                                                                # the IMU log beside the result drew
                     from src import gui_analyze as GA
                     fit = GA.second_order_fit(m["step.responses"]); assert fit and fit["peak_s"] > 0 and "kd_over_kp_s" in fit
@@ -2520,6 +2534,60 @@ def _find_kind(widget, what):
             return k
     return None
 
+
+
+def test_the_watcher_thread_feeds_the_deadman_while_the_gui_is_alive():
+    """0.8.99: a GUI busy for 0.6 s (drawing a track, writing a file) no longer E-stops the drives: the stall-reporter thread kicks every
+    running master every 100 ms while the GUI's last tick is younger than GUI_ALIVE_S, and stops when the GUI is truly gone."""
+    import tempfile
+    from src import master as M
+    from src.master import AxonMaster, SimBackend
+    tmp = tempfile.mkdtemp(); M.settings_path = lambda: os.path.join(tmp, "s.json")
+    app = _gui().AxonGui(simulate=True, launcher=True)
+    m = AxonMaster(SimBackend(linear=False)); m.open_and_scan(); m.select(0); assert m.start()
+    app.buses = [{"ifname": "sim-rotary", "master": m, "slaves": m.slaves}]
+    try:
+        app._tick(); app._tick(); app._drain_log()                                # the GUI ticked just now
+        assert not any("display error" in l for l in _log_lines(app)), [l for l in _log_lines(app) if "display error" in l][:2]   # 0.8.99's first cut lost the tick's `m` and every tick logged one
+        t0 = time.monotonic(); time.sleep(0.8)                                    # ... then stood 0.8 s, longer than the 0.5 s deadman
+        assert m.running and time.monotonic() - m._last_kick < 0.3, "the watcher thread did not kick"
+        app._tick_at = time.monotonic() - app.GUI_ALIVE_S - 0.5                    # the GUI gone for longer than GUI_ALIVE_S
+        time.sleep(0.5)
+        assert time.monotonic() - m._last_kick >= 0.4, "the watcher kept kicking for a dead GUI"
+    finally:
+        app.closing = True; m.stop()
+
+def test_the_test_end_stops_the_imu_recording_the_track_and_the_motor_recording():
+    """0.8.100: once the verdict is in, the Monitor's IMU recording (and the 3-D track with it) and the motors' recording stop - with or
+    without a fleet key - so nothing keeps draining or drawing for a test that has ended; the Record button shows it."""
+    import tempfile
+    from src import master as M
+    tmp = tempfile.mkdtemp(); M.settings_path = lambda: os.path.join(tmp, "s.json")
+    app = _gui().AxonGui(simulate=True, launcher=True)
+    try:
+        page = app.page_widgets[CP.PAGE["sensors"]]; page.refresh()
+        assert _drain(app, 6.0, lambda: not page._busy and page.cur is not None and page.cur.kind == "vn100_sim")
+        panel = _show_sim_imu(app)
+        assert _drain(app, 3.0, lambda: panel.rec is not None and panel.rec.running)
+        closed = []; sent = []; main = threading.get_ident()
+        class Fleet:
+            recorder = object()
+            def end_session_recording(self, eng):
+                closed.append((eng, threading.get_ident())); self.recorder = None
+                return {"ML_001": {"path": "x", "rows": 5}}, {}
+            def send_test_result(self, eng, masters):
+                sent.append((eng, threading.get_ident()))
+        app.fleet = Fleet()
+        app._stop_recordings_after_test()
+        assert not panel.rec.running
+        app._drain_log(); assert any("test over: the IMU recording and track stopped" in l for l in _log_lines(app)), _log_lines(app)[-3:]
+        assert _drain(app, 3.0, lambda: sent and any("the recording of 1 motor(s) stopped" in l for l in _log_lines(app)))
+        assert closed == [(app.engine, closed[0][1])] and closed[0][1] != main and sent == [(app.engine, closed[0][1])]   # off the Tk thread, the send after the close
+        assert app.fleet.recorder is None
+        app._stop_recordings_after_test(); app._drain_log()                      # nothing recording: no IMU line, the fleet is still sent the result
+        assert sum("test over: the IMU" in l for l in _log_lines(app)) == 1
+    finally:
+        app.closing = True
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

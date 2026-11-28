@@ -31,10 +31,23 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.97"
+__version__ = "0.8.100"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
+
+
+def _tail(d, n):
+    """The last n items of a deque, as a list. Walking in from the END costs n steps; islice(d, start, end) walks from the FRONT and cost
+    the whole two-minute ring (48000 steps per column, 77 columns) under the master's lock every recorder pass - the cycle thread, which
+    needs the lock for every exchange, was held off ~100 ms per master per second, and a coupled pair skewed by whichever member's bus
+    was stalled (0.8.100)."""
+    from itertools import islice
+    if n <= 0:
+        return []
+    out = list(islice(reversed(d), n))
+    out.reverse()
+    return out
 
 
 @dataclass
@@ -1711,20 +1724,14 @@ class AxonMaster:
         """The last n samples of the time column and of each named column, copied under the lock. The copy is bounded by n (not the
         ring's two minutes), so the cycle thread, which needs the same lock for every exchange, is held off for microseconds: copying
         the whole ring here let the drives miss process-data deadlines and fault on the rig (0.8.61)."""
-        from itertools import islice
         with self.lock:
             total = len(self.hist_t)
             n = max(0, min(int(n), total))
-            start = total - n
-            ts = list(islice(self.hist_t, start, total))
+            ts = _tail(self.hist_t, n)
             cols = {}
             for nme in names:
                 d = self.hist.get(nme)
-                if d is None:
-                    cols[nme] = []
-                else:
-                    ln = len(d); s0 = max(0, ln - n)
-                    cols[nme] = list(islice(d, s0, ln))
+                cols[nme] = [] if d is None else _tail(d, n)
         return ts, cols
 
     def history_window(self, names, t_end_offset_s, window_s, max_points=1200):

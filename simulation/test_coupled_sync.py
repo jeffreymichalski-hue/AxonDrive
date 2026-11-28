@@ -197,3 +197,29 @@ def test_coupled_enable_disable():
 
 if __name__ == "__main__":
     test_coupled_move(); test_coupled_delta_phase(); test_coupled_home(); test_sync_strategies(); test_coupled_enable_disable(); print("ok test_coupled_sync")
+
+
+def test_a_host_stall_during_a_sine_is_reported_as_latency_not_motor_error():
+    """0.8.100: the sine's tracking error is measured against the command the drive has had, not the one about to be sent. A host that
+    stood still (the GUI process, 0.3 s in run 020) used to jump the command and read as a 13 mm 'tracking error' of a 10 mm sine - the
+    motor had followed every command it was given. Now such a stall is counted and said in the detail, and the error stays the motor's."""
+    logs = []; masters, r = setup(logs)
+    try:
+        mv = Move("L05", "sine 10 mm", kind="sine", node=1, motor_type="linear", units="mm", amplitude=10.0, period_s=1.0, duration_s=2.0, plus_limit=30, minus_limit=30, timeout_s=2.5, tolerance=0.5, kp=20000, kd=300)
+        m = masters[0]
+        real = m.position; t_begin = time.monotonic(); done = []; me = threading.get_ident()
+        def slow():                                     # once, a second into the sine, the runner's loop stands 0.35 s (as a stalled host would);
+            if not done and time.monotonic() - t_begin > 1.0 and threading.get_ident() == me:   # the cycle thread reads position() too: not it
+                done.append(1); time.sleep(0.35)
+            return real()
+        m.position = slow
+        ok, detail = r.run_move(mv, threading.Event())
+        assert ok, detail
+        assert "the host stood still 1 time(s)" in detail and "0.3" in detail, detail
+        worst = float(detail.split("worst tracking error ")[1].split(" mm")[0])
+        assert worst < 5.0, detail                         # the motor's own lag on a 10 mm, 1 s sine - not the 10-15 mm the command jumped
+        assert any("counts as host latency" in l for l in logs)
+        print(detail)
+    finally:
+        for m in masters:
+            m.stop()

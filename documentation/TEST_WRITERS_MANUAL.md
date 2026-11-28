@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.97.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.100.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -14,10 +14,11 @@ engine reads and writes, their units and semantics, and how a test executes.
   moves/          mR_B001.json, mR_B002.json ...   one Move per file, named <move_id>.json
   tests/          tR_B001.json, tR_B002.json ...   one Test per file, named <test_id>.json
   nodes.json                                 per-node calibration written by find_center
-  test_results/   20261127_093012_SN0042_017/           one folder per run (0.8.97), every file in it <start stamp>_<serial>_<what>_<run no>.<ext>:
+  test_results/   20261127_093012_SN0042_017_PASSED/    one folder per run (0.8.97; _PASSED / _FAILED appended when it ends, 0.8.99), every file in it <start stamp>_<serial>_<what>_<run no>.<ext>:
                     ..._report_017.csv, .json           the report
                     ..._status_log_017.txt              the status log as it stands when the run ends
                     ..._ML_001_monitor_017.csv ...      the 400 Hz telemetry of every motor for the whole run
+                    ..._report_analysis_017.json        the tracking-error analysis of those recordings (0.8.100)
                     ..._imu_monitor_017.ulg, .csv       every IMU sample of the run
                     ..._find_home_all_track_017.csv     the tracks the test's imu_track_save steps name (<label>_track)
                   the run number counts every run on the computer (run_counter.txt); the test id stands in for a serial the test does not ask for.
@@ -377,7 +378,7 @@ RCM fixture's rotary). A step move for this analysis should hold its target for 
 overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
 linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar). It names
 `arm_rcm_R1_L2_L3.json` - the rig's wiring, the rotary on node 1 - so the system step refuses it where the motors come up in another
-order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.97) is the same fifteen steps with the coupled
+order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.96) is the same fifteen steps with the coupled
 linears on nodes 1 and 2 and the rotary on node 3, naming `arm_rcm.json`: the one to run under `--sim`.
 
 ### 4.6 The Monitor selection of a test
@@ -469,7 +470,10 @@ keeps holding where the ramp ended.
 `min_bus_voltage_v` limit (supply droop or a supply in current limit; set it on the Limits page, 0 = not checked), or a
 motor not following its sine: a sine move's `max_tracking` (units; 0 = off) is the lag behind the command, held for
 0.25 s after the first half period, that fails the move. Every sine step reports its worst tracking error, so set
-`max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy).
+`max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy). The lag is
+measured against the command the drive has had, not the one about to be sent (0.8.100): when the host itself stands
+still (the GUI process busy; 0.3 s seen in `--sim`), the command jumps, the motor does not, and the step's detail says
+*the host stood still n time(s), x s at the longest* - host latency, logged as such, not motor error.
 
 ### Per-motor Move page defaults
 

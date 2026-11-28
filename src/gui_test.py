@@ -253,8 +253,10 @@ class TestPagesMixin:
         """The status log as it stands when the run ends, to the run's folder as <run>_status_log_<NNN>.txt (0.8.97)."""
         try:
             path = eng.run_file("status_log", "txt")
+            self._drain_log()
+            lines = list(getattr(self, "log_lines", []))
             with open(path, "w") as fh:
-                fh.write(self.txt_log.get("1.0", "end-1c") + "\n")
+                fh.write("\n".join(lines) + "\n")
             self.log("status log of the run -> %s" % path)
         except Exception as e:
             self.log("status log of the run not written: %s" % e)
@@ -277,6 +279,46 @@ class TestPagesMixin:
             except Exception as e:
                 self.ui_call(lambda: self.log("IMU log not written: %s" % e))
         threading.Thread(target=work, daemon=True).start()
+
+    def _stop_recordings_after_test(self):
+        """The test is over: the Monitor's IMU recording (and with it the 3-D track) and the motors' recording stop (0.8.100). The track
+        keeps what it drew, the plots keep what they hold, and nothing is drained or redrawn for a test that has ended; a motor recording
+        is closed here whether or not a fleet is configured (before, only a station with a fleet key closed it)."""
+        from .gui_monitor_panel import recorders
+        n = 0
+        for r in recorders(self, running_only=True):
+            try:
+                r.stop(); n += 1
+            except Exception as e:
+                self.log("monitor: the IMU recording was not stopped: %s" % e)
+        for p in self.monitor_panels():
+            try:
+                if getattr(p, "is_imu", False) and hasattr(p, "_rec_button"):
+                    p._rec_button()
+            except Exception:
+                pass
+        if n:
+            self.log("test over: the IMU recording and track stopped")
+        fl = getattr(self, "fleet", None)
+        eng = self.engine
+        masters = []
+        for mo in self.motors:
+            if mo["master"] not in masters:
+                try:
+                    mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                    mo["master"].drive_kind = (mo["cfg"].type if mo.get("cfg") and mo["cfg"].type else None) or mo["master"].motor_type
+                except Exception:
+                    pass
+                masters.append(mo["master"])
+        if fl is None:
+            return
+        def work():                                                      # the last second's drain and the analysis take seconds: never on the Tk thread
+            if getattr(fl, "recorder", None) is not None:                # (0.8.100's first cut did, and the deadman stopped the drives after every run)
+                files, _ = fl.end_session_recording(eng)
+                if files:
+                    self.ui_call(lambda: self.log("test over: the recording of %d motor(s) stopped" % len(files)))
+            fl.send_test_result(eng, masters)                            # the result and the recording go to the fleet, after the recording is closed
+        threading.Thread(target=work, name="test-end", daemon=True).start()
 
     def _refresh_test_progress(self):
         if hasattr(self, "btn_test_stop"):
@@ -308,21 +350,9 @@ class TestPagesMixin:
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
                 self._results_shown_for = self.engine.result_path
                 self._imu_capture_stop(); self._imu_log_write(self.engine)
+                self._stop_recordings_after_test()
                 self._status_log_of_run(self.engine)
                 self._show_result_screen()
-                fl = getattr(self, "fleet", None)
-                if fl is not None:                                               # the result and the Monitor's recording go to the fleet, off the Tk thread
-                    masters = []
-                    for mo in self.motors:
-                        if mo["master"] not in masters:
-                            masters.append(mo["master"])
-                    for mo in self.motors:
-                        try:
-                            mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
-                            mo["master"].drive_kind = (mo["cfg"].type if mo.get("cfg") and mo["cfg"].type else None) or mo["master"].motor_type
-                        except Exception:
-                            pass
-                    threading.Thread(target=fl.send_test_result, args=(self.engine, masters), daemon=True).start()
 
     RESULT_COLORS = {"PASS": "#6FC58B", "FAIL": "#E85555", "ABORTED": "#F2A03D"}
 
@@ -1455,12 +1485,11 @@ class TestPagesMixin:
         path = path_fn(label, TF.FORMATS.get(fmt, TF.FORMATS[TF.DEFAULT])["ext"])
         out = {}
         done = threading.Event()
-        def put():
+        def put():                                                                 # only the Monitor's settings are read on the GUI thread (0.8.99)
             try:
                 panel = next((p for p in self.monitor_panels() if getattr(p, "is_imu", False) and getattr(p, "rec", None) is recs[0]), None)
-                rezero = bool(panel.var_rezero.get()) if panel is not None else False
-                lever = panel._lever_mm() if panel is not None else None
-                out["n"], out["truth"] = save_track_file(self, recs[0], path, fmt, rezero=rezero, lever_mm=lever)
+                out["rezero"] = bool(panel.var_rezero.get()) if panel is not None else False
+                out["lever"] = panel._lever_mm() if panel is not None else None
             except Exception as e:
                 out["err"] = str(e)
             finally:
@@ -1470,6 +1499,10 @@ class TestPagesMixin:
             return False, "the Monitor did not answer"
         if "err" in out:
             return False, "track not saved: %s" % out["err"]
+        try:
+            out["n"], out["truth"] = save_track_file(self, recs[0], path, fmt, rezero=out["rezero"], lever_mm=out["lever"])   # the file is written here, on the engine's thread
+        except Exception as e:
+            return False, "track not saved: %s" % e
         self.log("saved %d track points%s to %s (%s)" % (out["n"], " + the simulator's true path" if out["truth"] else "", path, TF.FORMATS[fmt]["label"]))
         return True, "%d points -> %s" % (out["n"], os.path.basename(path))
 

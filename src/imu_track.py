@@ -29,7 +29,6 @@ import math
 import threading
 import time
 from collections import deque
-from itertools import islice
 from typing import Dict, List, Optional
 
 from . import sensors as S
@@ -222,13 +221,14 @@ class History:
                 d.clear()
 
     def tail(self, names, n):
-        with self.lock:
-            total = len(self.t); n = max(0, min(int(n), total)); start = total - n
-            ts = list(islice(self.t, start, total))
+        from .master import _tail
+        with self.lock:                                                      # 0.8.100: copied from the end (see master._tail)
+            total = len(self.t); n = max(0, min(int(n), total))
+            ts = _tail(self.t, n)
             cols = {}
             for k in names:
                 d = self.cols.get(k)
-                cols[k] = list(islice(d, max(0, len(d) - n), len(d))) if d is not None else []
+                cols[k] = _tail(d, n) if d is not None else []
         return ts, cols
 
     def rate(self):
@@ -402,10 +402,19 @@ class ImuTrack:
 
     def refresh_ref_frame(self):
         try:
-            self.ref_frame = self.imu.read_ref_frame()
+            new = self.imu.read_ref_frame()
         except Exception as e:
-            self.error = "reference frame: %s" % e
+            self.error = "reference frame: %s" % e; self._ref_t = time.monotonic(); return
+        old = self.ref_frame
+        self.ref_frame = new
         self._ref_t = time.monotonic()
+        if old is not None and new is not None and any(abs(a - b) > 1e-6 for ra, rb in zip(old, new) for a, b in zip(ra, rb)):
+            # 0.8.98: a zero / calibration stored in the sensor steps the reported attitude; the slopes over the last samples, the
+            # attitude's unwrap and the bias being measured would make a step of it (rates of thousands of deg/s, a velocity that
+            # ran off at 77 m/s): they start over here, as after a Reset, with the position kept
+            self._rates = []; self._atts = []; self._drates = []; self._recent = []
+            self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = time.monotonic() + BIAS_S
+            self.vel = [0.0, 0.0, 0.0]; self._pos_prev = None; self._R0 = None; self._C = None
 
     # ---- the thread
     def _loop(self):

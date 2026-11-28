@@ -510,6 +510,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
     def log(self, msg):
         line = "%s  %s" % (time.strftime("%H:%M:%S"), msg)
         self.logq.put(line)
+        try:
+            self.log_lines.append(line)                                  # the log as text, for the run's status_log file (0.8.99: reading the Text widget back took 0.9 s)
+            if len(self.log_lines) > 200000:
+                del self.log_lines[:50000]
+        except AttributeError:
+            self.log_lines = [line]
         fl = getattr(self, "fleet", None)
         if fl is not None and not msg.startswith("fleet link:"):
             try:
@@ -3208,12 +3214,29 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except tk.TclError:
             pass
 
-    STALL_S = 0.3                                                    # a tick later than this is a stall: the drives' deadman is 0.5 s
+    STALL_S = 0.3                                                    # a tick later than this is a stall
+    GUI_ALIVE_S = 1.5                                                # the drives are kicked from the watcher thread while the GUI's last tick is younger than this (0.8.99)
+
+    def _kick_all(self):
+        """Feed every running master's deadman."""
+        for b in self.buses:
+            bm = b["master"]
+            if bm.running:
+                bm.kick()
+        for mo in self.motors:
+            if mo["master"].running and mo["master"] is not mo["bus"]["master"]:
+                mo["master"].kick()
+        m = self.master_
+        if m and m.running and not self.buses:
+            m.kick()
 
     def _start_stall_reporter(self):
         """A thread that watches the GUI's tick (0.8.95): when the next tick is more than STALL_S late it takes the GUI thread's stack
         and, once the GUI runs again, logs how long it stood and where - the line the drives' deadman ("GUI stopped kicking") cannot
-        say. One line per stall, at most one every 5 s."""
+        say. One line per stall, at most one every 5 s. Since 0.8.99 the same thread also kicks the drives' deadman every 100 ms
+        as long as the GUI's last tick is younger than GUI_ALIVE_S: a GUI that is drawing a track or writing a file for 0.6 s no longer
+        E-stops the drives (it did, at the end of every run), while a GUI that is truly gone still stops them within GUI_ALIVE_S plus
+        the deadman's 0.5 s."""
         import sys
         import threading
         import traceback
@@ -3225,12 +3248,22 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 time.sleep(0.1)
                 try:
                     since = time.monotonic() - self._tick_at
+                    if since < self.GUI_ALIVE_S:
+                        try:
+                            self._kick_all()
+                        except Exception:
+                            pass
                     if since < self.STALL_S:
                         continue
                     frames = sys._current_frames().get(main)
                     where = traceback.extract_stack(frames)[-6:] if frames is not None else []
                     t_seen = self._tick_at
-                    while not self.closing and self._tick_at == t_seen:          # wait for the GUI to come back
+                    while not self.closing and self._tick_at == t_seen:          # wait for the GUI to come back, feeding the deadman meanwhile
+                        if time.monotonic() - t_seen < self.GUI_ALIVE_S:
+                            try:
+                                self._kick_all()
+                            except Exception:
+                                pass
                         time.sleep(0.05)
                     stood = self._tick_at - t_seen
                     if time.monotonic() - last_report >= 5.0:
@@ -3276,16 +3309,8 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception:
             pass
         try:
-            for b in self.buses:              # every bus's deadman is fed before anything that can fail
-                bm = b["master"]
-                if bm.running:
-                    bm.kick()
-            for mo in self.motors:
-                if mo["master"].running and mo["master"] is not mo["bus"]["master"]:
-                    mo["master"].kick()
+            self._kick_all()                  # every bus's deadman is fed before anything that can fail (the watcher thread feeds it too, 0.8.99)
             m = self.master_
-            if m and m.running and not self.buses:
-                m.kick()
             self._drain_log()
             self._drain_ui_calls()
             self._refresh_test_progress()

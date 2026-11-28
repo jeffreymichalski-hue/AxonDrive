@@ -75,10 +75,11 @@ def next_run_no() -> int:
     return n
 
 
-def run_file_name(base: str, what: str, run_no: int, ext: str) -> str:
+def run_file_name(base: str, what: str, run_no: int, ext: str, folder: Optional[str] = None) -> str:
     """test_results/<start stamp>_<serial>_<NNN>/<start stamp>_<serial>_<what>_<NNN>.<ext> (0.8.97): one folder per run, the files in
-    it named for the run - report, status_log, <motor>_monitor, imu_monitor, <label>_track."""
-    folder = os.path.join(results_dir(), "%s_%03d" % (base, run_no))
+    it named for the run - report, status_log, <motor>_monitor, imu_monitor, <label>_track. The folder gets _PASSED or _FAILED
+    appended when the run ends (0.8.98); folder names it once renamed."""
+    folder = folder or os.path.join(results_dir(), "%s_%03d" % (base, run_no))
     os.makedirs(folder, exist_ok=True)
     return os.path.join(folder, "%s_%s_%03d.%s" % (base, _safe(what), run_no, ext.lstrip(".")))
 
@@ -278,6 +279,7 @@ class TestEngine:
         self.started_str = ""
         self.run_base = ""                                                   # 0.8.97: <start stamp>_<serial>, the stem of every file of the run
         self.run_no = 0
+        self.run_dir = ""                                                    # the run's folder once renamed _PASSED / _FAILED (0.8.98)
         self.duration_s = 0.0
 
     # ---- control ----
@@ -298,7 +300,7 @@ class TestEngine:
         self.abort.clear()
         # 0.8.97: every file of the run is <start stamp>_<serial>_<what>_<run no>.<ext> in test_results/ (the test id stands in for a
         # serial the test does not ask for); the report's name is fixed when the test starts (the session recording uses it)
-        self.run_no = next_run_no()
+        self.run_no = next_run_no(); self.run_dir = ""
         self.run_base = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), _safe(dut_serial) if dut_serial else _safe(test.test_id))
         self.csv_path = self.run_file("report", "csv")
         self.result_path = ""
@@ -684,7 +686,22 @@ class TestEngine:
         if not getattr(self, "run_base", ""):
             self.run_no = getattr(self, "run_no", 0) or next_run_no()
             self.run_base = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), _safe(self.dut_serial) if self.dut_serial else _safe(self.test.test_id if self.test else "test"))
-        return run_file_name(self.run_base, what, self.run_no, ext)
+        return run_file_name(self.run_base, what, self.run_no, ext, getattr(self, "run_dir", "") or None)
+
+    def _mark_run_folder(self, outcome: str):
+        """The run's folder gets _PASSED / _FAILED appended once the outcome is known (0.8.98); the files written after that (the
+        status log, the IMU log, the motors' recordings) land in the renamed folder through run_file."""
+        try:
+            cur = getattr(self, "run_dir", "") or os.path.join(results_dir(), "%s_%03d" % (self.run_base, self.run_no))
+            if not os.path.isdir(cur) or cur.endswith("_PASSED") or cur.endswith("_FAILED"):
+                return
+            new = cur + ("_PASSED" if outcome == "PASS" else "_FAILED")
+            os.rename(cur, new)
+            self.run_dir = new
+            self.csv_path = os.path.join(new, os.path.basename(self.csv_path)) if self.csv_path else self.csv_path
+            self.result_path = os.path.join(new, os.path.basename(self.result_path)) if self.result_path else self.result_path
+        except Exception as e:
+            self.log("run folder not renamed: %s" % e)
 
     def _write_result(self, t: Test, t0: float):
         path = self.run_file("report", "json")
@@ -712,4 +729,5 @@ class TestEngine:
                                   "t_end_s": round(r.t_end - t0, 3) if r.t_end else None} for r in self.results],
                        "criteria": self.criteria_results, "metrics": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in self.metrics.items()}}, fh, indent=2)
         self.result_path = path
+        self._mark_run_folder(self.outcome)
         self.log("report written to %s (.csv/.json)" % self.csv_path)

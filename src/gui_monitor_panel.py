@@ -246,6 +246,7 @@ class Track3D(tk.Canvas):
     button (or Ctrl + the left, or the arrow keys) turns the view about the center - so a zoomed-in view turns about what it shows,
     not about the robot's origin; the left mouse button drags the view, the wheel zooms (toward you: in) and the scrollbars under and beside it move it over the
     whole picture (0.8.85). The six orthogonal views (set_view); Home view puts the angles back."""
+    DRAW_POINTS = 800                                                   # points drawn per path (0.8.100; 1500 before)
 
     def __init__(self, parent, width=300, height=300, xscroll=None, yscroll=None):
         from .gui_sensors import CANVAS_BG
@@ -411,8 +412,9 @@ class Track3D(tk.Canvas):
         if not points and not kept and not loaded:
             self._region = None
             self.create_text(w * 0.5, h * 0.5, text="no track yet", fill="#8a949b"); return
-        kept = [IT.thin(k) for k in kept]                                         # 0.8.94: thinned once, here, so a long recording costs the
-        points = IT.thin(points); truth = IT.thin(truth); loaded = IT.thin(loaded)   # same per redraw as a short one (the GUI tick starved at 10 000 points: the deadman tripped)
+        n_draw = self.DRAW_POINTS                                                 # 0.8.94: thinned once, here, so a long recording costs the
+        kept = [IT.thin(k, n_draw) for k in kept]                                 # same per redraw as a short one (the GUI tick starved at 10 000 points: the deadman tripped);
+        points = IT.thin(points, n_draw); truth = IT.thin(truth, n_draw); loaded = IT.thin(loaded, n_draw)   # 0.8.100: 800 per path - the canvas is about that wide
         allpts = [p for k in kept for p in k] + list(points) + list(truth) + list(loaded)
         rob = [track_to_robot(p) for p in allpts]                                 # the paths in the robot frame
         reach = [(min(min(r[i] for r in rob), 0.0), max(max(r[i] for r in rob), 0.0)) for i in range(3)]

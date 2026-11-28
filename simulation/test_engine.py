@@ -49,9 +49,10 @@ def test_the_run_files_are_named_for_the_run(tmp_path, monkeypatch):
     assert eng.start(t, {}, dut_serial="SN 12/3")
     eng.thread.join(10.0)
     assert eng.run_no == 3 and re.match(r"^\d{8}_\d{6}_SN_12_3$", eng.run_base), eng.run_base
-    folder = tmp_path / (eng.run_base + "_003")                                                       # one folder per run
+    folder = tmp_path / (eng.run_base + "_003_" + ("PASSED" if eng.outcome == "PASS" else "FAILED"))      # one folder per run, the outcome appended at the end (0.8.98)
+    assert folder.is_dir() and not (tmp_path / (eng.run_base + "_003")).exists()
     assert eng.csv_path == str(folder / (eng.run_base + "_report_003.csv")) and eng.result_path == str(folder / (eng.run_base + "_report_003.json"))
-    assert eng.run_file("status_log", "txt") == str(folder / (eng.run_base + "_status_log_003.txt")) and eng.run_file("ML_001_monitor", "csv").endswith("_003/" + eng.run_base + "_ML_001_monitor_003.csv")
+    assert eng.run_file("status_log", "txt") == str(folder / (eng.run_base + "_status_log_003.txt")) and eng.run_file("ML_001_monitor", "csv") == str(folder / (eng.run_base + "_ML_001_monitor_003.csv"))
     assert eng.run_file("find home all_track", ".csv").endswith("_find_home_all_track_003.csv")
     import os
     assert os.path.exists(eng.csv_path) and os.path.exists(eng.result_path)

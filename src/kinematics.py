@@ -95,11 +95,11 @@ M_LEVEL = C_TRACK_TO_ROBOT                 # robot <- a level case (x forward, y
 
 
 def robot_to_track(p: Sequence[float]) -> Vec:
-    return _apply(C_ROBOT_TO_TRACK, p)
+    return [-p[2], p[0], -p[1]]                 # C_ROBOT_TO_TRACK applied by hand (0.8.100: the track canvas converts thousands of points per redraw)
 
 
 def track_to_robot(p: Sequence[float]) -> Vec:
-    return _apply(C_TRACK_TO_ROBOT, p)
+    return [p[1], -p[2], -p[0]]                 # C_TRACK_TO_ROBOT applied by hand
 
 
 # ------------------------------------------------------------------------------------------------------------ the chain

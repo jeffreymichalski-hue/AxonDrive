@@ -66,6 +66,7 @@ class FleetLink:
         self._stop = threading.Event()
         self.last_report = None
         self.recorder = None
+        self.last_session = (None, None)                  # the files and analysis of the last closed recording (0.8.100)
         self.pushed = []
         self.session = time.strftime("%Y%m%d_%H%M%S") + "_" + socket.gethostname().split(".")[0]      # the id of this AxonDrive session
         self._log_lines = []                                 # status log lines not yet sent
@@ -182,8 +183,9 @@ class FleetLink:
             self._log("fleet link: the session recording could not start (%s)" % e)
             return None
 
-    def finish_session_recording(self):
-        """Called when the test ends: stop the recording and analyze it. Returns (files, analysis) or (None, None)."""
+    def finish_session_recording(self, analysis_path=None):
+        """Called when the test ends: stop the recording and analyze it. Returns (files, analysis) or (None, None). The analysis JSON goes to
+        analysis_path when given (0.8.100: the run's folder after its _PASSED/_FAILED rename), else next to the recorder's stem."""
         rec = getattr(self, "recorder", None)
         self.recorder = None
         if rec is None:
@@ -191,7 +193,7 @@ class FleetLink:
         files = rec.stop()
         analysis = analyze_session(files)
         try:
-            with open(rec.stem + "_analysis.json", "w", encoding="utf-8") as fh:
+            with open(analysis_path or (rec.stem + "_analysis.json"), "w", encoding="utf-8") as fh:
                 json.dump({"files": files, "analysis": analysis, "started": rec.started, "recorded_s": time.time() - rec.started}, fh, indent=1)
             from . import analysis as AN
             for lab, a in analysis.items():
@@ -200,6 +202,23 @@ class FleetLink:
         except Exception as e:
             self._log("fleet link: the analysis was not written (%s)" % e)
         return files, analysis
+
+    @staticmethod
+    def _analysis_path(eng):
+        try:
+            return eng.run_file("report_analysis", "json") if hasattr(eng, "run_file") else None
+        except Exception:
+            return None
+
+    def end_session_recording(self, eng):
+        """The test is over: the motors' recording stops and is analyzed whether or not a fleet is configured (0.8.100; before, a station
+        without a fleet key kept recording after the test - the drain every second went on for as long as the window was open)."""
+        try:
+            self.last_session = self.finish_session_recording(self._analysis_path(eng))
+        except Exception as e:
+            self._log("fleet link: the recording was not closed (%s)" % e)
+            self.last_session = (None, None)
+        return self.last_session
 
     def send_test_result(self, eng, masters):
         """A finished test: its report (steps, verdict) and the Monitor's recording of every motor over the test, decimated to 50 Hz, to the fleet.
@@ -217,7 +236,10 @@ class FleetLink:
             if report is None:
                 report = {"test_id": t.test_id, "name": t.name, "outcome": eng.outcome, "started": eng.started_str,
                           "steps": [{"index": r.index, "label": r.label, "status": r.status, "detail": r.detail} for r in eng.results]}
-            files, analysis = self.finish_session_recording()
+            if getattr(self, "recorder", None) is not None:
+                files, analysis = self.finish_session_recording(self._analysis_path(eng))
+            else:
+                files, analysis = getattr(self, "last_session", (None, None))   # 0.8.100: closed by the GUI at the test's end (end_session_recording)
             monitor = {}
             if files:                                            # the whole test, decimated to 50 Hz for the fleet; the full file stays on disk
                 from . import analysis as AN
@@ -240,7 +262,7 @@ class FleetLink:
             body = {"robot": self.robot_id, "key": self.file.get("key"), "session": self.session, "report": report, "monitor": monitor,
                     "report_file": os.path.basename(getattr(eng, "csv_path", "") or ""), "analysis": analysis or {},
                     "files": {"root": root, "report_csv": rel(stem + ".csv") if stem else "", "report_json": rel(stem + ".json") if stem else "",
-                              "report_txt": rel(stem + ".txt") if stem and os.path.exists(stem + ".txt") else "", "analysis": rel(stem + "_analysis.json") if files else "",
+                              "report_txt": rel(stem + ".txt") if stem and os.path.exists(stem + ".txt") else "", "analysis": rel(self._analysis_path(eng) or (stem + "_analysis.json")) if files else "",
                               "monitor": {lab: rel(f["path"]) for lab, f in (files or {}).items()}}}
             out = self._post("/api/robot/test_result", body, timeout=60)
             self.results_sent += 1
@@ -384,9 +406,14 @@ class SessionRecorder:
             lines = []
             from .analysis import epoch_of
             off = epoch_of(0.0)
-            for i in range(n):
-                lines.append("%.4f," % (ts[i] - st["t0"]) + ",".join(("%.6g" % cols[k][i - n]) if (k in cols and i - n >= -len(cols[k])) else "" for k in st["keys"])
-                             + ",%.4f,%.4f" % (ts[i], ts[i] + off))
+            keys = [k for k in st["keys"] if k in cols]
+            series = [cols[k] for k in keys]
+            t0 = st["t0"]
+            for i in range(n):                                   # 0.8.100: a few milliseconds of GIL for every 40 rows, so the cycle threads keep their cadence
+                j = i - n                                        # while the second's 400 rows x 77 columns are formatted (nothing here holds the master's lock)
+                lines.append("%.4f," % (ts[i] - t0) + ",".join(("%.6g" % c[j]) if j >= -len(c) else "" for c in series) + ",%.4f,%.4f" % (ts[i], ts[i] + off))
+                if i % 40 == 39:
+                    time.sleep(0.002)
             st["fh"].write("\n".join(lines) + "\n"); st["rows"] += len(lines); st["last_t"] = ts[-1]
 
     def _loop(self):
@@ -410,7 +437,15 @@ class SessionRecorder:
         out = {}
         for lab, st in self._state.items():
             st["fh"].close()
-            out[lab] = {"path": self.paths[lab], "rows": st["rows"], "drive": self.drive_of(st["m"])}
+            path = self.paths[lab]
+            if not os.path.exists(path) and self.name_fn:        # 0.8.100: the run's folder was renamed _PASSED/_FAILED while the file was open: it lives there now
+                try:
+                    moved = self.name_fn(lab)
+                    if os.path.exists(moved):
+                        path = self.paths[lab] = moved
+                except Exception:
+                    pass
+            out[lab] = {"path": path, "rows": st["rows"], "drive": self.drive_of(st["m"])}
         return out
 
 

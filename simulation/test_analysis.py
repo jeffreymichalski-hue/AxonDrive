@@ -102,3 +102,45 @@ if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_") and callable(f):
             f(); print("ok", n)
+
+
+def test_history_tail_walks_in_from_the_end_of_a_full_ring():
+    """0.8.100: the tail copy cost the whole two-minute ring per column (islice from the front) under the master's lock - ~100 ms per
+    master every recorder pass, during which that bus's cycle thread could not exchange, and a coupled pair skewed by whichever member's
+    bus was stalled. Walking in from the end costs the tail's length: a full ring's tail of 500 samples over 80 columns in a few ms."""
+    from collections import deque
+    from src.master import _tail
+    d = deque(range(48000), maxlen=48000)
+    assert _tail(d, 3) == [47997, 47998, 47999] and _tail(d, 0) == [] and _tail(deque(), 5) == []
+    m = M("ML_001", n=400 * 120)                                                  # a full ring
+    for k in range(78):
+        m.hist["col_%02d" % k] = deque(m.hist["actuator__position__fxp_rad"], maxlen=400 * 120)
+    from src.master import AxonMaster
+    t0 = time.perf_counter(); ts, cols = AxonMaster.history_tail(m, sorted(m.hist), 500); dt = time.perf_counter() - t0
+    assert len(ts) == 500 and len(cols) == 80 and all(len(v) == 500 for v in cols.values()) and ts[-1] == m.hist_t[-1]
+    assert dt < 0.05, "the tail of a full ring took %.0f ms" % (dt * 1000)         # was ~20 ms here and ~100 ms on the station
+
+
+def test_recorder_follows_the_run_folder_rename_and_the_analysis_lands_beside_the_report():
+    """0.8.98 renamed the run's folder _PASSED/_FAILED at the verdict while the recorder's files were open there: the files moved with the
+    folder but the recorder reported their old paths, the analysis could not read them and its JSON went to the old folder (0.8.100)."""
+    tmp = tempfile.mkdtemp(); run = os.path.join(tmp, "20261127_1_S_017"); os.makedirs(run)
+    folder = {"d": run}
+    name_fn = lambda what: os.path.join(folder["d"], "20261127_1_S_%s_017.csv" % what)
+    m = M("ML_001")
+    rec = FL.SessionRecorder([m], os.path.join(run, "20261127_1_S_report_017"), name_fn=lambda lab: name_fn(lab + "_monitor")); rec.start()
+    m.feed(400); rec._drain()
+    os.rename(run, run + "_PASSED"); folder["d"] = run + "_PASSED"                  # the verdict renames the folder under the open file
+    files = rec.stop()
+    assert files["ML_001"]["path"] == os.path.join(run + "_PASSED", "20261127_1_S_ML_001_monitor_017.csv") and os.path.exists(files["ML_001"]["path"])
+    assert FL.analyze_session(files)["ML_001"]["samples"] == files["ML_001"]["rows"] >= 400
+
+    class Eng:
+        run_file = staticmethod(lambda what, ext: os.path.join(folder["d"], "20261127_1_S_%s_017.%s" % (what, ext)))
+    class App:
+        log = staticmethod(lambda s: None)
+    fl = FL.FleetLink.__new__(FL.FleetLink); fl.app = App(); fl.recorder = rec; fl.last_session = (None, None)
+    rec2 = FL.SessionRecorder([m], os.path.join(run, "x"), name_fn=lambda lab: name_fn(lab + "_monitor")); rec2.start(); m.feed(50); fl.recorder = rec2
+    files2, ana = fl.end_session_recording(Eng())
+    assert fl.recorder is None and files2["ML_001"]["rows"] >= 50 and fl.last_session == (files2, ana)
+    assert os.path.exists(os.path.join(run + "_PASSED", "20261127_1_S_report_analysis_017.json"))
