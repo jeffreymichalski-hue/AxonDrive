@@ -119,14 +119,15 @@ class ConfigSidebar(tk.Frame):
         for it in CP.ITEMS:
             row = tk.Frame(self.list, bg=T.BG, highlightthickness=2, highlightbackground=T.BG, cursor="hand2", bd=0)
             kids = [row]
+            ind = 18 * CP.depth(it.id)                    # an item listed under another is set in: Sensors > Lidars, IMUs > VN-100 (0.8.101)
             ic = self._icon(it.icon)
             if ic is not None:
                 lab = tk.Label(row, image=ic, bg=T.BG, bd=0)
                 lab.image = ic
-                lab.pack(side="left", padx=(8, 8), pady=5)
+                lab.pack(side="left", padx=(8 + ind, 8), pady=5 if not ind else 3)
                 kids.append(lab)
-            txt = tk.Label(row, text=it.label, bg=T.BG, fg=T.TEXT, font=("TkDefaultFont", 11), anchor="w")
-            txt.pack(side="left", fill="x", expand=True, pady=5, padx=(0 if ic is not None else 10, 6))
+            txt = tk.Label(row, text=it.label, bg=T.BG, fg=T.TEXT, font=("TkDefaultFont", 11 if not ind else 10), anchor="w")
+            txt.pack(side="left", fill="x", expand=True, pady=5 if not ind else 3, padx=(0 if ic is not None else 10 + ind, 6))
             kids.append(txt)
             badge = tk.Label(row, text="", bg=T.BG, fg=T.WARN, font=("TkDefaultFont", 10, "bold"))     # the count of unsaved changes
             badge.pack(side="right", padx=(0, 10))
@@ -157,6 +158,9 @@ class ConfigSidebar(tk.Frame):
     def apply_filter(self):
         """Show the items that match the search box (all of them when it is empty), the divider between the two groups."""
         matches = {i.id for i in CP.search(self.query(), self.dev)}
+        shown = {i.id for i in CP.visible(self.dev)}
+        for iid in list(matches):                         # an item found under another brings the ones above it, so the list still reads as a tree
+            matches |= {a for a in CP.ancestors(iid) if a in shown}
         for w in self.list.winfo_children():
             w.pack_forget()
         shown_above = shown_below = False
@@ -179,7 +183,7 @@ class ConfigSidebar(tk.Frame):
         self.apply_filter()
 
     def select_page(self, page):
-        it = CP.item_for_page(page)
+        it = CP.leaf_for_page(page)                       # the deepest item that opens the page: VN-100 for the Sensors page
         old, self._active = self._active, (it.id if it else None)
         for iid in (old, self._active):
             if iid in self._rows:

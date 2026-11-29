@@ -1,7 +1,8 @@
 """The Configure window's sidebar: which items it has, which page each one opens, what each section holds, and its search.
 
 It follows QGroundControl's Vehicle Configuration view, a list of setup areas down the left. The order is: Overview, Connection (the old Ports page),
-Robots (QGroundControl's Airframe), Select, Motors (Enable and Move), Sensors, Battery, Collision, Failsafes (the Limits page), Failure Injection,
+Robots (QGroundControl's Airframe), Select, Motors (Enable and Move), Sensors (with its sub-items: Lidars, and IMUs holding one page per kind of
+IMU), Battery, Collision, Failsafes (the Limits page), Failure Injection,
 Drive Modes (QGroundControl's Flight Modes), Joystick, Radio, Return & Dock (Return & Land); a divider; then Parameters and Firmware, and AxonDrive's
 Test and Monitor. A "Search configuration" box above the list filters it by name, keyword, and the parameters each section holds.
 
@@ -16,7 +17,8 @@ from . import params as P
 # page numbers: the first nine are the pages AxonDrive always had, the rest are the new sections
 PAGE: Dict[str, int] = {"connect": 0, "select": 1, "limits": 2, "enable": 3, "move": 4, "test": 5, "monitor": 6, "parameters": 7, "robots": 8,
                         "overview": 9, "battery": 10, "collision": 11, "failure_injection": 12, "drive_modes": 13,
-                        "joystick": 14, "radio": 15, "return_dock": 16, "sensors": 17, "firmware": 18, "joint": 19}
+                        "joystick": 14, "radio": 15, "return_dock": 16, "sensors": 17, "firmware": 18, "joint": 19,
+                        "lidars": 20, "imu_livox": 21}
 PAGE_COUNT = len(PAGE)
 USER_PAGES = (PAGE["test"], PAGE["monitor"])                       # what user mode shows
 MOTOR_TABS: List[Tuple[str, int]] = []          # Motors and Moves are separate sidebar items now (0.8.30); no tab strip
@@ -33,6 +35,7 @@ class Item:
     below: bool = False             # in the group under the divider
     dev_only: bool = True           # False: user mode shows it too
     help: str = ""                  # the help chapter F1 opens (a heading in the Configure guide); "" = none
+    parent: str = ""                # the id of the item this one is listed under (0.8.101: Sensors > Lidars, IMUs > VN-100, Livox Mid-360 IMU)
 
 
 ITEMS: List[Item] = [
@@ -51,6 +54,14 @@ ITEMS: List[Item] = [
     Item("sensors", "Sensors", "sensors", PAGE["sensors"], "The IMUs on the boards: live attitude, mount orientation, six-side and gyro calibration, level horizon.",
          "encoder imu a1333 admt4000 bmi270 bmi330 asm330 vn100 position sensor calibration orientation gyro level horizon",
          help="Sensors"),
+    Item("lidars", "Lidars", "lidar", PAGE["lidars"], "The lidar: its connection, its configuration, and the point cloud it streams.",
+         "lidar livox mid-360 mid360 point cloud ethernet udp extrinsic install attitude scan viewer", help="Lidars", parent="sensors"),
+    Item("imus", "IMUs", "imu", PAGE["sensors"], "The IMUs, one page per kind: the VN-100 (on a board or on USB) and the Livox Mid-360's own.",
+         "imu inertial gyro accelerometer attitude", help="Sensors", parent="sensors"),
+    Item("imu_vn100", "VN-100", "imu", PAGE["sensors"], "The VectorNav VN-100: live attitude, mount orientation, six-side and gyro calibration, zero attitude.",
+         "vectornav vn100 vn-100 usb serial magnetometer heading", help="Sensors", parent="imus"),
+    Item("imu_livox", "Livox Mid-360 IMU", "imu", PAGE["imu_livox"], "The IMU inside the Livox Mid-360: connection, live attitude, mount orientation and calibration.",
+         "livox mid-360 mid360 lidar imu gyro accelerometer calibration orientation", help="Livox Mid-360 IMU", parent="imus"),
     Item("battery", "Battery", "battery", PAGE["battery"], "The supply the actuators run from, and the voltage below which a move stops.",
          "power supply voltage bus", help="Battery"),
     Item("collision", "Collision", "collision", PAGE["collision"], "Contact and stall detection, and the travel limits that keep a joint off its stops.",
@@ -73,6 +84,32 @@ ITEMS: List[Item] = [
     Item("monitor", "Monitor", "monitor", PAGE["monitor"], "The Monitor, in its own window beside this one: the motors' and the IMUs' signals live.", "plot chart signals csv imu track", below=True, dev_only=False),
 ]
 BY_ID: Dict[str, Item] = {i.id: i for i in ITEMS}
+
+
+def depth(item_id: str) -> int:
+    """How deep an item sits: 0 for a top item, 1 for one listed under it, 2 under that."""
+    n = 0
+    it = BY_ID.get(item_id)
+    while it is not None and it.parent and n < 8:
+        n += 1; it = BY_ID.get(it.parent)
+    return n
+
+
+def ancestors(item_id: str) -> List[str]:
+    out = []
+    it = BY_ID.get(item_id)
+    while it is not None and it.parent and len(out) < 8:
+        out.append(it.parent); it = BY_ID.get(it.parent)
+    return out
+
+
+def leaf_for_page(page: int) -> Optional[Item]:
+    """The item the sidebar marks for a page: the deepest one that opens it (page 17 is Sensors, IMUs and VN-100: VN-100 is marked)."""
+    it = item_for_page(page)
+    if it is None:
+        return None
+    same = [i for i in ITEMS if i.page == it.page and (i.id == it.id or it.id in ancestors(i.id))]
+    return max(same, key=lambda i: depth(i.id)) if same else it
 
 
 def item_for_page(page: int) -> Optional[Item]:

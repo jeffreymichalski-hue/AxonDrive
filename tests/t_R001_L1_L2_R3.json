@@ -56,6 +56,39 @@
       }
     },
     {
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "op": "lidar_connect",
+      "params": {
+        "lidar": "sim",
+        "mount": {
+          "mount_mm": [
+            0.0,
+            1000.0,
+            -100.0
+          ],
+          "mount_rpy_deg": [
+            45.0,
+            0.0,
+            270.0
+          ]
+        }
+      }
+    },
+    {
+      "node": 1,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "op": "imu_zero",
+      "params": {
+        "imu": "livox",
+        "hold_s": 1.5
+      }
+    },
+    {
       "op": "enable",
       "node": 1,
       "move_id": "",
@@ -200,7 +233,7 @@
     }
   ],
   "monitor": {
-    "source": "imu:serial:100426",
+    "source": "imu:serial:47MCPSIM000001",
     "group": "Attitude",
     "signals": [
       "att_pitch",

@@ -11,7 +11,7 @@ from . import launcher as L
 
 _REUSE = {"robots": "work", "home": "home", "test": "test", "monitor": "monitor", "parameters": "configure"}
 KINDS = ("overview", "robots", "ports", "select", "battery", "collision", "failsafes", "failure", "drive_modes", "joystick", "motors", "move", "joint", "radio",
-         "home", "sensors", "parameters", "firmware", "test", "monitor")
+         "home", "sensors", "lidar", "imu", "parameters", "firmware", "test", "monitor")
 _cache = {}
 
 
@@ -116,6 +116,17 @@ def icon(kind: str, size: int = 22, color=(236, 238, 240, 255), weight: int = 7)
         arc(50, 50, 26, -30, 30)
         arc(50, 50, 42, 150, 210)
         arc(50, 50, 42, -30, 30)
+    elif kind == "lidar":                                    # a scanner on its base with a fan of rays
+        rr(34, 62, 66, 88, 6)
+        arc(50, 62, 14, 180, 360)
+        line(50, 44, 50, 12)
+        line(38, 48, 14, 24)
+        line(62, 48, 86, 24)
+    elif kind == "imu":                                      # a chip with its three axes
+        rr(12, 44, 52, 84, 6)
+        line(32, 64, 32, 14)
+        line(32, 64, 88, 64)
+        line(32, 64, 66, 34)
     elif kind == "firmware":                                 # an arrow into a tray
         line(50, 10, 50, 56)
         line(30, 38, 50, 58, 70, 38)
