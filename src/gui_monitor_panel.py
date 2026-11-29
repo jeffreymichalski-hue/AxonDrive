@@ -68,13 +68,13 @@ def save_track_file(app, rec, path, fmt, rezero=False, lever_mm=None):
     test's imu_track_save step share it (0.8.97). Returns (points written, the simulator's true path rows). rezero: the track's zero at
     the home position instead of the hip axis; lever_mm: the lever the arm mode uses (the Monitor's boxes; the model's mount when None)."""
     from . import trackfile as TF
-    from .kinematics import model_of, robot_to_track
+    from .kinematics import model_for, robot_to_track
     try:
         sysname = os.path.splitext(os.path.basename(getattr(app.syscfg, "path", "") or ""))[0] or "no_system"
     except Exception:
         sysname = "no_system"
     try:
-        model = model_of(app)
+        model = model_for(app, rec.imu)                                              # this IMU's own mount (0.8.103: the Livox IMU has one)
         mount_mm = [float(v) for v in model["imu"]["mount_mm"]]
         mount_note = list(model["imu"].get("mount_rpy_deg", [0, 0, 0]))
     except Exception:
@@ -152,9 +152,9 @@ class ImuRecorder:
     def sync_model(self):
         """The tracker's mount follows the system configuration's robot model (0.8.85): called when the Monitor shows the IMU and
         after Align writes a new mount."""
-        from .kinematics import model_of, mount_matrix
+        from .kinematics import model_for, mount_matrix
         try:
-            model = model_of(self.app); key = repr(model["imu"].get("mount_rpy_deg"))
+            model = model_for(self.app, self.imu); key = repr(model["imu"].get("mount_rpy_deg"))
         except Exception:
             return
         if key != self._mount_key:
@@ -167,10 +167,8 @@ class ImuRecorder:
         if res is None:
             return None
         try:
-            from .kinematics import model_of
-            model = model_of(self.app)
-            model["imu"]["mount_rpy_deg"] = list(res["mount_rpy_deg"])
-            self.app.syscfg.robot_model = model
+            from .kinematics import set_mount
+            model = set_mount(self.app, self.imu, mount_rpy_deg=list(res["mount_rpy_deg"]))   # the robot's IMU, or the Livox IMU's own entry (0.8.103)
             self._mount_key = repr(model["imu"]["mount_rpy_deg"])
         except Exception:
             pass
@@ -188,9 +186,9 @@ class ImuRecorder:
         if len(pts) < 2:
             return []
         if self.track.mode == "arm":
-            from .kinematics import model_of, robot_to_track
+            from .kinematics import model_for, robot_to_track
             try:
-                x0, y0, z0 = [v / 1000.0 for v in robot_to_track(model_of(self.app)["imu"]["mount_mm"])]
+                x0, y0, z0 = [v / 1000.0 for v in robot_to_track(model_for(self.app, self.imu)["imu"]["mount_mm"])]
             except Exception:
                 x0, y0, z0 = pts[0]
         else:
@@ -831,6 +829,14 @@ class MonitorPanel(ttk.Frame):
     def _imus(self):
         page = self._sensors_page()
         imus = list(getattr(page, "imus", []) or []) if page is not None else []
+        try:
+            from . import config_pages as CP
+            lp = self.app.page_widgets.get(CP.PAGE["imu_livox"])
+            imus += [i for i in (getattr(lp, "imus", []) or []) if i not in imus]        # the Livox Mid-360's own IMU (0.8.101)
+            if getattr(self.app, "livox", None) is not None:                               # a lidar a test connected, the page never opened (0.8.103)
+                imus += [i for i in self.app.livox.imus() if i not in imus]
+        except Exception:
+            pass
         if not imus:
             try:
                 imus = S.find_imus(getattr(self.app, "motors", []) or [])
@@ -929,6 +935,7 @@ class MonitorPanel(ttk.Frame):
             self.rec = recorder_for(self.app, src[1])
             if new:
                 self.app.log("monitor: recording the IMU %s%s" % (self.rec.label, "" if self.rec.has_cal else " (no accelerometer calibration frame on record: the calibrated attitude equals the raw one)"))
+            self._follow_model_lever()                                                    # the boxes show this IMU's own mount (0.8.103)
             self.rec.track.set_mode(self._mode()); self.rec.track.set_lever(self._lever()); self.var_keep.set(bool(self.rec.keep))
             self._rec_button()
         else:
@@ -1304,9 +1311,9 @@ class MonitorPanel(ttk.Frame):
         drawn where the IMU is - the origin at the hip rotary's center of rotation (0.8.84); 0 with Re-zero at home ticked."""
         if self.var_rezero.get():
             return (0.0, 0.0, 0.0)
-        from .kinematics import model_of, robot_to_track
+        from .kinematics import robot_to_track
         try:
-            return tuple(v / 1000.0 for v in robot_to_track(model_of(self.app)["imu"]["mount_mm"]))
+            return tuple(v / 1000.0 for v in robot_to_track(self._model()["imu"]["mount_mm"]))
         except Exception:
             return (0.0, 0.0, 0.0)
 
@@ -1384,6 +1391,12 @@ class MonitorPanel(ttk.Frame):
         if self.rec is not None:
             self.rec.track.set_mode(self._mode()); self._lever_changed()
 
+    def _model(self):
+        """The robot model as the IMU shown sees it: its own mount in "imu" (kinematics.model_for; 0.8.103)."""
+        from .kinematics import model_for
+        rec = getattr(self, "rec", None)
+        return model_for(self.app, rec.imu if rec is not None else None)
+
     def _lever_mm(self):
         """The IMU mount as typed, mm in the robot frame."""
         out = []
@@ -1407,8 +1420,7 @@ class MonitorPanel(ttk.Frame):
         """The IMU mount boxes follow the loaded configuration's robot model when it changes (0.8.95: a configuration loaded after the
         Monitor opened, or Align / Save orientation rewriting the model)."""
         try:
-            from .kinematics import model_of
-            want = [float(v) for v in model_of(self.app)["imu"]["mount_mm"]]
+            want = [float(v) for v in self._model()["imu"]["mount_mm"]]
         except Exception:
             return
         if want != getattr(self, "_model_lever", None):
@@ -1460,8 +1472,7 @@ class MonitorPanel(ttk.Frame):
             lever = d.get("lever_mm")                                                              # 0.8.95: the boxes follow the configuration's robot model;
             if isinstance(lever, (list, tuple)) and len(lever) == 3:                              # a saved lever that differs is not used (a stale +150 mirrored
                 try:                                                                               # the hip's arc to +Z)
-                    from .kinematics import model_of
-                    want = [float(v) for v in model_of(self.app)["imu"]["mount_mm"]]
+                    want = [float(v) for v in self._model()["imu"]["mount_mm"]]
                 except Exception:
                     want = None
                 if want is not None and any(abs(float(a) - b) > 1e-6 for a, b in zip(lever, want)):

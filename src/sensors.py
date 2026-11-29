@@ -27,6 +27,7 @@ KINDS = {
     "spi_imu": {"label": "SPI IMU (BMI330 / ASM330LHHX)", "detect": ("imu__accel_x__mps2", "imu__gyro_x__radps"), "bus": "SPI"},
     "vn100_serial": {"label": "VectorNav VN-100 (serial / USB)", "detect": (), "bus": "serial"},
     "vn100_sim": {"label": "VectorNav VN100 (simulated)", "detect": (), "bus": "simulator"},
+    "livox_imu": {"label": "Livox Mid-360 IMU", "detect": (), "bus": "Ethernet"},
 }
 
 # firmware enumerations (vn100.cpp): correct here if the board's header says otherwise
@@ -78,9 +79,9 @@ MOUNT_ORIENTATIONS = {
     "ROTATION_PITCH_90": _rot("y", 90), "ROTATION_PITCH_270": _rot("y", 270), "ROTATION_PITCH_180": _rot("y", 180),
 }
 
-# the mount orientation the page composes from three drop-downs (roll, pitch, yaw in 90-degree steps), named and labelled as
+# the mount orientation the page composes from three drop-downs (roll, pitch, yaw in 45-degree steps from 0.8.103; 90 before), named and labelled as
 # QGroundControl names its list: ROTATION_ROLL_180_YAW_90 reads "Roll 180°, Yaw 90°"; the matrix is yaw after pitch after roll, as PX4's
-MOUNT_ANGLES = (0, 90, 180, 270)
+MOUNT_ANGLES = (0, 45, 90, 135, 180, 225, 270, 315)
 
 
 def mount_rotation(roll, pitch, yaw):
@@ -98,8 +99,8 @@ def mount_label(roll, pitch, yaw) -> str:
 
 
 def mount_from_matrix(m):
-    """The (roll, pitch, yaw) in 90-degree steps nearest to a stored matrix, and how far it is (0 for an exact standard rotation; a
-    six-side fit lands near one with a small residual). The 64 combinations name only 24 rotations: among equal ones the fewest terms
+    """The (roll, pitch, yaw) in 45-degree steps nearest to a stored matrix, and how far it is (0 for an exact standard rotation; a
+    six-side fit lands near one with a small residual). The combinations name far fewer rotations than there are of them: among equal ones the fewest terms
     win, then a roll-and-yaw form over a pitch one (Roll 180°, Yaw 90° rather than Pitch 180°, Yaw 270°), as QGroundControl's list names them."""
     best = None
     for r in MOUNT_ANGLES:
@@ -139,7 +140,7 @@ def side_tables(simulated):
 
 # what the accelerometer reports at rest: +1 when it reports gravity (the simulator), -1 when it reports the specific force (a VN-100 at
 # rest reads -g on z: the reaction holding it up); the page checks this against the attitude the sensor reports and corrects itself
-GRAVITY_SIGN = {"vn100": 1, "spi_imu": 1, "vn100_serial": -1}
+GRAVITY_SIGN = {"vn100": 1, "spi_imu": 1, "vn100_serial": -1, "livox_imu": -1}
 
 
 class SixSideCalibration:
@@ -619,6 +620,8 @@ class SimImu:
         self.last = {}
         self.state_fn = None                                     # () -> (kinematics model, {motor id: position}) : the IMU rides the robot (0.8.81)
         self._ride = None                                        # (t, p_track_m, v_track) of the last read, for the linear acceleration
+        self.ride_window_s = 0.0                                 # > 0: the ride's acceleration over this window (the simulated lidar's body, 0.8.103)
+        self._ride_hist = []
         self.ride_pos = [0.0, 0.0, 0.0]                          # where the chain puts it, mm in the robot frame (the Sensors page shows it)
 
     def _ride_pose(self):
@@ -642,6 +645,22 @@ class SimImu:
         Rk = _mul(K.C_ROBOT_TO_TRACK, R_case)                                        # tracker world <- case
         p = [v / 1000.0 for v in K.robot_to_track(p_mm)]
         now = time.monotonic(); acc = [0.0, 0.0, 0.0]
+        if self.ride_window_s > 0.0:
+            # 0.8.103, the simulated lidar (read 200 times a second, in bursts when its thread catches up): the acceleration from three
+            # positions a window apart, p(t) - 2 p(t - h) + p(t - 2h) over h squared - a difference over two reads a fraction of a
+            # millisecond apart came out as hundreds of g
+            h = self.ride_window_s; hist = self._ride_hist
+            if not hist or now - hist[-1][0] >= 0.002:
+                hist.append((now, p))
+            while len(hist) > 2 and now - hist[1][0] >= 2.0 * h:
+                hist.pop(0)
+            if len(hist) >= 3 and now - hist[0][0] >= 1.5 * h:
+                t0, p0 = hist[0]; mid = min(hist, key=lambda e: abs(e[0] - (t0 + now) / 2.0)); tm, pm = mid
+                h1, h2 = tm - t0, now - tm
+                if h1 > 1e-3 and h2 > 1e-3:
+                    acc = [2.0 * ((c - b) / h2 - (b - a) / h1) / (h1 + h2) for a, b, c in zip(p0, pm, p)]
+            self._ride = (now, p, [0.0, 0.0, 0.0])
+            return Rk, acc
         if self._ride is not None:
             t0, p0, v0 = self._ride; dt = now - t0
             if 1e-4 < dt < 0.5:

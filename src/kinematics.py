@@ -34,7 +34,14 @@ DEFAULT = {
                  "retracting the pair bows the torso forward and down (toward -Z), extending raises it"},
     ],
     "imu": {"mount_mm": [0.0, 1200.0, -150.0], "link": "bow", "mount_rpy_deg": [0.0, 0.0, 0.0]},
+    "imus": {"livox": {"mount_mm": [0.0, 1000.0, -100.0], "link": "bow", "mount_rpy_deg": [45.0, 0.0, 270.0]}},
 }
+# imus (0.8.103): an IMU with a mount of its own, by kind - "livox" is the Livox Mid-360's IMU (the simulated lidar's and the real
+# one's: one mount on the robot). The lidar sits at (0, 1000, -100) mm with its connector along the robot's +X and rolled 45 deg about
+# its own X axis: its X (forward, away from the connector) points to the robot's left, its dome axis (Z) up and 45 deg toward the
+# front, (0, 0.707, -0.707). Its IMU, read x forward, y right, z down, is then roll 45, pitch 0, yaw 270 from level, and the lidar's
+# extrinsics in the robot frame (lidar_extrinsic) are roll 135, pitch 0, yaw 180; x 0, y 1000, z -100 mm. model_for(app, imu) gives
+# the model with that IMU's mount in "imu", so everything written for the one IMU works for each; set_mount writes the right entry.
 # mount_rpy_deg (0.8.85): how the IMU's case sits on the link, as roll, pitch, yaw (degrees) from LEVEL - level being the case the way
 # an IMU is normally read, x forward (the robot's -Z), y right (+X), z down (-Y), which reports zero attitude at home. Roll is about the
 # case's own x, then pitch about its y, then yaw about its z. [0, 0, 0] is level: what the simulator and every test assume. The torso's
@@ -48,7 +55,8 @@ DEFAULT = {
 
 def load(d: Optional[Dict]) -> Dict:
     """The model from the system configuration's "robot" (missing parts filled from DEFAULT)."""
-    out = {"frame": DEFAULT["frame"], "joints": [dict(j) for j in DEFAULT["joints"]], "imu": dict(DEFAULT["imu"])}
+    out = {"frame": DEFAULT["frame"], "joints": [dict(j) for j in DEFAULT["joints"]], "imu": dict(DEFAULT["imu"]),
+           "imus": {k: dict(v) for k, v in DEFAULT["imus"].items()}}
     if isinstance(d, dict):
         if isinstance(d.get("frame"), str):
             out["frame"] = d["frame"]
@@ -56,6 +64,12 @@ def load(d: Optional[Dict]) -> Dict:
             out["joints"] = [dict(j) for j in d["joints"] if isinstance(j, dict)]
         if isinstance(d.get("imu"), dict):
             out["imu"].update(d["imu"])
+        if isinstance(d.get("imus"), dict):
+            for k, v in d["imus"].items():
+                if isinstance(v, dict):
+                    out["imus"][str(k)] = dict(out["imus"].get(str(k), {"mount_mm": [0.0, 0.0, 0.0], "link": "bow"}), **v)
+    for v in out["imus"].values():
+        v.setdefault("mount_mm", [0.0, 0.0, 0.0]); v.setdefault("mount_rpy_deg", [0.0, 0.0, 0.0])
     out["imu"].setdefault("mount_rpy_deg", [0.0, 0.0, 0.0])
     for j in out["joints"]:
         j.setdefault("type", "revolute"); j.setdefault("origin_mm", [0.0, 0.0, 0.0]); j.setdefault("axis", [0.0, 1.0, 0.0])
@@ -411,6 +425,81 @@ def model_of(app) -> Dict:
         return load(None)
 
 
+def mount_key(imu) -> str:
+    """Which of the model's mounts an IMU uses: "livox" for the Livox Mid-360's IMU (the object, its kind, or the key itself), ""
+    for the robot's IMU (the VN-100 and every other: the model's "imu")."""
+    if isinstance(imu, str):
+        return "livox" if imu in ("livox", "livox_imu") else ""
+    return "livox" if getattr(imu, "kind", "") == "livox_imu" else ""
+
+
+def model_for(app, imu=None) -> Dict:
+    """The application's model as this IMU sees it (0.8.103): model_of with the IMU's own mount in "imu" (and its key in "imu_key"),
+    so imu_pose, mount_matrix and the rest work for the Livox IMU as they do for the VN-100. A fresh copy, as model_of's."""
+    model = model_of(app)
+    k = mount_key(imu)
+    if k and k in model.get("imus", {}):
+        model["imu"] = dict(model["imus"][k]); model["imu_key"] = k
+    return model
+
+
+def set_mount(app, imu=None, mount_rpy_deg=None, mount_mm=None) -> Dict:
+    """Write an IMU's mount into the system configuration's robot model: the model's "imu" for the robot's IMU, its own entry under
+    "imus" for the Livox IMU (whose lidar extrinsics in the configuration's lidars follow). Returns the model as that IMU sees it."""
+    model = model_of(app)
+    k = mount_key(imu)
+    ent = model["imus"].setdefault(k, {"mount_mm": [0.0, 0.0, 0.0], "link": "bow", "mount_rpy_deg": [0.0, 0.0, 0.0]}) if k else model["imu"]
+    if mount_rpy_deg is not None:
+        ent["mount_rpy_deg"] = [float(v) for v in mount_rpy_deg]
+    if mount_mm is not None:
+        ent["mount_mm"] = [float(v) for v in mount_mm]
+    cfg = getattr(app, "syscfg", None)
+    if cfg is not None:
+        cfg.robot_model = model
+        if k == "livox" and hasattr(cfg, "lidars"):
+            cfg.lidars.setdefault("livox", {})["extrinsic"] = lidar_extrinsic(model)
+    return model_for(app, imu)
+
+
+def lidar_extrinsic(model: Dict, key: str = "livox") -> List[float]:
+    """The lidar's extrinsics in the robot frame from its IMU's mount: [roll, pitch, yaw (deg), x, y, z (mm)] as Livox defines them -
+    p_robot = Rz(yaw) Ry(pitch) Rx(roll) p_lidar + (x, y, z). The IMU's case is read x forward, y right, z down; the lidar's own
+    frame is x forward, y left, z up (the dome), half a turn about x from it."""
+    ent = (model.get("imus") or {}).get(key) or model["imu"]
+    M = mount_matrix({"imu": ent})                                                  # robot <- the IMU's case (x forward, y right, z down)
+    R = [[M[i][0], -M[i][1], -M[i][2]] for i in range(3)]                           # robot <- lidar (x forward, y left, z up)
+    rpy = [round(v, 3) + 0.0 for v in matrix_to_rpy(R)]
+    rpy = [v + 360.0 if v < -1e-9 else v for v in rpy]
+    return rpy + [float(v) for v in ent.get("mount_mm", [0.0, 0.0, 0.0])]
+
+
+CONNECTOR_DIRS = {"+x": (1.0, 0.0, 0.0), "-x": (-1.0, 0.0, 0.0), "+z": (0.0, 0.0, 1.0), "-z": (0.0, 0.0, -1.0)}
+
+
+def lidar_mount(connector: str = "+x", roll: float = 0.0, pitch: float = 0.0, yaw: float = 0.0, position_mm: Sequence[float] = (0.0, 0.0, 0.0)) -> Dict:
+    """A Mid-360's mount from how it is described on the robot (0.8.103): the connector pointing along a horizontal axis of the robot
+    frame ("+x" right, "-x" left, "+z" back, "-z" front) with the dome up, then turned by roll, pitch, yaw (deg) about the lidar's
+    OWN axes - roll about its X (the axis through the connector; X points away from the connector), pitch about its Y, yaw about
+    its Z (the dome's axis), right-handed. Returns {"mount_rpy_deg", "mount_mm"} (the IMU's mount for robot_model.imus.livox),
+    "extrinsic" (the lidar's six numbers in the robot frame) and "axes" (the lidar's X, Y, Z in the robot frame)."""
+    c = CONNECTOR_DIRS[str(connector).lower()]
+    x = [-v for v in c]; z = [0.0, 1.0, 0.0]; y = _cross(z, x)
+    R = _mul([[x[i], y[i], z[i]] for i in range(3)], rpy_to_matrix(roll, pitch, yaw))     # robot <- lidar
+    M = [[R[i][0], -R[i][1], -R[i][2]] for i in range(3)]                             # robot <- the IMU's case (x forward, y right, z down)
+    rpy = [round(v, 3) + 0.0 for v in mount_rpy(M)]
+    ent = {"mount_mm": [float(v) for v in position_mm], "link": "bow", "mount_rpy_deg": [v + 360.0 if v < -1e-9 else v for v in rpy]}
+    return {"mount_rpy_deg": ent["mount_rpy_deg"], "mount_mm": ent["mount_mm"], "extrinsic": lidar_extrinsic({"imus": {"livox": ent}, "imu": ent}),
+            "axes": [[round(R[i][j], 4) + 0.0 for i in range(3)] for j in range(3)]}
+
+
+def mount_from_extrinsic(ext: Sequence[float]) -> Dict:
+    """The inverse: the IMU's mount ({"mount_rpy_deg", "mount_mm"}) for a lidar's extrinsics in the robot frame."""
+    R = rpy_to_matrix(*[float(v) for v in ext[0:3]])
+    M = [[R[i][0], -R[i][1], -R[i][2]] for i in range(3)]
+    rpy = [round(v, 3) + 0.0 for v in mount_rpy(M)]
+    return {"mount_rpy_deg": [v + 360.0 if v < -1e-9 else v for v in rpy], "mount_mm": [float(v) for v in ext[3:6]]}
+
+
 def describe(model: Dict) -> str:
     """One line per joint and the IMU, for the log and the help."""
     lines = [model.get("frame", "")]
@@ -418,4 +507,6 @@ def describe(model: Dict) -> str:
         drive = ("%s, pushrod arm %g mm" % (" + ".join(j.get("motors") or []), j.get("arm_mm", 0))) if j.get("type") == "pushrod" else j.get("motor", "")
         lines.append("%s (%s): origin %s mm, axis %s, driven by %s" % (j.get("label", j["id"]), j["id"], j["origin_mm"], j["axis"], drive))
     lines.append("IMU at %s mm on the %s link" % (model["imu"]["mount_mm"], model["imu"].get("link", "last")))
+    for k, v in (model.get("imus") or {}).items():
+        lines.append("%s IMU at %s mm on the %s link, roll, pitch, yaw %s deg from level" % (k, v.get("mount_mm"), v.get("link", "last"), v.get("mount_rpy_deg")))
     return "\n".join(lines)

@@ -24,7 +24,7 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test, monitor=self._monitor_from_test,
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test, monitor=self._monitor_from_test, lidar_connect=self._lidar_connect_from_test,
                                  imu_track_clear=self._imu_track_clear_from_test, metrics=self._metrics_from_test,
                                  imu_track_save=self._imu_track_save_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
@@ -227,11 +227,11 @@ class TestPagesMixin:
     # test_results/<run>/<start stamp>_<serial>_imu_monitor_<NNN>.ulg (ULog: QGroundControl / Flight Review / PlotJuggler / pyulog) and .csv (0.8.97; imu_data/ before)
     def _imu_capture_start(self):
         self._imu_capture = []; self._imu_capture_t0 = time.monotonic(); self._imu_capture_wall = time.time(); self._imu_capture_tracks = []; self._imu_capture_imu = ""
-        for rec in self._imu_recorders(running_only=True):
+        rec = self._test_recorder(running_only=True)                           # the IMU the test's Monitor selection names, else the first recorded
+        if rec is not None:
             tr = rec.track
             tr.taps.append(self._imu_tap); self._imu_capture_tracks.append(tr); self._imu_capture_imu = rec.label; self._imu_capture_mode = tr.mode
-            break
-        if not self._imu_capture_tracks:
+        if not self._imu_capture_tracks and not any(s.op == "lidar_connect" for s in getattr(getattr(self.engine, "test", None), "steps", []) or []):
             self.log("test: no IMU is being recorded - no IMU log for this run (pick the IMU on the Monitor, or give the test a Monitor selection)")
 
     def _imu_tap(self, v):
@@ -634,8 +634,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear", "imu_track_save", "monitor")   # no duration of their own
-    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect")   # no duration of their own
+    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -1332,6 +1332,24 @@ class TestPagesMixin:
         page = self.page_widgets.get(CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
         want = str(params.get("imu", "any") or "any").lower(); hold_s = float(params.get("hold_s", 1.5) or 1.5)
         imus = list(getattr(page, "imus", []) or []) if page is not None else []
+        lx = getattr(self, "livox", None)
+        livox = list(lx.imus()) if lx is not None else []                          # the lidar's own IMU: "livox" (0.8.103), "livox_sim" / "livox_real" to say which
+        if want.startswith("livox"):
+            pick = [i for i in livox if want == "livox" or (i.sim is not None) == (want == "livox_sim")]
+            if want == "livox" and len(pick) > 1:                                  # both open: the one the test's Monitor selection names, else the real one
+                src = str((getattr(getattr(self.engine, "test", None), "monitor", None) or {}).get("source", ""))
+                pick = [i for i in pick if "imu:" + IMK(i) == src] or [i for i in pick if i.sim is None] or pick
+            if not pick:
+                return False, "imu_zero: no Livox IMU is connected (put a lidar_connect step before this one, or connect it on the Lidars page)"
+            imu = pick[0]
+            ok, detail, _info = S.zero_imu(imu, hold_s=hold_s, abort=abort, log=self.log)
+            if ok:
+                def put_lx():
+                    for rec in self._imu_recorders():
+                        if rec.imu is imu or rec.key == IMK(imu):
+                            rec.reset()
+                self.ui_call(put_lx)
+            return ok, ("%s: %s" % (imu.host, detail)) if detail else imu.host
         if not imus:
             imus = S.find_imus(getattr(self, "motors", []) or [])
             if not imus and getattr(self, "simulate", False) and page is not None:
@@ -1368,15 +1386,87 @@ class TestPagesMixin:
             self.ui_call(put)
         return ok, detail
 
+    def _test_recorder(self, running_only=False):
+        """The IMU recording a test's log, criteria and track steps use (0.8.103): the one the running test's Monitor selection names
+        (its "monitor" source, "imu:<key>"), else the first the application holds - as before, when there was one IMU."""
+        recs = self._imu_recorders(running_only)
+        if not recs:
+            return None
+        src = str((getattr(getattr(self.engine, "test", None), "monitor", None) or {}).get("source", ""))
+        return next((r for r in recs if "imu:" + r.key == src), recs[0])
+
+    def _lidar_connect_from_test(self, node, params, abort):
+        """The `lidar_connect` test step (0.8.103), run from the engine thread: connect the Livox Mid-360 - the simulated one, which
+        rides the robot's chain at the Livox mount, or the one on the network - so its IMU can be zeroed, monitored and recorded.
+        params: lidar ("sim" / "real" / "auto": simulated under --sim, else real), lidar_ip, host_ip (else the system configuration's
+        lidars.livox, else the settings), mount ({"mount_mm", "mount_rpy_deg"}: the IMU's mount for this run, put into the robot
+        model). A lidar already connected is kept. The test's Monitor selection is applied again, now that its IMU is there, and the
+        test's IMU log follows it."""
+        from . import livox as LX, kinematics as K
+        lx = LX.manager(self)
+        want = str(params.get("lidar", "auto") or "auto").lower()
+        if want not in ("sim", "real", "auto"):
+            return False, "lidar_connect: lidar must be sim, real or auto (not '%s')" % want
+        key = ("sim" if getattr(self, "simulate", False) else "real") if want == "auto" else want
+        mount = params.get("mount")
+        if isinstance(mount, dict):
+            try:
+                K.set_mount(self, "livox", mount_rpy_deg=mount.get("mount_rpy_deg"), mount_mm=mount.get("mount_mm"))
+            except Exception as e:
+                return False, "lidar_connect: the mount is not usable (%s)" % e
+        notes = []
+        if not lx.is_open(key):
+            st = lx.settings()
+            try:
+                notes = lx.connect(host_ip=str(params.get("host_ip") or st.get("host_ip", "") or ""), lidar_ip=str(params.get("lidar_ip") or st.get("lidar_ip", "") or ""),
+                                   claim=bool(st.get("claim", True)), simulated=(key == "sim"), activate=False)
+            except Exception as e:
+                return False, "lidar_connect (%s): %s" % (key, e)
+        imu = lx.links[key]["imu"]
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0 and not imu.read().get("ok"):          # the IMU stream has to arrive
+            if abort is not None and abort.is_set():
+                return False, "aborted"
+            time.sleep(0.05)
+        if not imu.read().get("ok"):
+            return False, "lidar_connect (%s): connected, but the IMU sends no data (IMU data switched off in the lidar, or its data goes to another host)" % key
+        for n in notes:
+            self.log("lidar_connect: " + n)
+        done = threading.Event()
+        def put():
+            try:
+                t = getattr(self.engine, "test", None)
+                sel = dict(getattr(t, "monitor", None) or {})
+                if sel.get("source") == "imu:" + IMK(imu):
+                    self.apply_monitor_selection(sel, "lidar_connect")              # its IMU is there now: recorded, and every Monitor shows it
+                rec = self._test_recorder(running_only=True)
+                if rec is not None and rec.track not in getattr(self, "_imu_capture_tracks", []):   # the run's IMU log follows the test's IMU
+                    for tr in getattr(self, "_imu_capture_tracks", []):
+                        try:
+                            tr.taps.remove(self._imu_tap)
+                        except ValueError:
+                            pass
+                    self._imu_capture = []; self._imu_capture_tracks = [rec.track]; rec.track.taps.append(self._imu_tap)
+                    self._imu_capture_imu = rec.label; self._imu_capture_mode = rec.track.mode
+            except Exception as e:
+                self.log("lidar_connect: bookkeeping: %s" % e)
+            finally:
+                done.set()
+        self.ui_call(put)
+        done.wait(5.0)
+        m = K.model_for(self, "livox")["imu"]
+        return True, "%s; IMU %s; mount %s mm, roll, pitch, yaw %s deg" % (lx.links[key]["label"], "imu:" + IMK(imu), [round(float(v), 1) for v in m["mount_mm"]],
+                                                                         [round(float(v), 1) for v in m.get("mount_rpy_deg", [0, 0, 0])])
+
     def _metrics_from_test(self, eng):
         """The analysis at the end of a test, for its pass / fail criteria (imu_analysis): the IMU recorded in an open IMU view, over
         the window from the last imu_track_clear / imu_zero step that passed (else the test's start) to the end; the step response of
         the IMU's attitude over every move step whose move is a step. {} when no IMU was recorded."""
         from . import imu_analysis as IA
-        recs = self._imu_recorders()
-        if not recs or not eng.results:
+        rec0 = self._test_recorder()
+        if rec0 is None or not eng.results:
             return {}
-        hist = recs[0].track.hist
+        hist = rec0.track.hist
         cap = list(getattr(self, "_imu_capture", []) or [])
         if cap:
             class _Cap:                                                            # the run's own samples, with the history's rows() interface
@@ -1477,7 +1567,7 @@ class TestPagesMixin:
         from . import appsettings as A
         from . import trackfile as TF
         from .gui_monitor_panel import save_track_file
-        recs = self._imu_recorders()
+        recs = [r for r in (self._test_recorder(),) if r is not None]          # the test's IMU (0.8.103), as the log and the criteria
         if not recs:
             return False, "no IMU is being recorded (give the test a Monitor selection, or a monitor step, naming the IMU)"
         label = str(params.get("label") or "track").strip() or "track"

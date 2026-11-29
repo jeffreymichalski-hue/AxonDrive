@@ -1040,7 +1040,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
             from .gui_config import OverviewFrame, SectionFrame, SensorsFrame
             from .gui_config import JointFrame
             from .gui_sensors import SensorsPage
-            w = OverviewFrame(f, self) if name == "overview" else SensorsPage(f, self) if name == "sensors" else JointFrame(f, self) if name == "joint" else SectionFrame(f, self, name)
+            if name == "lidars":
+                from .gui_lidar import LidarPage
+                w = LidarPage(f, self)
+            elif name == "imu_livox":
+                w = SensorsPage(f, self, family="livox")
+            else:
+                w = OverviewFrame(f, self) if name == "overview" else SensorsPage(f, self) if name == "sensors" else JointFrame(f, self) if name == "joint" else SectionFrame(f, self, name)
             w.pack(fill="both", expand=True)
             self.page_widgets[CP.PAGE[name]] = w
         except ImportError as e:
@@ -1107,6 +1113,9 @@ class AxonGui(TestPagesMixin, tk.Tk):
                 from . import sensors as S
                 page = self.page_widgets.get(CP.PAGE["sensors"])
                 imus = list(getattr(page, "imus", []) or []) or S.find_imus(self.motors)
+                imus += list(getattr(self.page_widgets.get(CP.PAGE["imu_livox"]), "imus", []) or [])       # the Livox Mid-360's own IMU (0.8.101)
+                if getattr(self, "livox", None) is not None:                                                # a lidar a test connected, its page never opened (0.8.103)
+                    imus += [i for i in self.livox.imus() if i not in imus]
                 imu = next((i for i in imus if "imu:" + imu_key(i) == src), None)
                 if imu is not None:
                     recorder_for(self, imu)
@@ -1341,6 +1350,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             sp = self.page_widgets.get(_CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
             if sp is not None:
                 sp.apply_syscfg()                                   # the IMU orientation the configuration carries (0.8.75)
+            for name in ("imu_livox", "lidars"):                    # and the Livox pages: the lidar's IMU orientation, the lidar's connection settings (0.8.101)
+                lp = self.page_widgets.get(_CP.PAGE[name]) if hasattr(self, "page_widgets") else None
+                if lp is not None:
+                    lp.apply_syscfg()
         except Exception as e2:
             self.log("sensors after load: %s" % e2)
         if getattr(self.syscfg, "monitor", None):
@@ -1435,13 +1448,13 @@ class AxonGui(TestPagesMixin, tk.Tk):
         except Exception as e:
             self._error("System configuration", "could not write %s: %s" % (self.syscfg.path, e)); return False
         self.log("system config saved to %s" % self.syscfg.path)
-        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors"):
+        for r in ("row_cfg_connect", "row_cfg_select", "row_cfg_limits", "row_cfg_move", "row_cfg_params", "row_cfg_sensors", "row_cfg_livox"):
             self._saved_note(getattr(self, r, None), self.syscfg.path)
         if self.mon_panel is not None:
             self._saved_note(self.mon_panel.row_save, self.syscfg.path)
         self._set_cfg_dirty(False); self._refresh_syscfg_files()
         msg = "saved %s at %s" % (os.path.relpath(self.syscfg.path), time.strftime("%H:%M:%S"))
-        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors"):
+        for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors", "lbl_cfg_saved_livox"):
             lab = getattr(self, name, None)
             if lab is not None:
                 lab.configure(text=msg)
@@ -1459,12 +1472,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.syscfg.dirty = dirty
         self._syscfg_status()
         self.refresh_change_badges()
-        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move", "btn_save_cfg_params", "btn_save_cfg_sensors"):
+        for name in ("btn_save_cfg_select", "btn_save_cfg_limits", "btn_save_cfg_move", "btn_save_cfg_params", "btn_save_cfg_sensors", "btn_save_cfg_livox"):
             b = getattr(self, name, None)
             if b is not None:
                 b.state(["!disabled"] if dirty and self.motors else ["disabled"])
         if dirty:
-            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors"):
+            for name in ("lbl_cfg_saved_select", "lbl_cfg_saved_limits", "lbl_cfg_saved_move", "lbl_cfg_saved_params", "lbl_cfg_saved_sensors", "lbl_cfg_saved_livox"):
                 lab = getattr(self, name, None)
                 if lab is not None:
                     lab.configure(text="")
@@ -3693,6 +3706,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
             except Exception:
                 pass
         self._close_sim_window(destroy=True)
+        try:
+            lx = getattr(self, "livox", None)                         # the lidar's sockets and, with --sim, the simulated lidar (0.8.101)
+            if lx is not None:
+                lx.shutdown()
+        except Exception:
+            pass
         try:
             from .gui_monitor_panel import stop_recorders
             stop_recorders(self)                                     # the IMU recordings (0.8.79)

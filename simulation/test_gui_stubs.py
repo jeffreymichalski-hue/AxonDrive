@@ -1823,7 +1823,7 @@ def test_whole_application_builds_and_navigates():
     M.settings_path = lambda: os.path.join(tmp, "s.json")
     try:
         app = G.AxonGui(simulate=True, launcher=True)
-        assert len(app.frames) == CP.PAGE_COUNT == 20 and app.launch is not None and app.host is app.launch.body
+        assert len(app.frames) == CP.PAGE_COUNT == 22 and app.launch is not None and app.host is app.launch.body
         sim = [n for n, _ in G.AxonGui.SIM_BUSES]                      # the simulator's buses come in the order the arm configurations expect
         assert sim == ["sim-linear", "sim-linear17", "sim-rotary"]
         types = ["rotary" if n == "sim-rotary" else "linear" for n in sim]
@@ -1870,11 +1870,11 @@ def test_whole_application_builds_and_navigates():
         app._auto_after_connect = False; app._poll_connect(th, {"slaves": []}, 0.0); assert done == [1]           # ... a Rescan does not
         ok, msg = app.auto_select_motors()                              # the Robots page's auto-select with no bus connected says so
         assert ok is False and "No interface is connected" in msg
-        assert sorted(app.page_widgets) == [7, 8] + list(range(9, 20))      # Parameters, Robots and the new pages redraw when shown
+        assert sorted(app.page_widgets) == [7, 8] + list(range(9, 22))      # Parameters, Robots and the new pages redraw when shown (20 Lidars, 21 Livox Mid-360 IMU: 0.8.101)
         for i in range(CP.PAGE_COUNT):                                # every page in developer mode
             app.goto(i)
             assert app.step == i
-            assert app.sidebar._active == CP.item_for_page(i).id and app.header.lbl.opts["text"] == CP.subtitle(i)
+            assert app.sidebar._active == CP.leaf_for_page(i).id and app.header.lbl.opts["text"] == CP.subtitle(i)     # the deepest item that opens the page is marked (0.8.101)
         app.goto(7)
         assert app.param_frame.cb_motor.opts["values"][0] == GP.APP_ITEM     # the page refreshed when shown
         app.goto(8)
@@ -2114,7 +2114,7 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             # the step is on the Test page's palette and in a test file's steps
             from src.testplan import Test, Step, OPS
             from dataclasses import asdict
-            assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero" and app.PALETTE_ORDER[2] == "imu_track_clear"
+            assert "imu_zero" in OPS and "imu_zero" in app.ACTIONS and app.PALETTE_ORDER[1] == "imu_zero" and app.PALETTE_ORDER[2] == "imu_track_clear" and "lidar_connect" in app.PALETTE_ORDER
             assert "imu_track_save" in OPS and "imu_track_save" in app.ACTIONS and app.PALETTE_ORDER[3] == "imu_track_save"
             assert Step("imu_track_save", 3, params={"label": "sine_move"}).label().startswith("imu_track_save: save the Monitor's IMU track as sine_move")
             from src.gui_monitor_panel import stop_recorders
@@ -2588,6 +2588,75 @@ def test_the_test_end_stops_the_imu_recording_the_track_and_the_motor_recording(
         assert sum("test over: the IMU" in l for l in _log_lines(app)) == 1
     finally:
         app.closing = True
+
+
+def test_the_lidar_connect_step_puts_the_simulated_lidars_imu_on_the_robot_and_on_the_monitor():
+    """0.8.103: the lidar_connect step connects the simulated Mid-360 with the mount the test carries; the lidar rides the torso there
+    (roll 45 at home), the test's Monitor selection - which names its IMU - is applied once it is there, the recording uses the Livox
+    mount (not the VN-100's: the Monitor said mount MISMATCH 173 deg), imu_zero with imu livox zeroes it, and the ORIENTATION
+    drop-downs of the Livox IMU page follow the model in 45 degree steps."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True, board_imu=False)
+        from src.master import AxonMaster, SimBackend
+        from src.testplan import Test, Step
+        from src import kinematics as K, livox as LX
+        from src.gui_monitor_panel import recorders
+        m = AxonMaster(SimBackend(linear=False, board_imu=False)); m.open_and_scan(); m.select(0); assert m.start()
+        try:
+            time.sleep(0.3)
+            app.motors = [{"master": m, "cfg": None, "node": 1, "bus": {"ifname": "sim-rotary"}}]
+            src = "imu:serial:47MCPSIM000001"
+            app.engine.test = Test(test_id="t_x", name="x", steps=[Step("lidar_connect", 1, params={"lidar": "sim"})],
+                                   monitor={"source": src, "group": "Attitude", "signals": ["att_roll"], "window_s": 10.0})
+            ok, detail = app._imu_zero_from_test(1, {"imu": "livox"}, threading.Event()); assert not ok and "no Livox IMU is connected" in detail
+            ok, detail = app._lidar_connect_from_test(1, {"lidar": "both"}, threading.Event()); assert not ok and "sim, real or auto" in detail
+            out = {}
+            mount = {"mount_mm": [0.0, 1000.0, -100.0], "mount_rpy_deg": [45.0, 0.0, 270.0]}
+            th = threading.Thread(target=lambda: out.update(r=app._lidar_connect_from_test(1, {"lidar": "sim", "mount": mount}, threading.Event())), daemon=True)
+            th.start(); assert _drain(app, 15.0, lambda: "r" in out), "the step did not return"
+            ok, detail = out["r"]; assert ok, detail
+            assert "Simulated Mid-360" in detail and src in detail and "[45.0, 0.0, 270.0]" in detail and "[0.0, 1000.0, -100.0]" in detail
+            assert app.syscfg.robot_model["imus"]["livox"]["mount_rpy_deg"] == [45.0, 0.0, 270.0]                  # the test's mount is the model's
+            assert app.syscfg.lidars["livox"]["extrinsic"] == [135.0, 0.0, 180.0, 0.0, 1000.0, -100.0]             # and the lidar's extrinsics follow it
+            lx = LX.manager(app); imu = lx.links["sim"]["imu"]
+            rec = next(r for r in recorders(app) if "imu:" + r.key == src)                                          # recorded with no Monitor open
+            assert rec.running and app._test_recorder() is rec and rec.track in app._imu_capture_tracks             # the run's IMU log is this IMU's
+            rec.track.chain_fn = lambda: K.IDENTITY                                                                 # the joints at home (the stand-in motor has no center)
+            want = K.mount_matrix(K.model_for(app, imu))
+            assert all(abs(rec.track.mount[i][j] - want[i][j]) < 1e-9 for i in range(3) for j in range(3))          # the Livox mount, not the robot IMU's
+            assert K.model_of(app)["imu"]["mount_mm"] == [0.0, 1200.0, -150.0]                                      # which is where it was
+            assert _drain(app, 8.0, lambda: abs(imu.read()["rpy"][0] - 45.0) < 2.0), imu.read()["rpy"]             # on the torso: the mount's roll
+            assert _drain(app, 6.0, lambda: rec.track.mount_err_deg is not None and rec.track.mount_err_deg < 3.0), rec.track.mount_err_deg
+            # a second lidar_connect keeps the connection
+            c0 = lx.links["sim"]["client"]
+            th = threading.Thread(target=lambda: out.update(r2=app._lidar_connect_from_test(1, {"lidar": "auto"}, threading.Event())), daemon=True)
+            th.start(); assert _drain(app, 10.0, lambda: "r2" in out) and out["r2"][0] and lx.links["sim"]["client"] is c0
+            # imu_zero for the Livox IMU
+            th = threading.Thread(target=lambda: out.update(z=app._imu_zero_from_test(1, {"imu": "livox", "hold_s": 0.4}, threading.Event())), daemon=True)
+            th.start(); assert _drain(app, 25.0, lambda: "z" in out), "imu_zero did not return"
+            ok, detail = out["z"]; assert ok and "Mid-360" in detail, detail
+            assert _drain(app, 6.0, lambda: abs(imu.read()["rpy"][0]) < 2.0 and abs(imu.read()["rpy"][1]) < 2.0), imu.read()["rpy"]
+            assert _drain(app, 6.0, lambda: rec.track.mount_err_deg is not None and rec.track.mount_err_deg < 3.0), rec.track.mount_err_deg   # the stored zero is taken out again
+            # the Livox IMU page: 45 degree steps, its own mount; the VN-100 page keeps the robot IMU's
+            page = app.page_widgets[CP.PAGE["imu_livox"]]; page._model_mount_key = None; page._show_model_mount()
+            assert (page.v_roll.get(), page.v_pitch.get(), page.v_yaw.get()) == ("45", "0", "270") and "roll 45, pitch 0, yaw 270" in page.lbl_model_mount.opts["text"]
+            vn = app.page_widgets[CP.PAGE["sensors"]]; vn._model_mount_key = None; vn._show_model_mount()
+            assert (vn.v_roll.get(), vn.v_pitch.get(), vn.v_yaw.get()) == ("0", "0", "0")
+            page.v_roll.set("90"); page._save_orientation()
+            assert app.syscfg.robot_model["imus"]["livox"]["mount_rpy_deg"] == [90.0, 0.0, 270.0] and K.model_of(app)["imu"]["mount_rpy_deg"] == [0.0, 0.0, 0.0]
+            assert app.syscfg.lidars["livox"]["extrinsic"][0:3] == [180.0, 0.0, 180.0]
+        finally:
+            try:
+                LX.manager(app).shutdown()
+            except Exception:
+                pass
+            m.stop() if hasattr(m, "stop") else None
+            app.closing = True
+    finally:
+        M.settings_path = old
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

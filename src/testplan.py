@@ -38,8 +38,8 @@ from typing import Callable, Dict, List, Optional
 from . import axon_defs as D
 from .motion import Move, NodeCal, load_nodes, save_nodes, project_dir, moves_dir
 
-OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear", "imu_track_save", "monitor")
-SETUP_OPS = ("system", "imu_zero")      # in a parallel or timed test these run first, in file order, before any node's list starts (the IMU is zeroed before anything moves)
+OPS = ("system", "connect", "select", "limits", "enable", "move", "coupled_move", "dwell", "hold", "halt", "disable", "find_center", "home", "deenergize", "sync", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect")
+SETUP_OPS = ("system", "lidar_connect", "imu_zero")      # in a parallel or timed test these run first, in file order, before any node's list starts (the IMU is zeroed before anything moves)
 TEST_TYPES = ("sequential", "parallel", "timed")
 
 
@@ -114,6 +114,8 @@ class Step:
             return "dwell %.1f s" % self.duration_s
         if self.op == "imu_zero":
             return "imu_zero: reset the IMU to the origin (%s, %s)" % (self.params.get("imu", "any"), self.who())
+        if self.op == "lidar_connect":
+            return "lidar_connect: connect the Livox lidar and its IMU (%s)" % self.params.get("lidar", "auto")
         if self.op == "imu_track_clear":
             return "imu_track_clear: clear the Monitor's IMU track and statistics (%s)" % self.who()
         if self.op == "imu_track_save":
@@ -251,7 +253,7 @@ class TestEngine:
 
     def __init__(self, master_getter: Callable, motion, log: Callable[[str], None], group_of: Optional[Callable] = None, system_setup: Optional[Callable] = None,
                  imu_zero: Optional[Callable] = None, imu_track_clear: Optional[Callable] = None, metrics: Optional[Callable] = None,
-                 monitor: Optional[Callable] = None, imu_track_save: Optional[Callable] = None):
+                 monitor: Optional[Callable] = None, imu_track_save: Optional[Callable] = None, lidar_connect: Optional[Callable] = None):
         self.master_getter = master_getter      # returns the current AxonMaster or None
         self.motion = motion                     # MotionRunner (see gui.py)
         self.log = log
@@ -260,6 +262,7 @@ class TestEngine:
         self.imu_zero = imu_zero                 # (node, params, abort) -> (ok, detail): zero the IMU's attitude where it is and reset the Analyze track (the GUI's Sensors page)
         self.imu_track_clear = imu_track_clear   # (node, params) -> (ok, detail): clear the Monitor's IMU tracks and start its statistics over (the GUI)
         self.imu_track_save = imu_track_save     # (node, params, path_fn) -> (ok, detail): save the Monitor's IMU track to a file of the run (the GUI, 0.8.97)
+        self.lidar_connect = lidar_connect       # (node, params, abort) -> (ok, detail): connect the Livox lidar (simulated or real) so its IMU can be zeroed and monitored (the GUI, 0.8.103)
         self.monitor = monitor                   # (node, params) -> (ok, detail): the Monitor shows the step's selection (the GUI, 0.8.81)
         self.metrics_fn = metrics                # (engine) -> {metric: value}: the analysis at the end of the run, for the test's criteria (the GUI)
         self.metrics = {}                        # what it returned
@@ -536,6 +539,14 @@ class TestEngine:
             if self.imu_zero is None:
                 return False, "the imu_zero step needs the GUI (the Sensors page)"
             return self.imu_zero(s.node, dict(s.params), self.abort)
+        if s.op == "lidar_connect":
+            # connect the Livox Mid-360 and its IMU (0.8.103). params: lidar = "sim" (the simulated lidar, riding the robot's chain) |
+            # "real" (the lidar on the network) | "auto" (the simulated one under --sim, else the real one); lidar_ip / host_ip (else
+            # the system configuration's lidars.livox, else the settings file); mount = {"mount_mm": [x, y, z], "mount_rpy_deg":
+            # [roll, pitch, yaw]}: the IMU's mount the test runs with, put into the robot model (robot_model.imus.livox)
+            if self.lidar_connect is None:
+                return False, "the lidar_connect step needs the GUI"
+            return self.lidar_connect(s.node, dict(s.params), self.abort)
         if s.op == "imu_track_clear":
             # clear the Analyze window's IMU tracks (the kept ones too) and start its velocity / position and g-force statistics
             # over - between a home and the moves under test, say; the IMU's own zero is not touched
