@@ -172,6 +172,8 @@ class RepeatPlot(tk.Canvas):
                 series = {k: item["dev"][k] for k in labels}; mean = None; ylab = "distance from the mean path (mm)"
             else:
                 series = {k: item["curves"][k][0] for k in labels}; mean = item["mean"][0]; ylab = item.get("unit", "")
+                if item["kind"] == "compare":                                    # two IMUs of the newest run that has both: no mean, the difference in the title
+                    mean = None; ylab = "%s   difference: RMS %.3g, max %.3g, mean %+.3g" % (ylab, item["rms"], item["max"], item.get("bias", float("nan")))
             vals = [v for k in labels for v in series[k] if v == v] + ([v for v in mean if v == v] if mean else [])
             if len(grid) >= 2 and vals:
                 lo, hi = min(vals), max(vals)
@@ -218,9 +220,11 @@ class RepeatPlot(tk.Canvas):
         rows = min(len(shares), max(1, (h - 40) // 14))
         for i, (it, sh) in enumerate(shares[:rows]):
             y = 26 + i * 14
-            label = "%s %s" % (it["source"], it["signal"] if it["kind"] == "monitor" else "track")
-            self.create_text(x0, y + 6, anchor="w", text=label[:34], fill=T.ACCENT if it is item else T.PLOT_TEXT, font=("TkDefaultFont", 7))
-            bx = x0 + 200; bl = max(2, (bw - 250) * sh / top)
+            src_ = ("vs " + it["source"].split(" vs ", 1)[-1]) if it["kind"] == "compare" else it["source"]
+            src_ = src_ if len(src_) <= 24 else src_[:13] + "\u2026" + src_[-10:]     # an IMU's name: its start and its serial number's end
+            label = "%s %s" % (src_, it["signal"] if it["kind"] != "track" else "track")
+            self.create_text(x0, y + 6, anchor="w", text=label[:40], fill=T.ACCENT if it is item else T.PLOT_TEXT, font=("TkDefaultFont", 7))
+            bx = x0 + 215; bl = max(2, (bw - 265) * sh / top)
             self.create_rectangle(bx, y + 1, bx + bl, y + 11, fill=T.ACCENT if it is item else T.PALETTE[1], outline="")
             self.create_text(bx + bl + 4, y + 6, anchor="w", text="%.1f %%" % sh, fill=T.PLOT_TEXT, font=("TkDefaultFont", 7))
         if len(shares) > rows:
@@ -273,9 +277,9 @@ class AnalyzeWindow(tk.Toplevel):
         self._build_repeat()
 
     # ---- repeatability (0.8.98)
-    REPEAT_COLS = (("kind", "Kind", 60), ("source", "Source", 100), ("signal", "Signal", 230), ("unit", "Unit", 50), ("runs", "Runs", 45),
-                   ("rms", "RMS dev", 90), ("max", "Max dev", 90), ("max_at_s", "at (s)", 60), ("worst", "Worst run", 170),
-                   ("spread_max", "Spread of max", 100), ("spread_min", "Spread of min", 100), ("range", "Range", 90))
+    REPEAT_COLS = (("kind", "Kind", 65), ("source", "Source (IMU)", 420), ("signal", "Signal", 170), ("unit", "Unit", 50), ("runs", "Runs", 45),
+                   ("rms", "RMS dev", 80), ("max", "Max dev", 80), ("max_at_s", "at (s)", 55), ("worst", "Worst run", 170),
+                   ("spread_max", "Spread of max", 95), ("spread_min", "Spread of min", 95), ("range", "Range", 80), ("bias", "Mean diff", 80))
 
     def _build_repeat(self):
         """The Repeatability tab: the last n runs of the test shown, compared track by track and signal by signal (repeatability.py);
@@ -292,15 +296,20 @@ class AnalyzeWindow(tk.Toplevel):
         ttk.Button(top, text="Save table", width=10, command=self._repeat_save).pack(side="left", padx=2)
         self.lbl_repeat = ttk.Label(top, text="", foreground=MUTED); self.lbl_repeat.pack(side="left", padx=12)
         ttk.Label(page, text="For every track and monitor signal: the runs on one time base (a track since its first point; a signal since the run's first move, or the test's start), the mean curve as the "
-                  "reference, each run's deviation from it - RMS and maximum - in the signal's unit (a track: the 3-D distance, mm); spread: the standard deviation over the runs of each run's maximum / minimum (a track: of its path length).", foreground=MUTED, wraplength=1100, justify="left").pack(anchor="w")
+                  "reference, each run's deviation from it - RMS and maximum - in the signal's unit (a track: the 3-D distance, mm); spread: the standard deviation over the runs of each run's maximum / minimum (a track: of its path length). "
+                  "Every IMU of a run is named in Source and compared with the same IMU of the other runs. The compare rows put two IMUs of a run side by side: RMS and maximum of their DIFFERENCE over the runs, and its mean (the offset between them) - "
+                  "on the link's attitude in the robot frame and the size of the angular rate, which two IMUs on one link must agree on, and on the g force, which differs where they sit apart.", foreground=MUTED, wraplength=1100, justify="left").pack(anchor="w")
         body = tk.PanedWindow(page, orient="vertical", sashwidth=8, sashrelief="raised", bd=0); body.pack(fill="both", expand=True)
         upper = ttk.Frame(body)
         self.tree_rep = ttk.Treeview(upper, columns=[c for c, _, _ in self.REPEAT_COLS], show="headings", height=12)
         for c, head, width in self.REPEAT_COLS:
             self.tree_rep.heading(c, text=head); self.tree_rep.column(c, width=width, anchor="w" if c in ("kind", "source", "signal", "unit", "worst") else "e")
         sb = ttk.Scrollbar(upper, orient="vertical", command=self.tree_rep.yview); self.tree_rep.configure(yscrollcommand=sb.set)
+        hb = ttk.Scrollbar(upper, orient="horizontal", command=self.tree_rep.xview); self.tree_rep.configure(xscrollcommand=hb.set)   # the IMU names make the table wide (0.8.104)
+        hb.pack(side="bottom", fill="x")
         self.tree_rep.pack(side="left", fill="both", expand=True, pady=(2, 4)); sb.pack(side="left", fill="y", pady=(2, 4))
         self.tree_rep.tag_configure("track", foreground=T.ACCENT)
+        self.tree_rep.tag_configure("compare", foreground=T.WARN)
         self.tree_rep.bind("<<TreeviewSelect>>", lambda e: self._repeat_plot_selected())
         body.add(upper, minsize=160, stretch="always")
         self.plot_rep = RepeatPlot(body); body.add(self.plot_rep, minsize=220, stretch="always")
@@ -351,12 +360,17 @@ class AnalyzeWindow(tk.Toplevel):
         rows = RP.table_rows(res)
         for i, (it, r) in enumerate(zip(res["items"], rows)):
             fmt = lambda v: ("%.4g" % v) if isinstance(v, (int, float)) and v == v else "-"
-            vals = [r["kind"], r["source"], r["signal"], r["unit"], r["runs"], fmt(r["rms"]), fmt(r["max"]), fmt(r["max_at_s"]), r["worst"], fmt(r["spread_max"]), fmt(r["spread_min"]), fmt(r["range"])]
+            vals = [r["kind"], r["source"], r["signal"], r["unit"], r["runs"], fmt(r["rms"]), fmt(r["max"]), fmt(r["max_at_s"]), r["worst"], fmt(r["spread_max"]), fmt(r["spread_min"]), fmt(r["range"]), fmt(r["bias"])]
             self.tree_rep.insert("", "end", iid="r%d" % i, values=vals, tags=(r["kind"],))
         runs = res["runs"]
-        self.lbl_repeat.configure(text="%d runs (%s ... %s): %d tracks, %d signals compared over %s" % (
+        imus = []
+        for r_ in runs:
+            for e in r_.imus:
+                if e.get("short") and e["short"] not in imus:
+                    imus.append(e["short"])
+        self.lbl_repeat.configure(text="%d runs (%s ... %s): %d tracks, %d signals, %d IMU comparisons; IMUs: %s" % (
             len(runs), runs[0].label, runs[-1].label, sum(1 for i in res["items"] if i["kind"] == "track"), sum(1 for i in res["items"] if i["kind"] == "monitor"),
-            ", ".join(sorted({i["source"] for i in res["items"]}))), foreground=OK if res["items"] else BAD)
+            sum(1 for i in res["items"] if i["kind"] == "compare"), "; ".join(imus) if imus else "not named in these runs (before 0.8.104)"), foreground=OK if res["items"] else BAD)
         first = self.tree_rep.get_children()[:1]
         if first and first[0] is not None:
             self.tree_rep.selection_set(first[0])
@@ -423,7 +437,10 @@ class AnalyzeWindow(tk.Toplevel):
         self.txt_crit.delete("1.0", "end"); self.txt_tune.delete("1.0", "end")
         if not r:
             self.plot.draw([], [], [], ""); return
-        self.lbl_head.configure(text="%s  %s  -  %s  (%s)" % (r.get("test_id", ""), r.get("name", ""), r.get("outcome", ""), r.get("started", "")), foreground=OK if r.get("outcome") == "PASS" else (BAD if r.get("outcome") else MUTED))
+        imus_ = [e for e in (r.get("imus") or []) if isinstance(e, dict)]          # 0.8.104: which IMU the step responses and criteria are of
+        imu_txt = ("   IMU: %s%s" % (next((e.get("short", "") for e in imus_ if e.get("primary")), imus_[0].get("short", "")),
+                                    (" (+ %s)" % ", ".join(e.get("short", "") for e in imus_ if not e.get("primary"))) if len(imus_) > 1 else "")) if imus_ else ""
+        self.lbl_head.configure(text="%s  %s  -  %s  (%s)%s" % (r.get("test_id", ""), r.get("name", ""), r.get("outcome", ""), r.get("started", ""), imu_txt), foreground=OK if r.get("outcome") == "PASS" else (BAD if r.get("outcome") else MUTED))
         metrics = r.get("metrics") or {}
         responses = [x for x in (metrics.get("step.responses") or []) if isinstance(x, dict)]
         self.responses = responses

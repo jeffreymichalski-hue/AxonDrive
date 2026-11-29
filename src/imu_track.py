@@ -57,6 +57,7 @@ RATE = "Angular velocity (the gyro's rate about the case's axes, and the attitud
 GI = "G force, gravity included (the accelerometer's reading in g)"; GL = "G force, gravity removed (the linear part: the shaker's figure)"
 LIN = "Linear acceleration, world frame (x forward, y right, z down)"; VEL = "Velocity estimate, world frame (integrated: drifts, Reset before a run)"
 POS = "Position estimate, world frame (3-D track; integrated twice: drifts)"
+LINK = "Link attitude, robot frame (the link the IMU rides on, from the IMU and its mount: the same for every IMU on that link)"
 CHANNELS = [
     ("att_pitch", "Pitch, zero corrected", "angle", ATT), ("att_roll", "Roll, zero corrected", "angle", ATT), ("att_yaw", "Yaw, zero corrected", "angle", ATT),
     ("cal_pitch", "Pitch, calibrated, not zeroed", "angle", CAL), ("cal_roll", "Roll, calibrated, not zeroed", "angle", CAL), ("cal_yaw", "Yaw, calibrated, not zeroed", "angle", CAL),
@@ -73,6 +74,8 @@ CHANNELS = [
     ("lin_x", "Linear acceleration x (world)", "m/s2", LIN), ("lin_y", "Linear acceleration y (world)", "m/s2", LIN), ("lin_z", "Linear acceleration z (world)", "m/s2", LIN),
     ("vel_x", "Velocity estimate x", "speed", VEL), ("vel_y", "Velocity estimate y", "speed", VEL), ("vel_z", "Velocity estimate z", "speed", VEL),
     ("pos_x", "Position estimate x", "length", POS), ("pos_y", "Position estimate y", "length", POS), ("pos_z", "Position estimate z", "length", POS),
+    # 0.8.104: the link's attitude in the robot frame - what two IMUs on the same link must agree on, whatever their mounts and zeros
+    ("link_pitch", "Link pitch (robot frame)", "angle", LINK), ("link_roll", "Link roll (robot frame)", "angle", LINK), ("link_yaw", "Link yaw (robot frame)", "angle", LINK),
 ]
 PAIRS_N = 600                           # the Align data: (chain attitude, IMU attitude) pairs kept, at PAIRS_HZ
 PAIRS_HZ = 10.0
@@ -115,7 +118,8 @@ PRESETS = {"Attitude": ("att_pitch", "att_roll", "att_yaw", "raw_pitch", "raw_ro
            "G force": ("g_x", "g_y", "g_z", "g_vec"),
            "G linear": ("gl_x", "gl_y", "gl_z", "gl_vec"),
            "Velocity": ("vel_x", "vel_y", "vel_z"),
-           "Track": ("pos_x", "pos_y", "pos_z")}
+           "Track": ("pos_x", "pos_y", "pos_z"),
+           "Link": ("link_pitch", "link_roll", "link_yaw")}
 STAT_AXES = (("x", "X"), ("y", "Y"), ("z", "Z"), ("vec", "Vector"))
 
 
@@ -316,6 +320,7 @@ class ImuTrack:
         self._Rhome = None                                                          # None: the arm mode's Reset is taken back to the home position through it
         self.mount = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]            # robot <- case: how the IMU sits on its link (kinematics.mount_matrix; 0.8.85)
         self._C = None                                                              # robot <- the IMU's world, found at Reset from the chain and the mount
+        self._Cl = None                                                             # the same anchor for the link attitude channels, whatever the track mode (0.8.104)
         self.pairs = collections.deque(maxlen=PAIRS_N)                              # (t, Rc, R) while a chain is there: the Align button's data (0.8.85)
         self._pair_t = None
         self.mount_err_deg = None                                                   # the mount check: gravity as the IMU sees it against the chain's prediction
@@ -351,6 +356,7 @@ class ImuTrack:
         self.vel = [0.0, 0.0, 0.0]; self.pos = [0.0, 0.0, 0.0]
         self.bias = [0.0, 0.0, 0.0]; self._bias_acc = [0.0, 0.0, 0.0]; self._bias_n = 0; self._bias_until = now + BIAS_S; self._rates = []; self._recent = []; self._atts = []; self._drates = []
         self._R0 = None; self._pos_prev = None; self._C = None                      # the arm mode starts over from the attitude now
+        self._Cl = None                                                             # and the link attitude's anchor with it
         for st in self.stats.values():
             st.reset()
         self.reset_t = now
@@ -368,7 +374,7 @@ class ImuTrack:
 
     def set_mount(self, m):
         """robot <- case, the IMU's mount on its link (kinematics.mount_matrix); the arm mode starts over."""
-        self.mount = [[float(v) for v in row] for row in m]; self._R0 = None; self._C = None; self._pos_prev = None
+        self.mount = [[float(v) for v in row] for row in m]; self._R0 = None; self._C = None; self._pos_prev = None; self._Cl = None
 
     def align(self, min_deg=5.0):
         """The mount from the motion recorded (kinematics.align_mount over the (chain, IMU) pairs): the result dict, or None when the
@@ -566,6 +572,18 @@ class ImuTrack:
                 g_pred = S.apply(S.transpose(Rcm), (0.0, -1.0, 0.0))
                 c = max(-1.0, min(1.0, sum(a * b for a, b in zip(g_imu, g_pred))))
                 self.mount_err_deg = math.degrees(math.acos(c))
+        # 0.8.104, the link's attitude in the robot frame, in every track mode: anchored to the chain when it is first known after a
+        # Reset (C = Rc M Rcase^T), then Rc_est = C Rcase M^T, given as roll, pitch, yaw about the robot's forward, right and down axes.
+        # Two IMUs on one link report the same three angles, so they can be compared whatever their mounts, zeros and headings.
+        if self._Cl is None and Rc is not None:
+            self._Cl = _mmul(_mmul(Rc, self.mount), _mtr(Rcase))
+        if self._Cl is not None:
+            from .kinematics import C_ROBOT_TO_TRACK, C_TRACK_TO_ROBOT, matrix_to_rpy
+            Rl = _mmul(_mmul(C_ROBOT_TO_TRACK, _mmul(_mmul(self._Cl, Rcase), _mtr(self.mount))), C_TRACK_TO_ROBOT)
+            lr, lp, ly = matrix_to_rpy(Rl)
+            v.update({"link_roll": lr, "link_pitch": lp, "link_yaw": ly})
+        else:
+            v.update({"link_roll": float("nan"), "link_pitch": float("nan"), "link_yaw": float("nan")})
         if self.mode == "arm":
             # the IMU rides on a lever from a joint: its position is the lever turned by the link's rotation since home. With a chain the
             # rotation is found in the robot frame: R = C^T Rc M (C: robot <- the IMU's world, M: robot <- case, the mount), C is fixed at

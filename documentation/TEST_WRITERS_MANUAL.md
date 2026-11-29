@@ -576,6 +576,19 @@ of the same content beside it (the text shown in the Results dialog).
 ```
 
 When an IMU is being recorded during the run (its tab picked on the Monitor, or named in the test's `monitor` selection), the run's IMU samples are written as `imu_data/<same stem>.ulg` (ULog: QGroundControl, Flight Review, PlotJuggler, pyulog; topics vehicle_attitude, vehicle_angular_velocity, sensor_combined, vehicle_local_position and axondrive_imu with every recorder channel; the steps as logged lines) and `.csv` beside it. `outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`. A test with `criteria` has one result row per criterion after the steps (`criterion: ...`) and `criteria` / `metrics` objects beside `steps`; a failing criterion makes the outcome `FAIL`.
+**More than one IMU in a run (0.8.104).** Every IMU a run uses is recorded and logged: the IMU the test's `monitor` selection names (the test's IMU: the criteria and the step responses are its), any IMU an `imu_zero` step zeroes, and the lidar's IMU a `lidar_connect` step connects. The test's IMU is written as `<run>_imu_monitor_<NNN>.ulg` / `.csv` as before; each other IMU as `<run>_imu_<kind>_<serial>_monitor_<NNN>` (`imu_vn100_100426_monitor`, `imu_livox_47MCP370030100_monitor`). An `imu_track_save` step writes a track for each: `<label>_track` for the test's IMU and `<label>_<kind>_<serial>_track` for the others (an IMU no Monitor shows is tracked in the test IMU's track mode, on its own mount). The report says which is which:
+
+```json
+"imus": [
+  {"key": "serial:47MCP370030100", "short": "Livox Mid-360 IMU 47MCP370030100", "label": "Livox Mid-360 IMU - Ethernet, lidar at 192.168.1.3 (serial 47MCP370030100)",
+   "slug": "livox_47MCP370030100", "primary": true, "monitor": "imu", "track_mode": "arm", "mount_mm": [0, 1000, -100], "mount_rpy_deg": [45, 0, 270], "samples": 6245},
+  {"key": "serial:100426", "short": "VectorNav VN-100 100426", "slug": "vn100_100426", "primary": false, "monitor": "imu_vn100_100426", "track_mode": "arm",
+   "mount_mm": [0, 1200, -150], "mount_rpy_deg": [270, 0, 90], "samples": 6240}
+]
+```
+
+Each IMU log also carries three channels made for comparing IMUs, `link_pitch`, `link_roll`, `link_yaw` (degrees): the attitude of the link the IMU rides on, in the robot frame, worked out from the IMU's own attitude, its mount in the robot model and the joints' positions when its track was last reset. Two IMUs on the same link report the same three angles whatever their mounts and zeros; they are empty when no motor's center is known. The Analyze window's Repeatability tab names every IMU, compares each with itself over the runs, and compares the IMUs of a run with each other.
+
 Step `status` is one of `pass`, `fail`, `skipped`, `aborted`. Details for moves report positions in
 radians (the master's unit); the degree equivalent is radians × 57.3.
 

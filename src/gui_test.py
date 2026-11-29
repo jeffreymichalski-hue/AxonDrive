@@ -226,22 +226,68 @@ class TestPagesMixin:
     # ---- the IMU log of a test run (0.8.77): every sample the open IMU view records while the test runs, written when it ends as
     # test_results/<run>/<start stamp>_<serial>_imu_monitor_<NNN>.ulg (ULog: QGroundControl / Flight Review / PlotJuggler / pyulog) and .csv (0.8.97; imu_data/ before)
     def _imu_capture_start(self):
-        self._imu_capture = []; self._imu_capture_t0 = time.monotonic(); self._imu_capture_wall = time.time(); self._imu_capture_tracks = []; self._imu_capture_imu = ""
-        rec = self._test_recorder(running_only=True)                           # the IMU the test's Monitor selection names, else the first recorded
-        if rec is not None:
-            tr = rec.track
-            tr.taps.append(self._imu_tap); self._imu_capture_tracks.append(tr); self._imu_capture_imu = rec.label; self._imu_capture_mode = tr.mode
-        if not self._imu_capture_tracks and not any(s.op == "lidar_connect" for s in getattr(getattr(self.engine, "test", None), "steps", []) or []):
+        """0.8.104: every IMU recorded during the run is logged, each to its own file - the test's IMU (the one its Monitor selection
+        names) as imu_monitor, as before, any other as imu_<kind>_<serial>_monitor. An IMU joins when its recording is running at the
+        start, when a lidar_connect step connects it, or when an imu_zero step zeroes it."""
+        self._imu_caps = {}                                                    # recorder key -> {"rec", "samples", "tap"}
+        self._imu_first = []                                                   # the first IMU's samples: _imu_tap's list
+        self._imu_capture = self._imu_first; self._imu_capture_t0 = time.monotonic(); self._imu_capture_wall = time.time(); self._imu_capture_tracks = []; self._imu_capture_imu = ""
+        for rec in self._imu_recorders(running_only=True):
+            self._imu_capture_add(rec)
+        self._imu_capture_primary()
+        if not self._imu_caps and not any(s.op == "lidar_connect" for s in getattr(getattr(self.engine, "test", None), "steps", []) or []):
             self.log("test: no IMU is being recorded - no IMU log for this run (pick the IMU on the Monitor, or give the test a Monitor selection)")
 
-    def _imu_tap(self, v):
-        self._imu_capture.append(dict(v))
+    def _imu_capture_add(self, rec):
+        """This recording's samples go to the run's log from now on (once per IMU)."""
+        caps = self.__dict__.setdefault("_imu_caps", {})
+        if rec is None or rec.key in caps:
+            return
+        if not caps and getattr(self, "_imu_first", None) is not None and not self._imu_first:
+            samples = self._imu_first; tap = self._imu_tap                     # the first IMU: the tap a single-IMU run has always had
+        else:
+            samples = []
+            tap = lambda v, _s=samples: _s.append(dict(v))
+        rec.track.taps.append(tap)
+        caps[rec.key] = {"rec": rec, "samples": samples, "tap": tap}
+        self._imu_capture_tracks = [c["rec"].track for c in caps.values()]
+
+    def _imu_capture_primary(self):
+        """The test's own IMU among those logged: its samples are the run's imu_monitor file and feed the criteria."""
+        caps = getattr(self, "_imu_caps", {}) or {}
+        rec = self._test_recorder()
+        cap = caps.get(rec.key) if rec is not None else None
+        if cap is None and caps:
+            cap = next(iter(caps.values()))
+        if cap is not None:
+            self._imu_capture = cap["samples"]; self._imu_capture_imu = cap["rec"].label; self._imu_capture_mode = cap["rec"].track.mode
+            # an IMU no Monitor shows is tracked the way the test's IMU is (the arm mode, on its own mount's lever), so their tracks compare
+            shown = [getattr(p, "rec", None) for p in self.monitor_panels()] if hasattr(self, "monitor_panels") else []
+            for other in caps.values():
+                tr = other["rec"].track
+                if other is cap or other["rec"] in shown or tr.mode == cap["rec"].track.mode:
+                    continue
+                try:
+                    from .kinematics import model_for, robot_to_track
+                    tr.set_mode(cap["rec"].track.mode)
+                    tr.set_lever([v / 1000.0 for v in robot_to_track(model_for(self, other["rec"].imu)["imu"]["mount_mm"])])
+                except Exception as e:
+                    self.log("test: track mode of %s not set: %s" % (other["rec"].label, e))
+        return cap
+
+    def _imu_tap(self, v):                                                     # the first IMU's tap
+        self.__dict__.setdefault("_imu_first", []).append(dict(v))
 
     def _imu_capture_stop(self):
         for mo in self.motors:
             b = getattr(mo["master"], "b", None)
             if hasattr(b, "imu_follow_motor"):
                 b.imu_follow_motor = False
+        for cap in (getattr(self, "_imu_caps", {}) or {}).values():
+            try:
+                cap["rec"].track.taps.remove(cap["tap"])
+            except ValueError:
+                pass
         for tr in getattr(self, "_imu_capture_tracks", []):
             try:
                 tr.taps.remove(self._imu_tap)
@@ -262,22 +308,62 @@ class TestPagesMixin:
             self.log("status log of the run not written: %s" % e)
 
     def _imu_log_write(self, eng):
-        """Write the run's IMU log beside the results, off the Tk thread; nothing when no IMU was recorded."""
-        samples = list(getattr(self, "_imu_capture", []) or [])
-        if not samples or not eng.csv_path:
+        """Write the run's IMU logs beside the results, off the Tk thread; nothing when no IMU was recorded. 0.8.104: one log per IMU
+        recorded - the test's IMU as <run>_imu_monitor_<NNN>, any other as <run>_imu_<kind>_<serial>_monitor_<NNN> - and the report
+        gets "imus": which IMU each file is (key, label, short name), its mount and its track mode, so the Analyze page labels them."""
+        if not eng.csv_path:
             return
         from . import ulog as UL
-        path = eng.run_file("imu_monitor", "ulg"); csv_path = eng.run_file("imu_monitor", "csv")   # 0.8.97: in the run's folder, the run's names
+        from .gui_monitor_panel import imu_short, imu_slug
+        from .kinematics import model_for
+        primary = self._imu_capture_primary()
+        caps = [c for c in (getattr(self, "_imu_caps", {}) or {}).values() if c["samples"]]
+        if not caps:
+            samples = list(getattr(self, "_imu_capture", []) or [])           # a log captured the old way
+            if not samples:
+                return
+            caps = [{"rec": None, "samples": samples}]; primary = caps[0]
+        if primary not in caps:
+            primary = caps[0]
         t0 = self._imu_capture_t0; wall = self._imu_capture_wall
-        info = {"test_id": eng.test.test_id if eng.test else "", "test_name": eng.test.name if eng.test else "", "outcome": eng.outcome, "imu": getattr(self, "_imu_capture_imu", ""),
-                "track_mode": getattr(self, "_imu_capture_mode", ""), "ver_sw": __import__("src").__version__}
         steps = [(r.label, r.status, r.t_start, r.t_end) for r in eng.results]
+        jobs = []; imus = []
+        for cap in caps:
+            rec = cap["rec"]; first = cap is primary
+            slug = imu_slug(rec.imu) if rec is not None else ""
+            what = "imu_monitor" if first or not slug else "imu_%s_monitor" % slug
+            label = rec.label if rec is not None else getattr(self, "_imu_capture_imu", "")
+            mode = rec.track.mode if rec is not None else getattr(self, "_imu_capture_mode", "")
+            info = {"test_id": eng.test.test_id if eng.test else "", "test_name": eng.test.name if eng.test else "", "outcome": eng.outcome, "imu": label,
+                    "track_mode": mode, "ver_sw": __import__("src").__version__}
+            jobs.append((eng.run_file(what, "ulg"), eng.run_file(what, "csv"), list(cap["samples"]), info, label))
+            ent = {"key": rec.key if rec is not None else "", "label": label, "short": imu_short(rec.imu) if rec is not None else label, "slug": slug,
+                   "primary": bool(first), "monitor": what[:-len("_monitor")], "track_mode": mode, "samples": len(cap["samples"])}
+            if rec is not None:
+                try:
+                    m = model_for(self, rec.imu)["imu"]
+                    ent["mount_mm"] = [float(v) for v in m.get("mount_mm", [])]; ent["mount_rpy_deg"] = [float(v) for v in m.get("mount_rpy_deg", [])]
+                except Exception:
+                    pass
+            imus.append(ent)
+        imus.sort(key=lambda e: not e["primary"])
+        try:                                                                    # the report names the IMUs of its files
+            import json
+            with open(eng.result_path) as fh:
+                rep = json.load(fh)
+            rep["imus"] = imus
+            with open(eng.result_path, "w") as fh:
+                json.dump(rep, fh, indent=2)
+        except Exception as e:
+            self.log("the report was not given its IMU list: %s" % e)
         def work():
-            try:
-                n = UL.write_imu_log(path, samples, t0, wall, info=info, steps=steps); UL.write_imu_csv(csv_path, samples, t0)
-                self.ui_call(lambda: self.log("IMU log of the run: %d samples, %.1f s -> %s (and .csv)" % (n, samples[-1]["t"] - samples[0]["t"], path)))
-            except Exception as e:
-                self.ui_call(lambda: self.log("IMU log not written: %s" % e))
+            for path, csv_path, samples, info, label in jobs:
+                try:
+                    n = UL.write_imu_log(path, samples, t0, wall, info=info, steps=steps); UL.write_imu_csv(csv_path, samples, t0)
+                    self.ui_call(lambda n=n, samples=samples, path=path, label=label: self.log("IMU log of the run (%s): %d samples, %.1f s -> %s (and .csv)" % (
+                        label, n, samples[-1]["t"] - samples[0]["t"], path)))
+                except Exception as e:
+                    self.ui_call(lambda e=e, label=label: self.log("IMU log not written (%s): %s" % (label, e)))
         threading.Thread(target=work, daemon=True).start()
 
     def _stop_recordings_after_test(self):
@@ -1345,6 +1431,7 @@ class TestPagesMixin:
             ok, detail, _info = S.zero_imu(imu, hold_s=hold_s, abort=abort, log=self.log)
             if ok:
                 def put_lx():
+                    self._record_for_test(imu)
                     for rec in self._imu_recorders():
                         if rec.imu is imu or rec.key == IMK(imu):
                             rec.reset()
@@ -1378,6 +1465,7 @@ class TestPagesMixin:
                             page._mark("zero", {"before": info["before"], "after": info["after"], "by": "test step"})
                         finally:
                             page.cur = keep
+                    self._record_for_test(imu)                             # 0.8.104: an IMU a test zeroes is recorded and logged for the run
                     for rec in self._imu_recorders():                      # the Monitor's recording of this IMU (every Monitor shows it)
                         if rec.imu is imu or rec.key == IMK(imu):
                             rec.reset()                                    # the track so far kept or dropped as Keep previous tracks says; velocity, position and the g-force statistics from the origin
@@ -1385,6 +1473,20 @@ class TestPagesMixin:
                     self.log("imu_zero: bookkeeping: %s" % e)
             self.ui_call(put)
         return ok, detail
+
+    def _record_for_test(self, imu):
+        """An IMU the running test uses (zeroed by imu_zero, connected by lidar_connect) is recorded and joins the run's IMU logs
+        (0.8.104), so a run with the VN-100 and the lidar's IMU leaves a log of each. Tk thread."""
+        if not getattr(self.engine, "running", False):
+            return None
+        try:
+            from .gui_monitor_panel import recorder_for
+            rec = recorder_for(self, imu)
+            self._imu_capture_add(rec); self._imu_capture_primary()
+            return rec
+        except Exception as e:
+            self.log("test: the IMU is not recorded: %s" % e)
+            return None
 
     def _test_recorder(self, running_only=False):
         """The IMU recording a test's log, criteria and track steps use (0.8.103): the one the running test's Monitor selection names
@@ -1439,15 +1541,8 @@ class TestPagesMixin:
                 sel = dict(getattr(t, "monitor", None) or {})
                 if sel.get("source") == "imu:" + IMK(imu):
                     self.apply_monitor_selection(sel, "lidar_connect")              # its IMU is there now: recorded, and every Monitor shows it
-                rec = self._test_recorder(running_only=True)
-                if rec is not None and rec.track not in getattr(self, "_imu_capture_tracks", []):   # the run's IMU log follows the test's IMU
-                    for tr in getattr(self, "_imu_capture_tracks", []):
-                        try:
-                            tr.taps.remove(self._imu_tap)
-                        except ValueError:
-                            pass
-                    self._imu_capture = []; self._imu_capture_tracks = [rec.track]; rec.track.taps.append(self._imu_tap)
-                    self._imu_capture_imu = rec.label; self._imu_capture_mode = rec.track.mode
+                from .gui_monitor_panel import recorder_for
+                self._imu_capture_add(recorder_for(self, imu)); self._imu_capture_primary()   # recorded and logged, beside any other IMU of the run (0.8.104)
             except Exception as e:
                 self.log("lidar_connect: bookkeeping: %s" % e)
             finally:
@@ -1467,6 +1562,7 @@ class TestPagesMixin:
         if rec0 is None or not eng.results:
             return {}
         hist = rec0.track.hist
+        self._imu_capture_primary()
         cap = list(getattr(self, "_imu_capture", []) or [])
         if cap:
             class _Cap:                                                            # the run's own samples, with the history's rows() interface
@@ -1594,7 +1690,20 @@ class TestPagesMixin:
         except Exception as e:
             return False, "track not saved: %s" % e
         self.log("saved %d track points%s to %s (%s)" % (out["n"], " + the simulator's true path" if out["truth"] else "", path, TF.FORMATS[fmt]["label"]))
-        return True, "%d points -> %s" % (out["n"], os.path.basename(path))
+        extra = []
+        from .gui_monitor_panel import imu_slug
+        for cap in (getattr(self, "_imu_caps", {}) or {}).values():                # 0.8.104: every other IMU of the run, as <label>_<kind>_<serial>_track
+            rec = cap["rec"]
+            if rec is recs[0]:
+                continue
+            try:
+                p2 = path_fn("%s_%s" % (label, imu_slug(rec.imu)), TF.FORMATS.get(fmt, TF.FORMATS[TF.DEFAULT])["ext"])
+                n2, _ = save_track_file(self, rec, p2, fmt, rezero=out["rezero"], lever_mm=None)
+                extra.append("%d points -> %s" % (n2, os.path.basename(p2)))
+                self.log("saved %d track points of %s to %s" % (n2, rec.label, p2))
+            except Exception as e:
+                self.log("track of %s not saved: %s" % (rec.label, e))
+        return True, "; ".join(["%d points -> %s" % (out["n"], os.path.basename(path))] + extra)
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked

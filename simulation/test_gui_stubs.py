@@ -2611,6 +2611,7 @@ def test_the_lidar_connect_step_puts_the_simulated_lidars_imu_on_the_robot_and_o
             src = "imu:serial:47MCPSIM000001"
             app.engine.test = Test(test_id="t_x", name="x", steps=[Step("lidar_connect", 1, params={"lidar": "sim"})],
                                    monitor={"source": src, "group": "Attitude", "signals": ["att_roll"], "window_s": 10.0})
+            app._imu_capture_start(); assert app._imu_caps == {}                                                    # as a run starts: nothing recorded yet
             ok, detail = app._imu_zero_from_test(1, {"imu": "livox"}, threading.Event()); assert not ok and "no Livox IMU is connected" in detail
             ok, detail = app._lidar_connect_from_test(1, {"lidar": "both"}, threading.Event()); assert not ok and "sim, real or auto" in detail
             out = {}
@@ -2640,6 +2641,40 @@ def test_the_lidar_connect_step_puts_the_simulated_lidars_imu_on_the_robot_and_o
             ok, detail = out["z"]; assert ok and "Mid-360" in detail, detail
             assert _drain(app, 6.0, lambda: abs(imu.read()["rpy"][0]) < 2.0 and abs(imu.read()["rpy"][1]) < 2.0), imu.read()["rpy"]
             assert _drain(app, 6.0, lambda: rec.track.mount_err_deg is not None and rec.track.mount_err_deg < 3.0), rec.track.mount_err_deg   # the stored zero is taken out again
+            # 0.8.104: a second IMU the test zeroes is recorded and logged beside the lidar's; the report names both, the files carry the IMU
+            vnp = app.page_widgets[CP.PAGE["sensors"]]; vnp.refresh()
+            assert _drain(app, 6.0, lambda: not vnp._busy and vnp.cur is not None and vnp.cur.kind == "vn100_sim")
+            app.engine.running = True
+            try:
+                th = threading.Thread(target=lambda: out.update(zv=app._imu_zero_from_test(1, {"imu": "any", "hold_s": 0.4}, threading.Event())), daemon=True)
+                th.start(); assert _drain(app, 25.0, lambda: "zv" in out) and out["zv"][0], out.get("zv")
+            finally:
+                app.engine.running = False
+            assert sorted(app._imu_caps) == ["serial:100426", "serial:47MCPSIM000001"] and app._imu_capture is app._imu_caps["serial:47MCPSIM000001"]["samples"]
+            vn_rec = app._imu_caps["serial:100426"]["rec"]; rec.track.set_mode("arm"); app._imu_capture_primary()
+            assert vn_rec.track.mode == "arm" and vn_rec.track.lever == [0.15, 0.0, -1.2]            # tracked as the test's IMU is, on its own mount (0, 1200, -150)
+            assert _drain(app, 3.0, lambda: len(app._imu_caps["serial:100426"]["samples"]) > 10 and len(app._imu_capture) > 10)
+            run_dir = os.path.join(tmp, "run"); os.makedirs(run_dir, exist_ok=True)
+            rp = os.path.join(run_dir, "S_report_001.json"); json.dump({"test_id": "t_x", "outcome": "PASS"}, open(rp, "w"))
+            eng = types.SimpleNamespace(csv_path=rp, result_path=rp, results=[], test=app.engine.test, outcome="PASS",
+                                        run_file=lambda what, ext: os.path.join(run_dir, "S_%s_001.%s" % (what, ext)))
+            app._imu_capture_stop(); app._imu_log_write(eng)
+            names = lambda: sorted(os.listdir(run_dir))
+            assert _drain(app, 8.0, lambda: "S_imu_vn100_100426_monitor_001.csv" in names() and "S_imu_monitor_001.csv" in names()), names()
+            rep = json.load(open(rp)); imus = rep["imus"]
+            assert [(e["key"], e["primary"], e["monitor"], e["slug"]) for e in imus] == [("serial:47MCPSIM000001", True, "imu", "livox_47MCPSIM000001"),
+                                                                                        ("serial:100426", False, "imu_vn100_100426", "vn100_100426")]
+            assert imus[0]["short"] == "Simulated Mid-360 IMU 47MCPSIM000001" and imus[1]["short"] == "Simulated VN100 100426"
+            assert imus[0]["mount_mm"] == [0.0, 1000.0, -100.0] and imus[0]["mount_rpy_deg"] == [45.0, 0.0, 270.0] and imus[1]["mount_mm"] == [0.0, 1200.0, -150.0]
+            head = open(os.path.join(run_dir, "S_imu_vn100_100426_monitor_001.csv")).readline(); assert "link_pitch" in head and "att_pitch" in head
+            # imu_track_save: a track file for each IMU, the other's named for it
+            app.engine.test = app.engine.test
+            th = threading.Thread(target=lambda: out.update(ts=app._imu_track_save_from_test(1, {"label": "sine_move"}, lambda label, ext: os.path.join(run_dir, "S_%s_track_001.%s" % (label, ext)))), daemon=True)
+            th.start(); assert _drain(app, 10.0, lambda: "ts" in out) and out["ts"][0], out.get("ts")
+            assert any(n.startswith("S_sine_move_track_001.") for n in names()) and any(n.startswith("S_sine_move_vn100_100426_track_001.") for n in names()), names()
+            from src import repeatability as RP
+            run = RP.Run(run_dir, rep, rp)                                                     # and the Analyze page reads them back by IMU
+            assert run.imu_of_monitor("imu_vn100_100426")["short"] == "Simulated VN100 100426" and run.imu_of_track("sine_move_vn100_100426")[0] == "sine_move"
             # the Livox IMU page: 45 degree steps, its own mount; the VN-100 page keeps the robot IMU's
             page = app.page_widgets[CP.PAGE["imu_livox"]]; page._model_mount_key = None; page._show_model_mount()
             assert (page.v_roll.get(), page.v_pitch.get(), page.v_yaw.get()) == ("45", "0", "270") and "roll 45, pitch 0, yaw 270" in page.lbl_model_mount.opts["text"]

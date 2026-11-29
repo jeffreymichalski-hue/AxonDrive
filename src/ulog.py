@@ -134,7 +134,8 @@ IMU_FIELDS = ["uint64_t timestamp", "float att_pitch", "float att_roll", "float 
               "float raw_pitch", "float raw_roll", "float raw_yaw", "float rate_x", "float rate_y", "float rate_z", "float aacc_x", "float aacc_y", "float aacc_z",
               "float drate_pitch", "float drate_roll", "float drate_yaw", "float dacc_pitch", "float dacc_roll", "float dacc_yaw",
               "float acc_x", "float acc_y", "float acc_z", "float g_x", "float g_y", "float g_z", "float g_vec", "float gl_x", "float gl_y", "float gl_z", "float gl_vec",
-              "float lin_x", "float lin_y", "float lin_z", "float vel_x", "float vel_y", "float vel_z", "float pos_x", "float pos_y", "float pos_z", "uint8_t still"]
+              "float lin_x", "float lin_y", "float lin_z", "float vel_x", "float vel_y", "float vel_z", "float pos_x", "float pos_y", "float pos_z",
+              "float link_pitch", "float link_roll", "float link_yaw", "uint8_t still"]          # link_*: 0.8.104
 IMU_NAMES = [f.split(" ", 1)[1] for f in IMU_FIELDS[1:-1]]
 
 

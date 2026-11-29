@@ -30,7 +30,7 @@ from .search import matches
 MUTED, OK, BAD = T.MUTED, T.OK, T.BAD
 MOTOR_GROUPS = SIG.CATEGORIES                                        # the buttons above a motor's list: one per catalog category
 IMU_GROUPS = (("Attitude", ("att_", "cal_", "raw_")), ("Rates", ("rate_", "aacc_")), ("Acceleration", ("acc_", "lin_")),
-              ("G force", ("g_", "gl_")), ("Velocity", ("vel_",)), ("Track", ("pos_",)))
+              ("G force", ("g_", "gl_")), ("Velocity", ("vel_",)), ("Track", ("pos_",)), ("Link", ("link_",)))
 DEFAULT_MOTOR_GROUP, DEFAULT_IMU_GROUP = "Physical", "G force"
 TRACK_MODES = ("shaker (vibration)", "free (dead reckoning)", "arm (attitude x lever)")
 
@@ -50,6 +50,24 @@ def imu_label(imu):
         name, iface = getattr(imu, "kind", "IMU"), getattr(imu, "host", "")
     sn = getattr(imu, "serial_no", None) or getattr(imu, "serial", None)
     return "%s - %s%s" % (name, iface, (" (serial %s)" % sn) if sn else "")
+
+
+def imu_short(imu):
+    """A short name for tables and file labels (0.8.104): what it is and its serial number - "Livox Mid-360 IMU 47MCP370030100"."""
+    try:
+        from .gui_sensors import SensorsPage
+        name = SensorsPage._imu_name(imu)
+    except Exception:
+        name = getattr(imu, "kind", "IMU")
+    sn = getattr(imu, "serial_no", None) or getattr(imu, "serial", None)
+    return "%s %s" % (name, sn) if sn else "%s %s" % (name, getattr(imu, "host", ""))
+
+
+def imu_slug(imu):
+    """The IMU's part of a file name (0.8.104): its kind and serial number - livox_47MCP370030100, vn100_100426."""
+    kind = {"livox_imu": "livox", "vn100_serial": "vn100", "vn100_sim": "vn100", "spi_imu": "spi"}.get(getattr(imu, "kind", ""), getattr(imu, "kind", "") or "imu")
+    sn = getattr(imu, "serial_no", None) or getattr(imu, "serial", None) or getattr(imu, "host", "")
+    return "".join(c if c.isalnum() else "_" for c in "%s_%s" % (kind, sn)).strip("_")
 
 
 def cal_frame_of(imu):

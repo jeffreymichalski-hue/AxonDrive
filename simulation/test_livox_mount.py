@@ -135,3 +135,39 @@ def test_the_tool_writes_the_mount_into_tests_and_configurations_once():
     path = os.path.join(tempfile.mkdtemp(), "a.json"); json.dump(cfg, open(path, "w"))
     c = SystemConfig.load(path)
     assert K.load(c.robot_model)["imus"]["livox"]["mount_rpy_deg"] == [45.0, 0.0, 270.0] and c.lidars["livox"]["extrinsic"][0] == 135.0
+
+
+def test_two_imus_on_one_link_report_the_same_link_attitude():
+    """0.8.104: the link_pitch / link_roll / link_yaw channels are the link's attitude in the robot frame, worked out from each IMU's
+    own attitude and mount. The VN-100 (roll 270, yaw 90, zeroed where it sits) and the lidar's IMU (roll 45, yaw 270, not zeroed) ride
+    the torso at different places and report different attitudes of their own - and the same link attitude, in every track mode."""
+    from src import imu_track as IT
+    base = K.load({"imu": {"mount_rpy_deg": [270.0, 0.0, 90.0]}})
+    app = types.SimpleNamespace(syscfg=types.SimpleNamespace(robot_model=base, lidars={}))
+    state = {"MR_003": 0.0, "ML_001": 0.03485, "ML_002": 0.03485}
+    out = {}
+    for name, who, zero, mode in (("vn", "", True, "shaker"), ("livox", "livox", False, "arm")):
+        model = K.model_for(app, who)
+        imu = S.SimImu(); imu.imu_noise = 0.0; imu.state_fn = lambda model=model: (model, state)
+        if zero:
+            r = imu.read(); imu.write_ref_frame(S.zero_attitude(r["rpy"], imu.read_ref_frame()))
+        tr = IT.ImuTrack(imu); tr.set_mode(mode); tr.set_mount(K.mount_matrix(model)); tr.ref_frame = imu.read_ref_frame()
+        tr.chain_fn = lambda model=model: K.imu_pose(model, K.joint_angles(model, state))[0]
+        tr.reset(0.0)
+        out[name] = (imu, tr, [])
+    t = 0.0
+    poses = [(0.0, 0.03485)] * 3 + [(math.radians(3.0 * k), 0.03485 - 0.0005 * k) for k in range(1, 21)]      # the hip turns 60 deg while the torso bows 13 deg
+    for hip, trav in poses:
+        state["MR_003"] = hip; state["ML_001"] = state["ML_002"] = trav; time.sleep(0.004); t += 0.1
+        for name, (imu, tr, rows) in out.items():
+            v = tr.feed(t, imu.read()); rows.append((v["link_roll"], v["link_pitch"], v["link_yaw"], v["att_roll"], v["att_pitch"], v["att_yaw"]))
+    vn, lx = out["vn"][2], out["livox"][2]
+    wrap = lambda d: (d + 180.0) % 360.0 - 180.0
+    assert all(abs(wrap(a[i] - b[i])) < 0.05 for a, b in zip(vn, lx) for i in range(3)), max(abs(wrap(a[i] - b[i])) for a, b in zip(vn, lx) for i in range(3))
+    assert max(abs(wrap(a[i] - b[i])) for a, b in zip(vn, lx) for i in (3, 4, 5)) > 20.0             # their own attitudes do not compare
+    assert all(abs(v) < 0.05 for v in vn[0][:3])                                                    # at home the link is level in the robot frame
+    bow = math.degrees((0.03485 - 0.0005 * 20 - 0.03485) / 0.0447)                                  # the model's bow for that travel, about -12.8 deg
+    assert abs(abs(vn[-1][2]) - 60.0) < 0.2 and abs(abs(vn[-1][1]) - abs(bow)) < 1.5, (vn[-1], bow)  # the hip's 60 deg is the link's yaw
+    assert "link_pitch" in IT.NAMES and IT.BY_NAME["link_yaw"]["unit"] == "angle" and "link_roll" in __import__("src.ulog", fromlist=["x"]).IMU_NAMES
+    # without a chain there is no link attitude to give
+    lone = IT.ImuTrack(S.SimImu()); v = lone.feed(0.1, lone.imu.read()); assert v["link_pitch"] != v["link_pitch"]
