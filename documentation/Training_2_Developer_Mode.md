@@ -1,12 +1,12 @@
 # AxonDrive Training, Part 2 - Developing Tests (Developer Mode)
 
-*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.100, November 2026.*
+*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.108, November 2026.*
 
 ## 1. The Configure sidebar
 
 Choose **Configure** on the launch screen. The application opens as a window inside the launch frame: move it by its title bar, resize it by its edges, use the square icon to fit it to the frame, and the house icon to go back to the launch screen (the bus stays open). The Connected / Disconnected banner at the top right of the frame follows what you do on the Connect and Select pages.
 
-Down the left is the sidebar, in the style of QGroundControl's Vehicle Configuration: **Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**, a divider, then **Parameters, Firmware, Test** and **Monitor**. The box above it, *Search configuration...*, filters it. The pages this guide describes are these:
+Down the left is the sidebar, in the style of QGroundControl's Vehicle Configuration: **Overview, Connection, Robots, Select, Motors, Sensors (with Lidars and IMUs > VN-100, Livox Mid-360 IMU under it since 0.8.101), Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**, a divider, then **Parameters, Firmware, Test** and **Monitor**. The box above it, *Search configuration...*, filters it. An item with a list under it folds (0.8.107): **Sensors**, **IMUs** inside it, and **Motors** show a small triangle and are closed until clicked; a click opens the item's page and its list, a second click closes it. Motors lists the configuration's motors - a click on one opens the Motors page with that motor active; the page is otherwise as described below. **Moves** folds too (0.8.108): the motors under it, and under each motor the saved moves for its type (rotary or linear); a click on a move opens the Moves page with that motor active and that move picked. The search looks inside closed items and finds a motor or a move by name. The pages this guide describes are these:
 
 | Section of this guide | Where it is in the sidebar |
 |---|---|
@@ -96,6 +96,8 @@ In a parallel test the engine groups the steps by node and runs each node's list
 | sync | n | parallel: barrier by label; timed: checkpoint | label, timeout_s | bench barrier (tm01); checkpoint simulator |
 | disable | n | mode OFF and disable; the coupled group | - | bench |
 | deenergize | n | disable and wait for the firmware to confirm the motor is off; the coupled group | timeout_s | bench |
+| lidar_connect | n | connect the Livox Mid-360 and its IMU (0.8.103): the simulated lidar, which rides the robot at its mount, or the real one; a setup step, put after `system` | lidar (`sim` / `real` / `auto`), lidar_ip, host_ip, mount | simulator |
+| imu_zero | n | zero an IMU's attitude where it sits; `imu: livox` is the lidar's IMU. An IMU a test zeroes is recorded and logged for the run (0.8.104) | imu, hold_s | bench (VN-100); simulator (Livox) |
 
 "Proven" is where the step has passed on real hardware; the simulator (`python run_axondrive.py --sim`, and the scripts under `simulation/`) exercises every step before a bench run.
 
@@ -149,6 +151,29 @@ The **Sensors** item is the robot IMU's page, laid out as QGroundControl's Senso
 7. **Check.** Turn the IMU in your hand: the box in the live view follows it and the tiles read the attitude from the zero. Put it back on the robot.
 
 Each write to the IMU resets a VN-100 for about a second (the status line shows *NO DATA* and comes back). The dates of the calibrations done here are kept per IMU serial number in `axddata/imu_calibrations.json`; the calibration itself is in the IMU. With the simulator (`--sim`) a simulated VN100 is on the page the moment it opens, a bench to practice on: it comes as a plain sensor with nothing stored (No rotation) and a 1.5 degree roll error and a gyro bias that it does not know (the simulated rotary board's own IMU, a second tab after a select, is mounted yawed 90 degrees with nothing stored). The **Simulated IMU** buttons under the live view put the sensor itself on each side by its shape (Lying flat, Nose up = the chamfered +Y end up ... On its back), so each position matches the box, and pitch, roll and yaw sliders turn it; the accelerometer calibration turns it onto the six sides by itself. Set the orientation, calibrate the accelerometer, calibrate the gyroscope, turn the body with the sliders and Set zero.
+
+## 14a. Lidars and the Livox Mid-360's IMU (0.8.101 - 0.8.106)
+
+**Sensors** has two entries under it: **Lidars** and **IMUs**, the latter with **VN-100** (the page of section 14) and **Livox Mid-360 IMU**.
+
+**Lidars.** Connection (`Find`, `Connect`; under `--sim` a simulated Mid-360 is connected by itself and the real one can be connected beside it - `Showing` picks which the page shows), the device card (serial number, firmware, state, temperature), CONFIGURATION (work mode, point format, scan pattern, IMU data on / off), EXTRINSICS, LIDAR ADDRESS, and the data view: the point cloud from Top / Behind / Right / Oblique, colored by distance, reflectivity or height, with the distance ahead, behind, left, right and to the ceiling. The lidar sends its data to one program at a time: close Livox Viewer first. `python tools/livox_probe.py --lidar <ip>` checks a lidar from the terminal.
+
+**Livox Mid-360 IMU.** The same cards as the VN-100's page - gyroscope, accelerometer, zero attitude, orientation, the live view. The Mid-360 keeps no IMU settings: the calibrations, the zero and Write to IMU are kept by AxonDrive for the lidar, by its serial number. It has no magnetometer, so its heading is relative (gyro only). The IMU is read X forward, Y right, Z down - the lidar's own axes (X forward, Y left, Z up) turned half a turn about X.
+
+**The mount.** The robot model in the system configuration holds a mount for the lidar's IMU beside the robot IMU's: `robot_model.imus.livox` (`mount_mm`, `mount_rpy_deg`). **ORIENTATION** on both IMU pages steps by 45 degrees since 0.8.103; `Save orientation` on the Livox page writes the Livox mount and leaves the VN-100's alone. Under the orientation's name two lines say what the IMU stores and what the robot model holds (0.8.106). On the torso rig the lidar is at x 0, y 1000, z -100 mm, connector along the robot's +X, rolled 45 degrees about its own X axis:
+
+| | roll | pitch | yaw | x | y | z |
+|---|---|---|---|---|---|---|
+| IMU mount from level (`robot_model.imus.livox`) | 45 | 0 | 270 | 0 | 1000 | -100 |
+| Lidar extrinsics in the robot frame (`lidars.livox.extrinsic`) | 135 | 0 | 180 | 0 | 1000 | -100 |
+
+`python tools/livox_mount.py` works both rows out from such a description (`--position`, `--connector`, `--roll`, `--pitch`, `--yaw`; `--check` only prints) and writes them into the system configurations and the two RCM tests. The extrinsics are Livox's six numbers: p_robot = Rz(yaw) Ry(pitch) Rx(roll) p_lidar + (x, y, z). The lidar only stores them (`Write to lidar`); no target or test pattern is needed for one lidar. On the Lidars page `From robot model` fills them in and `Save to configuration` keeps them.
+
+**In a test.** `lidar_connect` connects the lidar (`lidar: sim` in `t_R001_L1_L2_R3`, `real` in `t_R001_R1_L2_L3`), `imu_zero` with `imu: livox` zeroes its IMU, and the test's Monitor selection names it (`imu:serial:<the lidar's serial number>`). The Monitor uses the mount of the IMU it shows: the IMU mount boxes, the arm mode, the *mount MISMATCH* check and `Align mount`.
+
+**Two IMUs in a run (0.8.104).** A run logs every IMU it uses: the test's IMU as `<run>_imu_monitor_<NNN>`, each other as `<run>_imu_<kind>_<serial>_monitor_<NNN>`, and the report's `imus` says which is which. **Analyze > Repeatability** names each IMU in the Source column, compares each with the same IMU of the other runs, and in its orange **compare** rows gives the difference between the two IMUs of a run - RMS, maximum and mean - on `link_pitch` / `link_roll` / `link_yaw` (the torso link's attitude in the robot frame as each IMU sees it, its mount taken out: two IMUs on one link must agree), on the size of the angular rate, and on the g force (which differs where the IMUs sit apart). The link channels are on the Monitor too (group **Link**); they need the motors' centers (Find Home).
+
+**Unattended series (0.8.105).** The serial prompt's **Run #** runs a test that many times in a row on one unit, without the result window between runs; see Part 1. With Repeatability this is the long-run check: set Run # to 50, come back, and Analyze the last 50 runs.
 
 ## 15. The Monitor's IMU tabs
 

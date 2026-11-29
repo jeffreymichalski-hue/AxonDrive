@@ -156,9 +156,9 @@ class TestPagesMixin:
         if not t:
             self._error("Run test", "Select a test in the list"); return
         if t.dut.require_serial:
-            self._dut_dialog(t)          # continues in _start_test when RUN Test is pressed
+            self._dut_dialog(t)          # continues in _start_series when RUN Test is pressed
             return
-        self._start_test(t, "")
+        self._start_series(t, "")
 
     def _dut_dialog(self, t):
         """AESCANS-style DUT entry: DUT name and part number shown, serial number typed or scanned,
@@ -184,26 +184,119 @@ class TestPagesMixin:
                 e.selection_range(0, "end"); e.icursor("end")                                    # selected: a scan or a new serial typed replaces it, Enter keeps it
             except Exception:
                 pass
-        lbl_err = ttk.Label(f, text="", foreground=BAD); lbl_err.grid(row=5, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        # 0.8.105: Run # - how many times to run the test on this DUT, one after the other, with nobody at the screen. 1 unless changed.
+        ttk.Label(f, text="Run #").grid(row=5, column=1, sticky="w", pady=(8, 0))
+        rf = ttk.Frame(f); rf.grid(row=5, column=2, sticky="w", padx=8, pady=(8, 0))
+        v_runs = tk.StringVar(value="1")
+        sp = ttk.Spinbox(rf, from_=1, to=self.SERIES_MAX, textvariable=v_runs, width=6, font=("TkFixedFont", 13)); sp.pack(side="left")
+        ttk.Label(rf, text="times in a row on this DUT", foreground=MUTED).pack(side="left", padx=8)
+        v_stop = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="stop the series at the first run that does not pass", variable=v_stop).grid(row=6, column=2, sticky="w", padx=8)
+        lbl_err = ttk.Label(f, text="", foreground=BAD); lbl_err.grid(row=7, column=1, columnspan=2, sticky="w", pady=(4, 0))
         def go(*a):
             sn = v_sn.get().strip()
             if not sn:
                 lbl_err.configure(text="a serial number is required for this test"); e.focus_set(); return
+            try:
+                runs = int(str(v_runs.get()).strip() or "1")
+            except ValueError:
+                runs = 0
+            if not 1 <= runs <= self.SERIES_MAX:
+                lbl_err.configure(text="Run # is a whole number from 1 to %d" % self.SERIES_MAX); sp.focus_set(); return
             w.grab_release(); w.destroy()
-            self._start_test(t, sn)
-        btns = ttk.Frame(f); btns.grid(row=6, column=0, columnspan=3, pady=(16, 0), sticky="ew")
+            self._start_series(t, sn, runs, bool(v_stop.get()))
+        btns = ttk.Frame(f); btns.grid(row=8, column=0, columnspan=3, pady=(16, 0), sticky="ew")
         ttk.Button(btns, text="Cancel", width=12, command=lambda: (w.grab_release(), w.destroy())).pack(side="left")
         ttk.Button(btns, text="RUN Test", style="BigGreen.TButton", width=14, command=go).pack(side="right")
-        e.bind("<Return>", go)
+        e.bind("<Return>", go); sp.bind("<Return>", go)
         w.protocol("WM_DELETE_WINDOW", lambda: (w.grab_release(), w.destroy()))
         w.grab_set(); e.focus_set()
+
+    # ---- a series (0.8.105): the same test Run # times in a row on one DUT, for reliability runs with nobody at the screen. Every run
+    # is a run like any other - its own folder, report, logs, fleet result. Between runs no result screen is shown: the next run starts
+    # SERIES_GAP_S after the last one ended. The series ends after its last run, at Stop / E-stop (ABORTED), when a run cannot start,
+    # and - unless the box in the dialog is cleared - at the first run that does not pass; then the result screen shows that run and
+    # the series' count.
+    SERIES_MAX = 100000
+    SERIES_GAP_S = 3.0
+
+    def _start_series(self, t, serial, runs=1, stop_on_fail=True):
+        self._series = {"test": t, "serial": serial, "total": int(runs), "done": 0, "pass": 0, "fail": 0, "stop_on_fail": bool(stop_on_fail), "t0": time.time(),
+                        "after": None, "failed_runs": []} if int(runs) > 1 else None
+        if self._series:
+            self.log("series: %s on %s, %d runs in a row%s" % (t.test_id, serial or "the DUT", int(runs), "; stops at the first run that does not pass" if stop_on_fail else "; runs on after a failed run"))
+        self._start_test(t, serial)
+        if self._series and not self.engine.running:                              # the first run could not start: no series
+            self._series = None
+
+    def _series_text(self):
+        """One line on where the series stands, "" when no series is on."""
+        sr = getattr(self, "_series", None)
+        if not sr:
+            return ""
+        return "run %d of %d   %d PASS, %d not passed%s" % (min(sr["done"] + (1 if self.engine.running else 0), sr["total"]), sr["total"], sr["pass"], sr["fail"],
+                                                          ("   (runs %s)" % ", ".join(str(n) for n in sr["failed_runs"][:12])) if sr["failed_runs"] else "")
+
+    def _series_after_run(self):
+        """A run of the series has ended and its files are written (Tk thread). True when another run follows - the result screen
+        is then not shown - False when the series is over (or none is on)."""
+        sr = getattr(self, "_series", None)
+        if not sr:
+            return False
+        out = str(self.engine.outcome or "")
+        sr["done"] += 1
+        if out == "PASS":
+            sr["pass"] += 1
+        else:
+            sr["fail"] += 1; sr["failed_runs"].append(sr["done"])
+        self.log("series: run %d of %d %s (%.1f s)   so far %d PASS, %d not passed" % (sr["done"], sr["total"], out, self.engine.duration_s, sr["pass"], sr["fail"]))
+        more = sr["done"] < sr["total"] and out != "ABORTED" and not sr.get("estop") and not (out != "PASS" and sr["stop_on_fail"])
+        if not more:
+            why = "all runs done" if sr["done"] >= sr["total"] else "E-stop" if sr.get("estop") else ("stopped" if out == "ABORTED" else "run %d did not pass" % sr["done"])
+            self.log("series over (%s): %d of %d runs, %d PASS, %d not passed, %.0f min" % (why, sr["done"], sr["total"], sr["pass"], sr["fail"], (time.time() - sr["t0"]) / 60.0))
+            sr["over"] = why
+            return False
+        self.lbl_test_outcome.configure(text="%s - next run in %.0f s (%d of %d done)" % (out, self.SERIES_GAP_S, sr["done"], sr["total"]), foreground=OK if out == "PASS" else BAD)
+        sr["after"] = self.after(int(self.SERIES_GAP_S * 1000), self._series_next)
+        return True
+
+    def _series_next(self):
+        sr = getattr(self, "_series", None)
+        if not sr or self.engine.running:
+            return
+        sr["after"] = None
+        fl = getattr(self, "fleet", None)
+        if fl is not None and getattr(fl, "recorder", None) is not None:        # the last run's recording is still being closed: wait for it
+            sr["after"] = self.after(500, self._series_next); return
+        self._start_test(sr["test"], sr["serial"])
+        if not self.engine.running:                                              # it could not start: the series ends here
+            self.log("series over: run %d could not start" % (sr["done"] + 1)); self._series = None
+
+    def _series_estop(self):
+        """E-stop: no run follows - the one running ends as it ends, a pending one is not started."""
+        sr = getattr(self, "_series", None)
+        if sr:
+            sr["estop"] = True
+            self._series_cancel()
+
+    def _series_cancel(self):
+        sr = getattr(self, "_series", None)
+        if sr and sr.get("after") is not None:                                   # Stop between two runs
+            try:
+                self.after_cancel(sr["after"])
+            except Exception:
+                pass
+            self.log("series stopped between runs: %d of %d done, %d PASS, %d not passed" % (sr["done"], sr["total"], sr["pass"], sr["fail"]))
+            self._series = None
+            self.lbl_test_outcome.configure(text="series stopped", foreground=WARN)
 
     def _start_test(self, t, serial):
         self.dut_serial = serial
         self.tree_prog.delete(*self.tree_prog.get_children())
         for i, s in enumerate(t.steps):
             self.tree_prog.insert("", "end", iid=str(i), values=(i + 1, s.label(), "pending", ""))
-        self.lbl_test_outcome.configure(text="running", foreground=ACCENT)
+        sr = getattr(self, "_series", None)
+        self.lbl_test_outcome.configure(text=("running %d of %d" % (sr["done"] + 1, sr["total"])) if sr else "running", foreground=ACCENT)
         if serial:
             self.log("DUT %s  part %s  serial %s" % (t.dut.name, t.dut.part_number, serial))
         missing = self._resolve_test_nodes(t)
@@ -221,6 +314,7 @@ class TestPagesMixin:
                 b.imu_follow_base = float(getattr(b, "pos", 0.0)); b.imu_follow_motor = True
 
     def _stop_test(self):
+        self._series_cancel()
         self.engine.stop()
 
     # ---- the IMU log of a test run (0.8.77): every sample the open IMU view records while the test runs, written when it ends as
@@ -408,7 +502,8 @@ class TestPagesMixin:
 
     def _refresh_test_progress(self):
         if hasattr(self, "btn_test_stop"):
-            self.btn_test_stop.state(["!disabled"] if self.engine.running else ["disabled"])
+            waiting = bool((getattr(self, "_series", None) or {}).get("after"))     # between two runs of a series Stop ends the series (0.8.105)
+            self.btn_test_stop.state(["!disabled"] if (self.engine.running or waiting) else ["disabled"])
         fl = getattr(self, "fleet", None)
         if fl is not None and self.engine.running and getattr(fl, "recorder", None) is None and getattr(self.engine, "csv_path", "") and self._rec_for != self.engine.csv_path \
                 and self.motors and all(mo["master"].running for mo in self.motors):
@@ -432,13 +527,17 @@ class TestPagesMixin:
                 self.tree_prog.item(str(r.index), values=(r.index + 1, r.label, r.status, r.detail[:120]), tags=(r.status,))
                 shown[r.index] = key
         if not self.engine.running and self.engine.outcome and self.engine.outcome != "running":
-            self.lbl_test_outcome.configure(text=self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
+            sr_ = getattr(self, "_series", None)
+            self.lbl_test_outcome.configure(text=("%s - next run starts in a moment (%d of %d done; Stop ends the series)" % (self.engine.outcome, sr_["done"], sr_["total"]))
+                                            if sr_ and sr_.get("after") else self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
                 self._results_shown_for = self.engine.result_path
                 self._imu_capture_stop(); self._imu_log_write(self.engine)
                 self._stop_recordings_after_test()
                 self._status_log_of_run(self.engine)
-                self._show_result_screen()
+                if not self._series_after_run():                                   # a series' runs follow one another without the result screen (0.8.105)
+                    self._show_result_screen()
+                    self._series = None
 
     RESULT_COLORS = {"PASS": "#6FC58B", "FAIL": "#E85555", "ABORTED": "#F2A03D"}
 
@@ -474,7 +573,11 @@ class TestPagesMixin:
         if t.dut.name or eng.dut_serial:
             dut = "DUT: %s   P/N %s   S/N %s   -   %s" % (t.dut.name or "-", t.dut.part_number or "-", eng.dut_serial or "-", dut)
         tk.Label(f, text=dut, bg=bg, font=("Verdana", 12, "bold"), wraplength=1000).grid(row=2, column=0, columnspan=3, pady=2)
-        tk.Label(f, text="Test time: %.1f s      Result: %s      %s" % (eng.duration_s, eng.outcome, eng.started_str), bg=bg, font=("Verdana", 11)).grid(row=3, column=0, columnspan=3, pady=2)
+        sr = getattr(self, "_series", None)
+        series = ("      Series: %d of %d runs, %d PASS, %d not passed%s (%s)" % (sr["done"], sr["total"], sr["pass"], sr["fail"],
+                  (" - runs %s" % ", ".join(str(n) for n in sr["failed_runs"][:10])) if sr["failed_runs"] else "", sr.get("over", ""))) if sr else ""
+        tk.Label(f, text="Test time: %.1f s      Result: %s      %s%s" % (eng.duration_s, eng.outcome, eng.started_str, series), bg=bg, font=("Verdana", 11),
+                 wraplength=1040).grid(row=3, column=0, columnspan=3, pady=2)
         fails = [r for r in eng.results if r.status in ("fail", "aborted")]
         if fails:
             fd = tk.Frame(f, bg="white", relief="ridge", bd=2)
@@ -530,6 +633,12 @@ class TestPagesMixin:
         self.tree_prog.delete(*self.tree_prog.get_children())
         self.lbl_test_outcome.configure(text="")
         self.goto(5)
+        # 0.8.105: straight on to Run - the same test again, as if Run had been pressed: its DUT serial number dialog opens (scan the
+        # next unit, set Run #), or the test starts at once when it asks for no serial number
+        t = self.engine.test
+        if t is not None and t.test_id in self.tree_tests.get_children():
+            self.tree_tests.selection_set(t.test_id)
+        self.after(100, self._run_test)
 
     def _hide_result_screen(self):
         rs = getattr(self, "result_screen", None)
@@ -1274,6 +1383,10 @@ class TestPagesMixin:
             return
         vals = ["%s  %s  [%s]" % (m.move_id, m.name, m.kind) for m in self.moves.values()]
         self.cmb_moves["values"] = vals
+        try:
+            self.sidebar.sync_motors()                                  # the moves under the sidebar's Moves > motor (0.8.108)
+        except Exception:
+            pass
         n = self._an()
         c = self.runner.nodes.get(n) if hasattr(self, "runner") else None
         if c and c.center_rad is not None and self.runner._cal_valid(n):
@@ -1356,7 +1469,31 @@ class TestPagesMixin:
         if hasattr(self, "btn_move_delete"):
             self.btn_move_delete.state(["!disabled"] if saved else ["disabled"])
 
+    def pick_move(self, move_id):
+        """Pick a move on the Moves page by its id, as choosing it in the page's list does (the sidebar's Moves > motor > move,
+        0.8.108). False when the page has no such move."""
+        want = next((v for v in (self.cmb_moves["values"] or ()) if str(v).split("  ", 1)[0] == move_id), None)
+        if want is None:
+            self._refresh_moves()
+            want = next((v for v in (self.cmb_moves["values"] or ()) if str(v).split("  ", 1)[0] == move_id), None)
+        if want is None:
+            return False
+        self.v_move_sel.set(want)
+        self._load_move_fields()
+        return True
+
+    def picked_move_id(self):
+        """The id of the move showing in the Moves page's list, "" when none."""
+        try:
+            return str(self.v_move_sel.get()).split("  ", 1)[0].strip()
+        except Exception:
+            return ""
+
     def _load_move_fields(self):
+        try:
+            self.sidebar.select_page(self.step)                        # the sidebar's move row follows the page's list (0.8.108)
+        except Exception:
+            pass
         mv = self._selected_move()
         if mv:
             self._fields_from_move(mv)

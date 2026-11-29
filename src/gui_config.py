@@ -50,6 +50,15 @@ class ConfigSidebar(tk.Frame):
         self._icons = {}
         self._sep = None
         self._none = None
+        # 0.8.107: an item with items under it folds. Sensors, IMUs and Motors are closed until clicked; a click opens the item's page
+        # and opens or closes its list. Motors lists the configuration's motors (sync_motors): a click on one opens the Motors page
+        # with that motor the active one - the page itself is as it was, with its own list and selection.
+        self._open = set()                            # ids of the folding items that are open
+        self._marks = {}                              # item id -> the little triangle at the right of a folding item's row
+        self._shown_active = None                     # the row painted as active: the active item, or the closed item it sits under
+        self._dyn = {}                                # the rows made from the configuration: row id -> {"parent", "label", ...}
+        self._dyn_order = []
+        self._motor_sig = None
         self._placeholder_on = False
         self.var = tk.StringVar(value="")
         self.ent = tk.Entry(self, textvariable=self.var, bg=T.FIELD, fg=T.MUTED, insertbackground=T.TEXT, bd=0, highlightthickness=1,
@@ -74,7 +83,23 @@ class ConfigSidebar(tk.Frame):
         self.ent.bind("<FocusOut>", lambda e: self._show_placeholder() if not self.var.get() else None)
         self.ent.bind("<Escape>", lambda e: self.clear_search())
         self._build_rows()
+        self.sync_motors(redraw=False)
         self.apply_filter()
+        self._watch()
+
+    def _watch(self):
+        """Once a second: the rows under Motors and Moves follow the configuration's motors and the saved moves (a comparison of
+        names; the rows are rebuilt only when something changed)."""
+        try:
+            if not self.winfo_exists():
+                return
+            self.sync_motors()
+        except Exception:
+            pass
+        try:
+            self.after(1000, self._watch)
+        except Exception:
+            pass
 
     def _on_list_scroll(self, lo, hi):
         """Show the scrollbar only when the list is taller than the window."""
@@ -115,31 +140,218 @@ class ConfigSidebar(tk.Frame):
             self._icons[kind] = ImageTk.PhotoImage(CI.icon(kind, ICON, col))
         return self._icons[kind]
 
+    def _make_row(self, iid, label, icon, ind, click):
+        row = tk.Frame(self.list, bg=T.BG, highlightthickness=2, highlightbackground=T.BG, cursor="hand2", bd=0)
+        kids = [row]
+        ic = self._icon(icon) if icon else None
+        if ic is not None:
+            lab = tk.Label(row, image=ic, bg=T.BG, bd=0)
+            lab.image = ic
+            lab.pack(side="left", padx=(8 + ind, 8), pady=5 if not ind else 3)
+            kids.append(lab)
+        txt = tk.Label(row, text=label, bg=T.BG, fg=T.TEXT, font=("TkDefaultFont", 11 if not ind else 10), anchor="w")
+        txt.pack(side="left", fill="x", expand=True, pady=5 if not ind else 3, padx=(0 if ic is not None else 10 + ind, 6))
+        kids.append(txt)
+        badge = tk.Label(row, text="", bg=T.BG, fg=T.WARN, font=("TkDefaultFont", 10, "bold"))     # the count of unsaved changes
+        badge.pack(side="right", padx=(0, 10))
+        kids.append(badge)
+        self._badges[iid] = badge
+        mark = tk.Label(row, text="", bg=T.BG, fg=T.MUTED, font=("TkDefaultFont", 9))               # a folding item's triangle
+        mark.pack(side="right", padx=(0, 2))
+        kids.append(mark)
+        self._marks[iid] = mark
+        for w in kids:
+            w.bind("<Button-1>", lambda e: click())
+            w.bind("<Enter>", lambda e, i=iid: self._paint(i, hover=True))
+            w.bind("<Leave>", lambda e, i=iid: self._paint(i, hover=False))
+        self._rows[iid] = (row, kids)
+        return row
+
     def _build_rows(self):
         for it in CP.ITEMS:
-            row = tk.Frame(self.list, bg=T.BG, highlightthickness=2, highlightbackground=T.BG, cursor="hand2", bd=0)
-            kids = [row]
-            ind = 18 * CP.depth(it.id)                    # an item listed under another is set in: Sensors > Lidars, IMUs > VN-100 (0.8.101)
-            ic = self._icon(it.icon)
-            if ic is not None:
-                lab = tk.Label(row, image=ic, bg=T.BG, bd=0)
-                lab.image = ic
-                lab.pack(side="left", padx=(8 + ind, 8), pady=5 if not ind else 3)
-                kids.append(lab)
-            txt = tk.Label(row, text=it.label, bg=T.BG, fg=T.TEXT, font=("TkDefaultFont", 11 if not ind else 10), anchor="w")
-            txt.pack(side="left", fill="x", expand=True, pady=5 if not ind else 3, padx=(0 if ic is not None else 10 + ind, 6))
-            kids.append(txt)
-            badge = tk.Label(row, text="", bg=T.BG, fg=T.WARN, font=("TkDefaultFont", 10, "bold"))     # the count of unsaved changes
-            badge.pack(side="right", padx=(0, 10))
-            kids.append(badge)
-            self._badges[it.id] = badge
-            for w in kids:
-                w.bind("<Button-1>", lambda e, it=it: (self.app.open_monitor() if it.id == "monitor" else self.app.goto(it.page)))   # Monitor: its own window (0.8.80)
-                w.bind("<Enter>", lambda e, i=it.id: self._paint(i, hover=True))
-                w.bind("<Leave>", lambda e, i=it.id: self._paint(i, hover=False))
-            self._rows[it.id] = (row, kids)
+            # an item listed under another is set in: Sensors > Lidars, IMUs > VN-100 (0.8.101)
+            self._make_row(it.id, it.label, it.icon, 18 * CP.depth(it.id), lambda it=it: self._clicked(it))
         self._sep = ttk.Separator(self.list)
         self._none = tk.Label(self.list, text="No matches.", bg=T.BG, fg=T.MUTED, font=("TkDefaultFont", 10), anchor="w")
+
+    # ---- folding (0.8.107)
+    # Beside the fixed items there are rows made from the configuration (0.8.107, 0.8.108), each with the row it is listed under:
+    #   motor:<n>          under Motors: the configuration's motors
+    #   mmotor:<n>         under Moves: the same motors, each folding
+    #   mv:<n>:<move id>   under a motor of Moves: the moves written for that motor's type (rotary / linear)
+    def _kids(self, iid):
+        """The ids listed directly under a row: fixed items first, then the rows made from the configuration."""
+        return CP.children(iid) + [r for r in self._dyn_order if self._dyn[r]["parent"] == iid]
+
+    def folds(self, iid):
+        """Whether a row has a list under it: Sensors and IMUs always, Motors and Moves when the configuration has motors, a motor
+        under Moves when there are moves for it."""
+        return bool(self._kids(iid))
+
+    def is_open(self, iid):
+        return iid in self._open
+
+    def toggle(self, iid, opened=None):
+        """Open or close a folding row's list (opened None: the other way)."""
+        if not self.folds(iid):
+            return
+        want = (iid not in self._open) if opened is None else bool(opened)
+        (self._open.add if want else self._open.discard)(iid)
+        self.apply_filter()
+
+    def _clicked(self, it):
+        if it.id == "monitor":
+            self.app.open_monitor()                                               # Monitor: its own window (0.8.80)
+        else:
+            self.app.goto(it.page)
+        if it.id in ("motors", "moves"):
+            self.sync_motors(redraw=False)                                        # after the page is up: it may have just read the motors and moves
+        if self.folds(it.id):
+            self.toggle(it.id)
+            self.select_page(getattr(self.app, "step", it.page))
+
+    def _parent(self, iid):
+        return self._dyn[iid]["parent"] if iid in self._dyn else (CP.BY_ID[iid].parent if iid in CP.BY_ID else "")
+
+    def _hidden(self, iid):
+        """A row under a closed one is not listed (a search lists what it finds all the same)."""
+        p = self._parent(iid); n = 0
+        while p and n < 8:
+            if p not in self._open:
+                return True
+            p = self._parent(p); n += 1
+        return False
+
+    # ---- the rows made from the configuration: the motors under Motors (0.8.107), the motors and their moves under Moves (0.8.108)
+    def sync_motors(self, redraw=True):
+        """The configuration's motors as rows under Motors and under Moves, and under each motor of Moves the moves for its type.
+        Rebuilt when the motors or the moves changed; cheap to call otherwise."""
+        cfg = getattr(self.app, "syscfg", None)
+        motors = list(getattr(cfg, "motors", []) or [])
+        try:
+            moves = list((getattr(self.app, "moves", None) or {}).values())
+        except Exception:
+            moves = []
+        sig = (tuple((getattr(mc, "id", "") or "", mc.label(), getattr(mc, "type", "")) for mc in motors),
+               tuple((m.move_id, m.name, m.kind, m.motor_type) for m in moves))
+        if sig == self._motor_sig:
+            return
+        try:
+            self._rebuild_dyn(motors, moves)
+            self._motor_sig = sig                          # only once the rows stand: a failed build is tried again
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self._motor_sig = None
+            try:
+                self.app.log("sidebar: the motors' rows were not built: %s" % e)
+            except Exception:
+                pass
+            return
+        if redraw:
+            self.apply_filter()
+            self.select_page(getattr(self.app, "step", None))
+
+    def _rebuild_dyn(self, motors, moves):
+        for rid in self._dyn_order:
+            row = self._rows.pop(rid, (None, []))[0]
+            self._badges.pop(rid, None); self._marks.pop(rid, None)
+            if row is not None:
+                row.destroy()
+        self._dyn = {}; self._dyn_order = []
+        def add(rid, parent, label, icon, ind, click, **more):
+            self._make_row(rid, label, icon, ind, click)
+            self._dyn[rid] = dict(parent=parent, label=label, **more); self._dyn_order.append(rid)
+        for n, mc in enumerate(motors):
+            add("motor:%d" % n, "motors", mc.label(), "motors", 18, lambda n=n: self._motor_clicked(n), motor=n)
+        for n, mc in enumerate(motors):
+            add("mmotor:%d" % n, "moves", mc.label(), "motors", 18, lambda n=n: self._move_motor_clicked(n), motor=n)
+            for m in moves:
+                if m.motor_type == getattr(mc, "type", m.motor_type):
+                    add("mv:%d:%s" % (n, m.move_id), "mmotor:%d" % n, "%s  %s" % (m.move_id, m.name), "move", 36,
+                        lambda n=n, mid=m.move_id: self._move_clicked(n, mid), motor=n, move=m.move_id)
+        self._open = {r for r in self._open if r in CP.BY_ID or r in self._dyn}
+        self._open = {r for r in self._open if self.folds(r)}
+
+    @property
+    def _motor_rows(self):
+        """[(row id, label, n)] of the motors under Motors."""
+        return [(r, self._dyn[r]["label"], self._dyn[r]["motor"]) for r in self._dyn_order if self._dyn[r]["parent"] == "motors"]
+
+    def _goto(self, page):
+        """Open a page; False when the application refused (a test's result waits to be acknowledged): nothing is selected then."""
+        self.app.goto(page)
+        return getattr(self.app, "step", page) == page
+
+    def _activate(self, n):
+        """Motor n of the configuration becomes the active one, when it is selected and running."""
+        app = self.app
+        try:
+            mc = app.syscfg.motors[n]
+            mo = next((m for m in app.motors if m.get("cfg") is mc), None)
+            if mo is not None:
+                app._motor_chosen = True
+                app._activate_motor(mo)
+            return mo
+        except Exception as e:
+            app.log("sidebar: motor not selected: %s" % e)
+            return None
+
+    def _motor_clicked(self, n):
+        """A motor under Motors: the Motors page, with this motor the active one when it is selected and running (the page lists
+        every motor and takes its own selection as before)."""
+        if not self._goto(CP.PAGE["enable"]):
+            return
+        self._activate(n)
+        self.select_page(CP.PAGE["enable"])
+
+    def _move_motor_clicked(self, n):
+        """A motor under Moves: its moves are listed or folded away, and the Moves page opens with this motor the active one."""
+        self.toggle("mmotor:%d" % n)
+        if not self._goto(CP.PAGE["move"]):
+            return
+        self._activate(n)
+        self.select_page(CP.PAGE["move"])
+
+    def _move_clicked(self, n, move_id):
+        """A move under a motor of Moves: the Moves page, this motor the active one and this move the one picked there - as if it
+        had been chosen in the page's own list, which is as it was."""
+        app = self.app
+        if not self._goto(CP.PAGE["move"]):
+            return
+        self._activate(n)
+        try:
+            app.pick_move(move_id)
+        except Exception as e:
+            app.log("sidebar: move %s not picked: %s" % (move_id, e))
+        self.select_page(CP.PAGE["move"])
+
+    def _active_motor_n(self):
+        app = self.app
+        try:
+            mo = next((m for m in app.motors if m["master"] is app.master_ and m["node"] == getattr(app, "active_node", m["node"])), None)
+            return app.syscfg.motors.index(mo["cfg"]) if mo is not None and mo.get("cfg") is not None else -1
+        except Exception:
+            return -1
+
+    def _active_motor_row(self):
+        rid = "motor:%d" % self._active_motor_n()
+        return rid if rid in self._rows else None
+
+    def _active_move_row(self):
+        """Under an open Moves: the active motor's row, or under it, when open, the row of the move picked on the page."""
+        n = self._active_motor_n()
+        rid = "mmotor:%d" % n
+        if rid not in self._rows:
+            return None
+        if rid in self._open:
+            try:
+                mid = self.app.picked_move_id()
+            except Exception:
+                mid = ""
+            mv = "mv:%d:%s" % (n, mid)
+            if mid and mv in self._rows:
+                return mv
+        return rid
 
     def set_badge(self, iid, text):
         """A short text at the right of an item's row (the count of unsaved parameters on Parameters); empty clears it."""
@@ -148,31 +360,60 @@ class ConfigSidebar(tk.Frame):
             b.configure(text=text)
 
     def _paint(self, iid, hover=False):
+        if iid not in self._rows:
+            return
         row, kids = self._rows[iid]
-        active = iid == self._active
+        active = iid == self._shown_active
         bg = T.ROW_ACTIVE if active else (T.PANEL2 if hover else T.BG)
         row.configure(bg=bg, highlightbackground=T.ACCENT if active else (T.EDGE if hover else T.BG))
         for w in kids[1:]:
             w.configure(bg=bg)
 
     def apply_filter(self):
-        """Show the items that match the search box (all of them when it is empty), the divider between the two groups."""
-        matches = {i.id for i in CP.search(self.query(), self.dev)}
+        """Show the items that match the search box (all of them when it is empty), the divider between the two groups. With the box
+        empty a row under a closed one is left out (0.8.107); a search lists what it finds, with the rows above it."""
+        q = self.query()
+        matches = {i.id for i in CP.search(q, self.dev)}
         shown = {i.id for i in CP.visible(self.dev)}
         for iid in list(matches):                         # an item found under another brings the ones above it, so the list still reads as a tree
             matches |= {a for a in CP.ancestors(iid) if a in shown}
+        dyn = set()
+        for rid in self._dyn_order:                       # the configuration's rows: listed under an open row, or found by the search
+            top = rid; n = 0
+            while top in self._dyn and n < 8:
+                top = self._dyn[top]["parent"]; n += 1
+            if top not in shown:
+                continue
+            if (not q and not self._hidden(rid)) or (q and q.lower() in self._dyn[rid]["label"].lower()):
+                dyn.add(rid)
+                if q:
+                    p = self._dyn[rid]["parent"]
+                    while p in self._dyn:
+                        dyn.add(p); p = self._dyn[p]["parent"]
+                    matches.add(p)
         for w in self.list.winfo_children():
             w.pack_forget()
+        def mark(iid):
+            m = self._marks.get(iid)
+            if m is not None:
+                m.configure(text=("\u25be" if (iid in self._open or q) else "\u25b8") if self.folds(iid) else "")
+        def pack_dyn(parent):
+            for rid in self._dyn_order:
+                if self._dyn[rid]["parent"] == parent and rid in dyn:
+                    self._rows[rid][0].pack(fill="x", pady=1); mark(rid); self._paint(rid)
+                    pack_dyn(rid)
         shown_above = shown_below = False
         for it in CP.ITEMS:
-            if it.id not in matches:
+            if it.id not in matches or (not q and self._hidden(it.id)):
                 continue
             if it.below and shown_above and not shown_below:
                 self._sep.pack(fill="x", pady=6)
             self._rows[it.id][0].pack(fill="x", pady=1)
+            mark(it.id)
             shown_above = shown_above or not it.below
             shown_below = shown_below or it.below
             self._paint(it.id)
+            pack_dyn(it.id)
         if not matches:
             self._none.pack(fill="x", padx=8, pady=8)
 
@@ -183,11 +424,28 @@ class ConfigSidebar(tk.Frame):
         self.apply_filter()
 
     def select_page(self, page):
+        self.sync_motors(redraw=False)
         it = CP.leaf_for_page(page)                       # the deepest item that opens the page: VN-100 for the Sensors page
-        old, self._active = self._active, (it.id if it else None)
-        for iid in (old, self._active):
+        self._active = it.id if it else None
+        show = self._active
+        if show == "motors" and "motors" in self._open:   # the active motor's row under an open Motors (0.8.107)
+            show = self._active_motor_row() or show
+        elif show == "moves" and "moves" in self._open:   # the active motor, or the move picked, under an open Moves (0.8.108)
+            show = self._active_move_row() or show
+        while show is not None and show not in self._dyn and self._hidden(show):
+            show = CP.BY_ID[show].parent or None           # under a closed item: that item is marked
+        old, self._shown_active = self._shown_active, show
+        self.apply_filter() if self._motor_sig_drawn() else None
+        for iid in (old, show):
             if iid in self._rows:
                 self._paint(iid)
+
+    def _motor_sig_drawn(self):
+        """True once when the motor rows were rebuilt and the list has to be laid out again."""
+        if getattr(self, "_drawn_sig", None) != self._motor_sig:
+            self._drawn_sig = self._motor_sig
+            return True
+        return False
 
 
 # ---------------------------------------------------------------------------------------------- the line under the banner

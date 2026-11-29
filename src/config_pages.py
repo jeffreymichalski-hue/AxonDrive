@@ -103,6 +103,11 @@ def ancestors(item_id: str) -> List[str]:
     return out
 
 
+def children(item_id: str) -> List[str]:
+    """The ids of the items listed directly under an item (0.8.107: such an item folds - closed until it is clicked)."""
+    return [i.id for i in ITEMS if i.parent == item_id]
+
+
 def leaf_for_page(page: int) -> Optional[Item]:
     """The item the sidebar marks for a page: the deepest one that opens it (page 17 is Sensors, IMUs and VN-100: VN-100 is marked)."""
     it = item_for_page(page)

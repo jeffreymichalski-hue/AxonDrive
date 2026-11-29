@@ -288,14 +288,10 @@ class SensorsPage(ttk.Frame):
             cb.bind("<<ComboboxSelected>>", lambda e: self._mount_chosen())
         ttk.Button(mnt, text="Save orientation", style="Green.TButton", command=self._save_orientation).pack(side="left", padx=(4, 0))   # beside Yaw (0.8.90)
         self.lbl_mount = tk.Label(ori, text="No rotation", bg=T.PANEL2, fg=T.TEXT, font=("TkDefaultFont", 10, "bold")); self.lbl_mount.pack(anchor="w", pady=(2, 0))
-        self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
-        tk.Label(ori, text=("How the lidar (its IMU: X forward, Y right, Z down - the lidar's own axes turned half a turn about X) is mounted on the robot. The Mid-360 "
-                            "keeps no IMU settings: Write to IMU, the calibrations and Set zero are kept by AxonDrive for this lidar, by its serial number. "
-                            "Its heading is relative (gyro only).") if self.family == "livox" else
-                           ("How the robot IMU is mounted on the robot: the block in the view turns with it (TOP and BOTTOM named). Save orientation puts it in the "
-                            "system configuration's robot model, which the Monitor's arm mode takes out; Write to IMU stores it in the sensor instead - one or the other, not both."),
-                 bg=T.PANEL2, fg=T.MUTED, justify="left", wraplength=300, font=("TkDefaultFont", 8)).pack(anchor="w")
-        self.lbl_model_mount = tk.Label(ori, text="in the robot model: level", bg=T.PANEL2, fg=T.MUTED, wraplength=300, justify="left", font=("TkDefaultFont", 8)); self.lbl_model_mount.pack(anchor="w")
+        self.lbl_mount_stored = tk.Label(ori, text="stored in the IMU: not read yet", bg=T.PANEL2, fg=T.MUTED, wraplength=335, justify="left", font=("TkDefaultFont", 8)); self.lbl_mount_stored.pack(anchor="w")
+        # 0.8.106: two lines under the orientation's name, no more - what the IMU stores and what the robot model holds. What the
+        # orientation means and where Save orientation / Write to IMU put it is in the help (Configure > Sensors).
+        self.lbl_model_mount = tk.Label(ori, text="robot model: level", bg=T.PANEL2, fg=T.MUTED, wraplength=335, justify="left", font=("TkDefaultFont", 8)); self.lbl_model_mount.pack(anchor="w")
         self._model_mount_key = None
         mb = tk.Frame(ori, bg=T.PANEL2); mb.pack(fill="x", pady=(4, 0))
         ttk.Button(mb, text="Write to IMU", command=lambda: self._run(self._do_mount, "Write to IMU")).pack(side="left")
@@ -504,8 +500,10 @@ class SensorsPage(ttk.Frame):
             from .kinematics import model_for
             rpy = [float(v) for v in model_for(self.app, self._mount_who())["imu"].get("mount_rpy_deg", [0, 0, 0])]
             key = (tuple(round(v, 2) for v in rpy), getattr(getattr(self.app, "syscfg", None), "path", ""))
-            txt = "level" if not any(abs(v) > 1e-9 for v in rpy) else "roll %g, pitch %g, yaw %g deg" % tuple(rpy)
-            self.lbl_model_mount.configure(text="in the robot model (%s): %s" % (os.path.basename(key[1]) if key[1] else "no configuration loaded", txt))
+            txt = "level" if not any(abs(v) > 1e-9 for v in rpy) else "roll %g, pitch %g, yaw %g" % tuple(rpy)
+            name = os.path.basename(key[1]) if key[1] else ""
+            name = (" (%s)" % (name if len(name) <= 18 else name[:17] + "\u2026")) if name else ""
+            self.lbl_model_mount.configure(text="robot model%s: %s" % (name, txt))
             if key != self._model_mount_key:
                 self._model_mount_key = key
                 snapped = [int(round(v / 45.0)) * 45 % 360 for v in rpy]
@@ -539,12 +537,12 @@ class SensorsPage(ttk.Frame):
         if d < 0.02:
             text = "stored in the IMU: %s" % S.mount_label(r, p, y)
         elif d < 0.3:
-            text = "stored in the IMU: near %s (fitted by the accelerometer calibration, %.1f° off)" % (S.mount_label(r, p, y), math.degrees(d / math.sqrt(2)))
+            text = "stored in the IMU: ~%s (%.1f° off)" % (S.mount_label(r, p, y), math.degrees(d / math.sqrt(2)))   # fitted by the accelerometer calibration
         else:
-            text = "stored in the IMU: a rotation that is not one of the 45° ones"
+            text = "stored in the IMU: not a 45° rotation"
         kept = self._remembered_mount()
         if kept is not None:                                                   # the orientation chosen for this IMU, remembered: not guessed from the frame
-            r, p, y = kept; text += "; orientation %s remembered" % S.mount_label(r, p, y)
+            r, p, y = kept; text += "; remembered"                               # the drop-downs and the name above show it
         self.v_roll.set(str(r)); self.v_pitch.set(str(p)); self.v_yaw.set(str(y)); self._compile_mount()
         self.lbl_mount_stored.configure(text=text); self._stored = (r, p, y); self._stored_m = [row[:] for row in m]
         if self._mount_who():                                                  # the lidar stores no orientation: its drop-downs show the robot model's Livox

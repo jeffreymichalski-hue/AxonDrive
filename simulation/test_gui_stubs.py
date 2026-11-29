@@ -228,6 +228,10 @@ class Misc:
     def lift(widget, above=None):
         STACK.append(widget)
 
+    @staticmethod
+    def lower(widget, below=None):
+        STACK.append(("lower", widget, below))
+
 
 class Font(W):
     def actual(self, key=None): return "Sans"
@@ -392,7 +396,12 @@ def test_overlay_pages_windows_and_stacking():
     assert ov._base is not None and ov._base.size == (1400, 1000)
     STACK.clear(); ov.show_window("configure")
     assert ov.window_open and ov.page == "configure" and not ov.menu_open and app.titles[-1] == "Configure"     # the banner names the window
-    assert STACK.index(ov.backdrop) < len(STACK) - 1 and STACK[STACK.index(ov.backdrop) + 1] is ov.window        # the window is lifted above the backdrop
+    # 0.8.109, no blink: the window is not raised at once but when Tk has laid it out (after_idle), then once, with nothing put over it
+    assert ov.window not in STACK and ov.backdrop not in STACK and ov._to_raise == [ov.window] and app.called("after_idle")
+    ov._raise_now()
+    assert STACK.count(ov.window) == 1 and ov._to_raise == [] and not any(isinstance(x, tuple) for x in STACK)
+    n0 = len(STACK); ov._stack(); ov._redraw(); ov._raise_now()
+    assert ov.window not in STACK[n0:] and ov.backdrop not in STACK[n0:]                                             # a redraw restacks nothing that is already right
     last = [c[0] for c in ov.status_lbl.calls if c[0] in ("place", "place_forget")][-1]
     assert last == "place" and STACK[-1] is ov.status_lbl            # the status panel stays, above the window: E-STOP and cycle counts in view
     assert ov._bounds() == (0, LS.L.BAR_H, 1400, 1000)                # a window can be moved and resized anywhere in the frame
@@ -415,10 +424,10 @@ def test_overlay_pages_windows_and_stacking():
     ov.estop_clicks = 0
     ov.mode_changed("user"); assert ov.page == "test" and app.titles[-1] == "Test"
     ov.mode_changed("developer"); assert ov.page == "configure" and app.titles[-1] == "Configure"
-    ov.go_home()
+    STACK.clear(); ov.go_home()
     assert ov.page == "home" and ov.menu_open and not ov.window_open
-    STACK.clear(); ov._stack()
-    assert STACK[STACK.index(ov.window) + 1] is ov.backdrop           # hidden again: the backdrop covers the window
+    assert ("lower", ov.window, ov.backdrop) in STACK and ov.window not in STACK and ov.backdrop not in STACK     # hidden again: put under the backdrop
+    assert ov.menu_lbl in STACK                                       # and the menu over what is left
     for key in ("work",):                                             # the Coming soon page
         ov._select(key)
         assert ov.page == key and not ov.window_open and not ov.help_open and not ov.menu_open
@@ -437,7 +446,7 @@ def test_overlay_pages_windows_and_stacking():
     assert not ov.window_open and ov.menu_open and ov.minimized == ["main"] and ov.page == "home" and ov._min_page == "test"
     lbl = ov._min_labels["main"]; assert lbl.calls[-1][0] in ("place",) or any(c[0] == "place" for c in lbl.calls)
     assert lbl.opts["text"].strip() == "Test"
-    STACK.clear(); ov._stack(); assert STACK[STACK.index(ov.window) + 1] is ov.backdrop        # hidden behind the backdrop while minimized
+    assert ("lower", ov.window, ov.backdrop) in STACK                                           # hidden behind the backdrop while minimized
     ov.restore("main")
     assert ov.window_open and ov.page == "test" and ov.minimized == [] and lbl.calls[-1][0] == "place_forget"
     ov.show_help(); ov.minimize("help"); assert not ov.help_open and ov.minimized == ["help"] and ov.menu_open        # Help took the frame; minimized, the menu is back
@@ -453,8 +462,8 @@ def test_overlay_help_window():
     ov._select("help")
     assert app.help_opened == [None] and ov.help_open and ov.page == "help" and not ov.menu_open and not ov.window_open
     assert isinstance(ov.help_frame, GH.HelpFrame) and ov.help_window.mode == "default"
-    STACK.clear(); ov._stack()
-    assert STACK[STACK.index(ov.backdrop) + 1] is ov.help_window
+    assert ("lower", ov.help_window, ov.backdrop) in STACK and ov._to_raise == [ov.help_window]                   # just built: laid out behind the backdrop first
+    STACK.clear(); ov._raise_now(); assert STACK[0] is ov.help_window and STACK[-1] is ov.status_lbl
     topic = ov.help_frame.idx.find("parameter manager")
     ov.show_window("configure")                                       # opening the application closes the help window
     assert not ov.help_open and ov.window_open
@@ -474,8 +483,10 @@ def test_overlay_settings_window():
     ov._select("settings")
     assert app.settings_opened == 1 and ov.settings_open and ov.page == "settings" and not ov.menu_open and not ov.window_open and not ov.help_open
     assert isinstance(ov.settings_frame, GS.SettingsFrame)
-    STACK.clear(); ov._stack()
-    assert STACK[STACK.index(ov.backdrop) + 1] is ov.settings_window
+    ov._stack(); ov._raise_now()
+    assert STACK.count(ov.settings_window) == 1 and ("lower", ov.settings_window, ov.backdrop) in STACK          # built behind the backdrop, then raised once
+    STACK.clear(); ov.go_home(); ov._stack(); ov.show_settings(); ov._stack(); ov.go_home(); ov._stack(); ov._raise_now()
+    assert ov.settings_window not in STACK                                                                       # opened and closed before it was raised: it never shows
     ov.show_window("configure"); assert not ov.settings_open and ov.window_open            # opening the application closes Settings
     ov.show_settings(); assert ov.settings_open and not ov.window_open
     ov.show_help(); assert not ov.settings_open and ov.help_open                           # and so does Help
@@ -824,8 +835,9 @@ def _rows_showing(sidebar):
 def test_sidebar_search_selection_and_clicks():
     app = App()
     sb = GC.ConfigSidebar(W(), app)
-    assert [i for i in sb._rows] == [i.id for i in CP.ITEMS] and sb.query() == "" and sb.var.get() == GC.PLACEHOLDER      # the placeholder is not a search
-    assert _rows_showing(sb) == [i.id for i in CP.ITEMS] and sb._sep.called("pack")                                     # all of them, with the divider
+    TOP = [i.id for i in CP.ITEMS if not i.parent]                    # 0.8.107: Sensors, IMUs and Motors are closed until clicked
+    assert [i for i in sb._rows if i in CP.BY_ID] == [i.id for i in CP.ITEMS] and sb.query() == "" and sb.var.get() == GC.PLACEHOLDER      # the placeholder is not a search
+    assert _rows_showing(sb) == TOP and sb._sep.called("pack")                                                          # the top items, with the divider
     sb._hide_placeholder(); assert sb.var.get() == "" and not sb._placeholder_on
     sb.var.set("deadman")
     assert _rows_showing(sb) == ["failsafes"] and sb.query() == "deadman"
@@ -833,7 +845,7 @@ def test_sidebar_search_selection_and_clicks():
     sb.var.set("battery")
     assert _rows_showing(sb) == ["battery"]
     sb.clear_search()
-    assert sb.query() == "" and sb.var.get() == GC.PLACEHOLDER and _rows_showing(sb) == [i.id for i in CP.ITEMS]
+    assert sb.query() == "" and sb.var.get() == GC.PLACEHOLDER and _rows_showing(sb) == TOP
     sb.set_mode(False)
     assert _rows_showing(sb) == ["test", "monitor"] and sb.dev is False
     sb.set_mode(True)
@@ -851,6 +863,95 @@ def test_sidebar_search_selection_and_clicks():
     bkids[0].binds["<Enter>"](None); assert brow.opts["bg"] == GC.T.PANEL2
     bkids[0].binds["<Leave>"](None); assert brow.opts["bg"] == GC.T.BG
     kids[0].binds["<Enter>"](None); assert row.opts["bg"] == GC.T.ROW_ACTIVE      # the active one stays highlighted under the mouse
+
+
+def test_the_sidebar_folds_sensors_imus_and_motors():
+    """0.8.107: Sensors, IMUs and Motors are closed when the window opens. A click opens the item's page and its list (a second click
+    closes it); IMUs opens inside Sensors. Motors lists the configuration's motors: a click on one opens the Motors page with that
+    motor the active one. A search finds what is under a closed item."""
+    app = App(); app.step = 0
+    og = app.goto; app.goto = lambda page: (og(page), setattr(app, "step", page))[0]                # the application shows the page
+    activated = []; app._activate_motor = lambda mo: activated.append(mo)
+    sb = GC.ConfigSidebar(W(), app)
+    TOP = [i.id for i in CP.ITEMS if not i.parent]
+    assert CP.children("sensors") == ["lidars", "imus"] and CP.children("imus") == ["imu_vn100", "imu_livox"] and CP.children("battery") == []
+    assert _rows_showing(sb) == TOP and not sb.is_open("sensors") and sb.folds("sensors") and sb.folds("imus") and sb.folds("motors") and not sb.folds("battery")
+    assert sb._marks["sensors"].opts["text"] == "\u25b8" and sb._marks["motors"].opts["text"] == "\u25b8" and sb._marks["battery"].opts["text"] == ""
+    click = lambda iid: sb._rows[iid][0].binds["<Button-1>"](None)
+    # Sensors: its page, and Lidars and IMUs under it; IMUs still closed
+    click("sensors")
+    assert app.gotos[-1] == CP.PAGE["sensors"] and sb.is_open("sensors") and sb._marks["sensors"].opts["text"] == "\u25be"
+    at = TOP.index("sensors")
+    assert _rows_showing(sb) == TOP[:at + 1] + ["lidars", "imus"] + TOP[at + 1:] and sb._marks["imus"].opts["text"] == "\u25b8"
+    click("imus")
+    assert _rows_showing(sb) == TOP[:at + 1] + ["lidars", "imus", "imu_vn100", "imu_livox"] + TOP[at + 1:]
+    click("imu_livox"); assert app.gotos[-1] == CP.PAGE["imu_livox"] and sb.is_open("imus")       # an item without a list under it only opens its page
+    sb.select_page(CP.PAGE["imu_livox"]); assert sb._active == "imu_livox" and sb._shown_active == "imu_livox" and sb._rows["imu_livox"][0].opts["bg"] == GC.T.ROW_ACTIVE
+    click("imus")                                                                                   # closed again: the page's mark moves up to IMUs
+    sb.select_page(CP.PAGE["imu_livox"])
+    assert "imu_livox" not in _rows_showing(sb) and sb._active == "imu_livox" and sb._shown_active == "imus" and sb._rows["imus"][0].opts["bg"] == GC.T.ROW_ACTIVE
+    click("sensors"); sb.select_page(CP.PAGE["imu_livox"])
+    assert _rows_showing(sb) == TOP and sb._shown_active == "sensors"                               # Sensors closed: its whole list goes, IMUs' too
+    click("sensors"); assert "imus" in _rows_showing(sb) and "imu_vn100" not in _rows_showing(sb)   # opened again: IMUs as it was left, closed
+    click("sensors")
+    # Motors: the configuration's motors
+    labels = [mc.label() for mc in app.syscfg.motors]; assert len(labels) == 2
+    click("motors")
+    assert app.gotos[-1] == CP.PAGE["enable"] and _rows_showing(sb) == TOP + ["motor:0", "motor:1"]            # (packed right under Motors; listed here in the order they were made)
+    packs = [c for c in sb._rows["motor:0"][0].calls if c[0] == "pack"]; assert packs
+    assert [sb._rows[r][1][-3].opts["text"] for r in ("motor:0", "motor:1")] == labels
+    app.motors = [{"cfg": app.syscfg.motors[1], "master": object(), "node": 2}]                     # the second motor is selected and running
+    app.master_ = app.motors[0]["master"]; app.active_node = 2
+    click("motor:1")
+    assert app.gotos[-1] == CP.PAGE["enable"] and activated == [app.motors[0]] and app._motor_chosen and sb._shown_active == "motor:1"
+    click("motor:0")                                                                                # found, not selected: the page opens, nothing is activated
+    assert app.gotos[-1] == CP.PAGE["enable"] and len(activated) == 1
+    click("motors"); sb.select_page(CP.PAGE["enable"])
+    assert _rows_showing(sb) == TOP and sb._shown_active == "motors"
+    # a search looks inside closed items; a motor is found by its name
+    sb._hide_placeholder(); sb.var.set("vn-100")
+    assert _rows_showing(sb) == ["sensors", "imus", "imu_vn100"]
+    sb.var.set(labels[1][:6].lower()); assert "motor:1" in _rows_showing(sb) and "motors" in _rows_showing(sb)
+    sb.clear_search(); assert _rows_showing(sb) == TOP
+    # 0.8.108, Moves: the motors under it, and under each motor the moves for its type; a click on a move opens the Moves page with
+    # that motor active and that move picked
+    from src.motion import Move
+    app.moves = {"mL_A": Move("mL_A", "ramp out", kind="ramp", motor_type="linear"), "mR_A": Move("mR_A", "sine 10", kind="sine", motor_type="rotary"),
+                 "mR_B": Move("mR_B", "step 5", kind="step", motor_type="rotary")}
+    picked = []; app.pick_move = lambda mid: picked.append(mid) or True; app.picked_move_id = lambda: picked[-1] if picked else ""
+    sb.sync_motors()
+    assert [app.syscfg.motors[0].type, app.syscfg.motors[1].type] == ["linear", "rotary"]
+    assert sb._kids("moves") == ["mmotor:0", "mmotor:1"] and sb._kids("mmotor:0") == ["mv:0:mL_A"] and sb._kids("mmotor:1") == ["mv:1:mR_A", "mv:1:mR_B"]
+    assert sb.folds("moves") and _rows_showing(sb) == TOP and sb._marks["moves"].opts["text"] == "\u25b8"         # closed until clicked
+    activated.clear()
+    click("moves")
+    assert app.gotos[-1] == CP.PAGE["move"] and _rows_showing(sb) == TOP + ["mmotor:0", "mmotor:1"] and sb._marks["mmotor:1"].opts["text"] == "\u25b8"
+    click("mmotor:1")                                                                               # the rotary motor: its two moves, the motor active
+    assert _rows_showing(sb) == TOP + ["mmotor:0", "mmotor:1", "mv:1:mR_A", "mv:1:mR_B"] and activated == [app.motors[0]] and app.gotos[-1] == CP.PAGE["move"]
+    assert sb._rows["mv:1:mR_B"][1][-3].opts["text"] == "mR_B  step 5" and sb._shown_active == "mmotor:1" and not picked
+    click("mv:1:mR_B")
+    assert picked == ["mR_B"] and app.gotos[-1] == CP.PAGE["move"] and len(activated) == 2 and sb._shown_active == "mv:1:mR_B"
+    assert sb._rows["mv:1:mR_B"][0].opts["bg"] == GC.T.ROW_ACTIVE
+    picked.append("mR_A"); sb.select_page(CP.PAGE["move"]); assert sb._shown_active == "mv:1:mR_A"      # the page's own list picked another: the mark follows
+    click("mmotor:1"); assert "mv:1:mR_A" not in _rows_showing(sb) and sb._shown_active == "mmotor:1"   # folded: the motor carries the mark
+    click("mmotor:0"); click("mv:0:mL_A")                                                           # a motor that is not selected: the page and the move, nothing activated
+    assert picked[-1] == "mL_A" and len(activated) == 3
+    click("moves"); sb.select_page(CP.PAGE["move"]); assert _rows_showing(sb) == TOP and sb._shown_active == "moves"
+    app.goto = lambda page: og(page)                                                                # a test's result waits: the application refuses the page
+    app.step = CP.PAGE["test"]
+    n_act, n_pick = len(activated), len(picked)
+    click("moves"); click("mmotor:1"); click("mv:1:mR_A")
+    assert len(activated) == n_act and len(picked) == n_pick                                        # nothing is activated or picked behind the result
+    click("mmotor:1"); click("moves")
+    app.goto = lambda page: (og(page), setattr(app, "step", page))[0]
+    sb._hide_placeholder(); sb.var.set("sine 10")                                                   # a search finds a move under closed rows
+    assert _rows_showing(sb) == ["moves", "mmotor:1", "mv:1:mR_A"]
+    sb.clear_search()
+    del app.moves["mR_A"]; sb.sync_motors(); assert "mv:1:mR_A" not in sb._rows and "mv:1:mR_B" in sb._rows   # a move deleted: its row goes
+    # the configuration's motors changed: the rows follow
+    app.syscfg.motors.pop(); sb.sync_motors()
+    assert "motor:1" not in sb._rows and "motor:0" in sb._rows
+    app.syscfg.motors.clear(); sb.sync_motors(); assert not sb.folds("motors") and sb._marks["motors"].opts["text"] == ""
 
 
 def test_page_header_subtitle_and_motor_tabs():
@@ -2690,6 +2791,79 @@ def test_the_lidar_connect_step_puts_the_simulated_lidars_imu_on_the_robot_and_o
                 pass
             m.stop() if hasattr(m, "stop") else None
             app.closing = True
+    finally:
+        M.settings_path = old
+
+
+def test_a_series_of_runs_on_one_dut_and_next_dut_goes_to_run():
+    """0.8.105: the DUT serial number dialog asks Run # (1 unless changed): the test is run that many times in a row on the DUT with
+    nobody at the screen - no result screen between runs, the next run started a few seconds after the last ended. The series ends
+    after its last run, at Stop, at an E-stop, and (unless told to run on) at the first run that does not pass. Test Next DUT goes
+    straight on to Run."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        app = G.AxonGui(simulate=True, launcher=True, board_imu=False)
+        from src.testplan import Test, Step
+        t = Test(test_id="t_ser", name="series", steps=[Step("wait", 1, params={"seconds": 0.1})])
+        started = []
+        eng = types.SimpleNamespace(running=False, outcome="", duration_s=12.5, test=t, stop=lambda: None)
+        app.engine = eng
+        def fake_start(test, serial):
+            started.append((test.test_id, serial)); eng.running = True; eng.outcome = "running"
+        app._start_test = fake_start
+        shown = []; app._show_result_screen = lambda: shown.append(dict(app._series) if app._series else None)
+        def end(outcome):
+            eng.running = False; eng.outcome = outcome
+            more = app._series_after_run()
+            if not more:
+                app._show_result_screen(); app._series = None
+            return more
+        # one run: no series, the result screen as always
+        app._start_series(t, "SN1"); assert app._series is None and started == [("t_ser", "SN1")] and app._series_text() == ""
+        assert end("PASS") is False and shown == [None]
+        # three runs: the result screen only after the third
+        started.clear(); shown.clear()
+        app._start_series(t, "SN2", 3, True)
+        assert app._series["total"] == 3 and len(started) == 1 and app._series_text().startswith("run 1 of 3")
+        assert end("PASS") is True and shown == [] and app._series["after"] == "after#" and ("after", 3000) in app.calls
+        app._series_next(); assert len(started) == 2 and eng.running and app._series["after"] is None
+        app._series_next(); assert len(started) == 2                                        # a second call while it runs starts nothing
+        assert end("PASS") is True; app._series_next(); assert len(started) == 3
+        assert end("PASS") is False and len(shown) == 1 and shown[0]["done"] == 3 and shown[0]["pass"] == 3 and shown[0]["over"] == "all runs done" and app._series is None
+        assert any("series over (all runs done): 3 of 3 runs, 3 PASS, 0 not passed" in l for l in _log_lines(app))
+        # a run that does not pass ends the series ...
+        started.clear(); shown.clear(); app._start_series(t, "SN3", 5, True)
+        assert end("PASS") is True; app._series_next()
+        assert end("FAIL") is False and shown[0]["done"] == 2 and shown[0]["failed_runs"] == [2] and shown[0]["over"] == "run 2 did not pass" and len(started) == 2
+        # ... unless the series is told to run on; Stop (ABORTED) always ends it
+        started.clear(); shown.clear(); app._start_series(t, "SN4", 5, False)
+        assert end("FAIL") is True; app._series_next(); assert end("PASS") is True; app._series_next()
+        assert end("ABORTED") is False and shown[0]["done"] == 3 and shown[0]["pass"] == 1 and shown[0]["fail"] == 2 and shown[0]["over"] == "stopped"
+        # an E-stop ends it whatever the setting: the run that fails for it is the last
+        started.clear(); shown.clear(); app._start_series(t, "SN5", 5, False)
+        app.estop(); assert app._series["estop"]
+        assert end("FAIL") is False and shown[0]["over"] == "E-stop" and len(started) == 1
+        # Stop between two runs: the pending run is not started, and Stop is live then
+        started.clear(); shown.clear(); app._start_series(t, "SN6", 5, True)
+        assert end("PASS") is True and app._series["after"] is not None
+        app._stop_test(); assert app._series is None and len(started) == 1
+        app._series_next(); assert len(started) == 1
+        # a run that cannot start ends the series
+        started.clear(); app._start_series(t, "SN7", 3, True); assert end("PASS") is True
+        app._start_test = lambda test, serial: None; app._series_next(); assert app._series is None
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui_test.py")).read()
+        dlg = src[src.index("    def _dut_dialog(self, t):"):src.index("    SERIES_MAX")]
+        assert 'text="Run #"' in dlg and 'tk.StringVar(value="1")' in dlg and "self._start_series(t, sn, runs, bool(v_stop.get()))" in dlg
+        assert "waiting = bool(" in src and "if not self._series_after_run():" in src
+        # Test Next DUT: on to Run
+        app._start_test = fake_start; app.calls.clear(); eng.running = False
+        ran = []; app._run_test = lambda: ran.append(1)
+        app._next_dut(); assert ("after", 100) in app.calls
+        nd = src[src.index("    def _next_dut(self):"):src.index("    def _hide_result_screen(self):")]
+        assert "self.after(100, self._run_test)" in nd
+        app.closing = True
     finally:
         M.settings_path = old
 

@@ -411,18 +411,65 @@ class LaunchOverlay:
     def _stack(self):
         """The windows that are shown sit above the backdrop; the ones that are not sit below it (still laid out, so their widgets
         keep working); the menu and the status panel are above everything, so the E-STOP and the cycle counts stay visible and clickable
-        whichever window is open."""
+        whichever window is open.
+        0.8.109: only what changed is restacked. Before, every redraw - a window opened, the mouse over the logo or the Connect button,
+        the connection state changing - raised each window, then the backdrop over them, then the shown windows again: the X server
+        painted a window, covered it and painted it once more, which is the blink seen when changing screens. Now a window that
+        stays shown is not touched, a window that goes away is put under the backdrop, and one that appears is raised once."""
+        wins = [w for w in (self.window, self.help_window, self.settings_window) if w is not None]
         shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else []) \
             + ([self.settings_window] if self.settings_open and self.settings_window is not None else [])
-        for w in (self.window, self.help_window, self.settings_window):
-            if w is not None:
-                tk.Misc.lift(w)                      # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
-        tk.Misc.lift(self.backdrop)
-        for w in shown:
-            tk.Misc.lift(w)
-        if self.menu_open:
-            tk.Misc.lift(self.menu_lbl)
-        tk.Misc.lift(self.status_lbl)                # also with a window open: the E-STOP and the cycle counts are always in view
+        key = (tuple(id(w) for w in wins), tuple(id(w) for w in shown), bool(self.menu_open))
+        prev = getattr(self, "_stack_key", None)
+        if key == prev:
+            return
+        self._stack_key = key
+        if prev is None:                             # the first time: the backdrop over everything, the panels over it
+            tk.Misc.lift(self.backdrop)
+            was_shown = ()
+        else:
+            was_shown = prev[1]
+        for w in wins:
+            new = prev is not None and id(w) not in prev[0]
+            if (w not in shown and (prev is None or id(w) in was_shown)) or new:
+                tk.Misc.lower(w, self.backdrop)      # under the backdrop: gone from view, or just built and not laid out yet
+        up = [w for w in shown if id(w) not in was_shown]
+        self._to_raise = [w for w in getattr(self, "_to_raise", []) if w in shown] + up
+        if up:
+            self._raise_when_settled()
+        if prev is None or (self.menu_open and not prev[2]):
+            if self.menu_open:
+                tk.Misc.lift(self.menu_lbl)
+            tk.Misc.lift(self.status_lbl)            # also with a window open: the E-STOP and the cycle counts are always in view
+
+    SETTLE_TURNS = 2
+
+    def _raise_when_settled(self):
+        """A window that is to appear is raised once Tk has laid it out, not at once (0.8.109). It is mapped behind the backdrop all the
+        time, so its page is packed, sized and - the first time - built out of sight; raised straight away it showed each of those
+        steps: the empty frame, the panes, then their contents. Two turns of Tk's idle work are enough for the nested geometry to settle;
+        the wait is a few milliseconds."""
+        self._raise_gen = getattr(self, "_raise_gen", 0) + 1
+        gen = self._raise_gen
+        def turn(n):
+            if gen != self._raise_gen:
+                return                               # something else was opened or closed meanwhile: its own raise is on the way
+            if n <= 0:
+                self._raise_now(); return
+            self.app.after_idle(lambda: self.app.after(1, lambda: turn(n - 1)))
+        turn(self.SETTLE_TURNS)
+
+    def _raise_now(self):
+        """Raise the windows that wait to appear (those still meant to be shown), then the menu and the status panel over them."""
+        shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else []) \
+            + ([self.settings_window] if self.settings_open and self.settings_window is not None else [])
+        todo, self._to_raise = [w for w in getattr(self, "_to_raise", []) if w in shown], []
+        for w in todo:
+            tk.Misc.lift(w)                          # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
+        if todo:
+            if self.menu_open:
+                tk.Misc.lift(self.menu_lbl)
+            tk.Misc.lift(self.status_lbl)
 
     # ---------------------------------------------------------------- drawing
     def _schedule(self):

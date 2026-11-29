@@ -1502,6 +1502,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         return nb
 
     def _fill_motor_strips(self):
+        try:
+            self.sidebar.sync_motors()                                  # the motors under the sidebar's Motors (0.8.107)
+        except Exception:
+            pass
         self._syncing_tabs = True
         try:
             for strip in getattr(self, "motor_strips", []):
@@ -1736,6 +1740,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.master_ = mo["master"]
         self.active_node = mo["node"]
         self.tree_layout = mo["layout"]
+        try:
+            self.sidebar.select_page(self.step)                        # the sidebar's motor row follows the active motor (0.8.107)
+        except Exception:
+            pass
         m = self.master_
         mc = mo.get("cfg")
         self.lbl_state.configure(text="%s: node %d on %s in OP, cyclic running (%s)   [%d motor(s) on %d bus(es)]" % (
@@ -3206,6 +3214,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.lbl_pval.configure(text="error: %s" % e); self.log("save_parameters failed: %s" % e)
 
     def estop(self):
+        try:
+            self._series_estop()                                        # an E-stop ends a series of runs, whatever its failed-run setting (0.8.105)
+        except Exception:
+            pass
         for mo in self.motors:
             try:
                 mo["master"].sweep_active = False; mo["master"].estop()
@@ -3573,10 +3585,10 @@ class AxonGui(TestPagesMixin, tk.Tk):
         self.app_mode = mode                      # not saved; the Mode button still toggles and saves
         self.btn_mode.configure(text="Mode: %s" % mode.capitalize())
         self._apply_mode()
+        if page is not None:
+            self.goto(page)                       # the page first, while the window is still behind the backdrop: it comes up finished (0.8.109)
         if self.launch is not None:
             self.launch.show_window("configure" if mode == "developer" else "test")
-        if page is not None:
-            self.goto(page)
 
     def status_snapshot(self):
         """What the launch screen's status panel shows: the same texts and colours as the top row."""

@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 1 - Running Tests (User Mode)
 
-*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.100, November 2026.*
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.106, November 2026.*
 
 ## 1. What AxonDrive is
 
@@ -47,9 +47,18 @@ The words are only the state; the solid button beside them is what you press. **
 2. If the test starts with a **system** step it will connect, load the bench configuration and select every motor by itself. If it does not, an engineer has to connect first (that is a developer-mode page); `tm01` has one.
 3. Press **Run**. The Progress table fills in: one row per step with STATUS (running, pass, fail, skipped, aborted) and DETAIL (what was measured). The outcome label next to the buttons shows RUNNING, then PASS, FAIL or ABORTED.
 4. **Stop** aborts the run: every motor is told to stop and the drives are disabled.
-5. At the end a result window appears: PASS in green or FAIL in red, the DUT and serial, test time, and for a FAIL the failed steps with what was measured. **Show Report** opens the CSV. **Test Next DUT** restarts the same test for the next unit; **Close** returns to the Test page.
+5. At the end a result window appears: PASS in green or FAIL in red, the DUT and serial, test time, and for a FAIL the failed steps with what was measured. **Show Report** opens the CSV. **Test Next DUT** goes straight on to Run for the same test (0.8.105): the serial prompt opens by itself, or the test starts at once when it asks for no serial; **Close** returns to the Test page.
 
 Serial numbers: a test can require a serial. If it does, a prompt asks for it before the run starts and it goes into the report file name and header.
+
+**Run # - many runs on one unit (0.8.105).** The serial prompt has a **Run #** box, 1 unless you change it. Set it to the number of times the test is to run in a row on this unit and press **RUN Test**: the runs follow one another with nobody at the screen. No result window appears between runs; the next run starts three seconds after the last one ended and the outcome label reads *running 4 of 50*. Each run is a complete run with its own folder, report and logs. The series ends:
+
+- after its last run;
+- when you press **Stop** - during a run (that run is ABORTED) or in the three seconds between two runs;
+- at an **E-stop**;
+- at the first run that does not pass. The box *stop the series at the first run that does not pass* in the prompt is ticked; an engineer may clear it for a soak test that is to run on and count its failures.
+
+The result window at the end shows the last run and the count of the series: *Series: 50 of 50 runs, 49 PASS, 1 not passed - runs 17*. The status log has one line per run.
 
 ## 5. Reading the result
 
@@ -60,7 +69,7 @@ Serial numbers: a test can require a serial. If it does, a prompt asks for it be
 1. **PASS** in green (FAIL in red, ABORTED in amber): every step on every node passed. On a FAIL the failed steps are listed with the measured value and the pass criterion.
 2. **DUT** name and part number from the test, the serial if one was entered, and node 1's identity as read from the firmware (Axon Linear, HW 6.2, firmware 1.7, PB320_03).
 3. **Test time, result and timestamp.** tm01 took 56.5 s: about 17 s to home the rotary, 30 s of sine, and the de-energize confirmations.
-4. **Test Next DUT** closes this window and runs the same test again for the next unit (asks for a serial if the test requires one).
+4. **Test Next DUT** closes this window and goes to Run for the same test: the serial prompt opens with the last serial selected (scan the next unit, or press Enter for the same one) and its Run # box at 1.
 5. **Show Report** opens the CSV: a header block (test, DUT, serial, start, duration) and one row per step with timing and detail.
 6. **Close** returns to the Test page with the Progress table still showing this run.
 7. **The report path:** axddata/<date_time>-<test id>-<test name>[-SN<serial>].csv, with a .json beside it carrying the raw step results.
