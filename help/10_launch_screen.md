@@ -32,11 +32,12 @@ The bar stays in view whichever page or window is showing.
 |---|---|
 | **Work** | the Apollo robots page - coming soon |
 | **Test** | opens the application in **user mode**: the Test and Monitor pages, for running tests |
-| **Analyze** | opens the application window on the **Monitor** page: the motors' signals plotted live |
+| **Monitor** | opens the **Monitor** in its own window beside the application window: the motors' and the IMUs' signals plotted live (one Monitor for every source since 0.8.79; its own window since 0.8.80) |
+| **Analyze** | opens the **Analyze** window beside the application window: a run's step-response analysis - the table over the step moves, the criteria, the PD tuning read-out, the IMU plot (0.8.81) |
 | **Configure** | opens the application in **developer mode**, on the **Robots** page (the robot first): the Configure sidebar - Overview, Connection, Robots, Select, Motors, Sensors, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock, Parameters, Firmware, Test and Monitor (see [The Configure Window](50_configure.md)) |
-| **Settings** | opens the **Settings** window: the default mode, the units and the color theme (how AxonDrive starts and looks on this computer; not robot parameters) |
-| **Help** | this help |
+| **Settings** | opens the **Settings** window: the default mode, the units, the color theme and the track file format (how AxonDrive starts, looks and saves on this computer; not robot parameters) |
 | **Close** | shuts AxonDrive down in order: every motor is brought to a stop and de-energized first |
+| **Help** | this help (the last tile, under Settings and Close) |
 
 The footer of the menu shows the AxonDrive version (and, when AxonDrive is running from a git checkout, the commit it is at).
 
@@ -48,15 +49,18 @@ The bottom right of the launch frame holds a small panel, in a strip of its own 
 
 ## 5. The application window
 
-Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Analyze, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
+Every window has the same top: the banner (the logo, **AxonDrive** followed by the name of the window - Configure, Test, Monitor, Help, or Simulator for the `--sim` simulator view - and the running figure), and under it a row with the E-STOP state and the red **E-STOP** button. In the Configure, Test and Analyze windows that row is the application's own top row, which also has Mode and Units; the Help and Simulator windows have a short one.
 
-**Configure** and **Test** open the application in a window inside the frame. It opens at three quarters of the frame, centered.
+Every window carries the banner (logo, "AxonDrive <window>", the running figure) at half the height it once had, so the page under it gets the room.
+
+**Configure** and **Test** open the application in a window inside the frame. It opens with the full height of the frame, up and to the left of the status panel (the column at the right stays clear), so the page has its height - the Test page's Progress list, the Sensors page's live view - and the status panel (cycle counts, E-STOP) is never covered.
 
 ### Move, resize and fit
 
 - **Move** the window by dragging its title bar.
 - **Resize** it by dragging any edge or corner. The window always stays inside the frame and never gets smaller than its minimum size.
-- The **square icon** in the title bar (or a double-click on the title bar) makes the window fill the frame; click it again to go back to three quarters and centered. When you resize the main window, a window that you have not moved follows it.
+- The **square icon** in the title bar (or a double-click on the title bar) shrinks the window to three quarters of the frame, centered; click it again to fill the frame once more. When you resize the main window, a window that you have not moved follows it.
+- The **bar icon** (minimize) takes the window down to an icon at the bottom left of the frame, named for the window - Configure, Test, Monitore, Help or Settings; click the icon to bring the window back as it was. With nothing left open the menu shows.
 - The **house icon** returns to the launch screen. The application keeps running behind it: an open bus stays open, a running test keeps running, and the connection banner stays live.
 - Pause the mouse over an icon and its name appears in the title bar.
 
@@ -66,7 +70,7 @@ The title bar says Configure (developer mode) or Test (user mode). The **Mode** 
 
 ### The simulator window
 
-With `--sim`, selecting the simulated motors opens a separate window, always on top, with a **drawn actuator for every simulated motor selected**, each under its motor's name: for the arm, two linear stages (ML_001, ML_002) and one rotary (MR_003). Each drawing follows its own motor live - the position, the target once a drive is enabled, the stops and center found, the effort and ENABLED / off - in degrees or radians for the rotary and millimeters or inches for the linear ones (the Units button). With one motor selected there is one drawing. The window has the same banner and E-STOP row as the others, and the **Simulator view** button on the application's top row brings it back if it was closed. Without a selected simulated motor it says so.
+With `--sim`, selecting the simulated motors opens a separate window, always on top, with a **drawn actuator for every simulated motor selected**, each under its motor's name: for the arm, two linear stages (ML_001, ML_002) and one rotary (MR_003). Each drawing follows its own motor live - the position, the target once a drive is enabled, the stops and center found, the effort and ENABLED / off - in degrees or radians for the rotary and millimeters or inches for the linear ones (the Units button). With one motor selected there is one drawing. The window has the same banner and E-STOP row as the others, and the **Simulator view** button on the application's top row brings it back if it was closed. Without a selected simulated motor it says so. Under the drawings, the **Simulated IMU errors** panel (0.8.90) injects a mount tilt, a mount offset, a gyro bias and noise into the simulated VN-100 - all zero by default, a perfect sensor on a perfect mount; Apply keeps them for the next start, Zero clears them.
 
 ## 6. Colors
 

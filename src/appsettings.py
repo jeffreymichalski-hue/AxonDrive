@@ -16,7 +16,7 @@ from . import motion as _motion
 class AppSetting:
     key: str                  # the key in axondrive_settings.json
     label: str
-    group: str                # General | Units | Appearance
+    group: str                # General | Units | Appearance | Files
     choices: Tuple[str, ...]
     default: str
     short: str
@@ -32,9 +32,13 @@ SETTINGS: Tuple[AppSetting, ...] = (
                "Millimeters or inches for every length and linear speed. Positions are stored in meters either way."),
     AppSetting("theme", "Color theme", "Appearance", ("dark", "light"), "dark",
                "Dark matches the launch screen; light is a bright version for daylight and print. AXONDRIVE_THEME overrides it.", "restart"),
+    AppSetting("track_format", "Track file format", "Files", ("csv", "tum", "ply", "pcd"), "csv",
+               "What the Monitor's Save track writes to tracks/: csv (t, x, y, z, attitude, true path; mm - for spreadsheets and pandas), "
+               "tum (t x y z qx qy qz qw in m - the trajectory format evo and other SLAM tools evaluate), ply or pcd (point clouds for CloudCompare, "
+               "MeshLab, Open3D or PCL, with t and kind per point). The file is named <date_time>_<system>_track.<ext>."),
 )
 BY_KEY: Dict[str, AppSetting] = {s.key: s for s in SETTINGS}
-GROUPS = ("General", "Units", "Appearance")
+GROUPS = ("General", "Units", "Appearance", "Files")
 
 
 def get(key: str) -> str:

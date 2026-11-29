@@ -179,9 +179,11 @@ def test_the_robot_travels_with_the_system_configuration():
     assert mine.robot == ""
     mine.adopt(other)
     assert mine.robot == "a2_5_wheelbase"                                      # loading a configuration makes its robot the current one
-    old = json.loads(open(os.path.join(os.path.dirname(__file__), "..", "systems", "arm_rcm.json")).read()) if os.path.exists(
-        os.path.join(os.path.dirname(__file__), "..", "systems", "arm_rcm.json")) else {"motors": []}
-    assert "robot" not in old                                                  # the bench files that exist now are not assigned to any robot
+    # the shipped bench file may or may not be assigned to a robot (Assign file does that on the bench); when it is, the tag names a known robot
+    path = os.path.join(os.path.dirname(__file__), "..", "systems", "arm_rcm.json")
+    if os.path.exists(path):
+        old = json.loads(open(path).read())
+        assert old.get("robot", "") in ("",) + tuple(r.id for r in R.ROBOTS), old.get("robot")
 
 
 def test_the_robots_page_is_wired_in_source():
@@ -192,11 +194,11 @@ def test_the_robots_page_is_wired_in_source():
     assert 'self.page_widgets[CP.PAGE["robots"]] = self.robots_frame' in gui and "robot: %s" in gui
     assert 'outer, f = self._scroll_panel("9  Robots")' in gui and "def auto_select_motors(self):" in gui                 # the page scrolls; the app can select the motors
     for need in ("def _build_names_box(self, parent):", "self._build_names_box(self.robots_frame.names_host)", "self._build_select_content(self.robots_frame.select_host)", "def _after_connect(self):", "lambda: self._open(auto=False)",
-                 "self._auto_after_connect = auto", "rf.auto_setup()", 'text="Browse ..."'):
+                 "self._auto_after_connect = auto", "rf.auto_setup()", "self._apply_motor_names()                        # the name boxes are taken at save time"):
         assert need in gui, need
     assert gui.index("def _build_names_box") > gui.index("def _p_interface") and "self.names_box = ttk.LabelFrame(f," not in gui         # no longer built on the Connection page
     for need in ("def auto_setup(self):", "def _load_file(self):", "def _apply_config(self, c, r, confirm=True):", "R.matching_configs(found)", "self.names_host = tk.Frame(self.detail, bg=T.FIELD)", "self.select_host = ttk.Frame(self)",
-                 "Load file ...", "self.app.auto_select_motors()", "def _select_now(self):", "def _toggle_auto(self):", "3   APPLY", "1   CHOOSE THE ROBOT",
+                 "Assign file ...", "Unassign selected", "self.app.auto_select_motors()", "def _toggle_auto(self):", "2   CHOOSE ITS SYSTEM CONFIGURATION", "1   CHOOSE THE ROBOT",
                  "self.app._try_load_syscfg(c.path)", "self.app._save_syscfg_as()", "R.tag_file(c.path, r.id)", "R.list_configs()"):
         assert need in gp, need
     called = set(re.findall(r"self\.(_[a-zA-Z0-9_]+)\(", gp))

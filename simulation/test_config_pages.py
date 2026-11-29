@@ -5,23 +5,25 @@ from PIL import ImageChops
 from src import config_icons as CI, config_pages as CP, helpsys, params as P
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORDER = ["Overview", "Connection", "Robots", "Motors", "Moves", "Joint", "Sensors", "Battery", "Collision", "Failsafes", "Failure Injection", "Drive Modes",
-         "Joystick", "Radio", "Return & Dock", "Parameters", "Firmware", "Test", "Monitor"]
+ORDER = ["Overview", "Connection", "Robots", "Motors", "Moves", "Joint", "Sensors", "Lidars", "IMUs", "VN-100", "Livox Mid-360 IMU", "Battery", "Collision", "Failsafes",
+         "Failure Injection", "Drive Modes", "Joystick", "Radio", "Return & Dock", "Parameters", "Firmware", "Test", "Monitor"]
+TOP = [n for n in ORDER if n not in ("Lidars", "IMUs", "VN-100", "Livox Mid-360 IMU")]       # the items that are not listed under another
 
 
 def test_the_sidebar_is_the_requested_list_in_order():
     assert [i.label for i in CP.ITEMS] == ORDER
-    assert [i.label for i in CP.ITEMS if not i.below] == ORDER[:15]                    # QGroundControl's list, with Connect and Select under Robots ...
+    assert [i.label for i in CP.ITEMS if not i.below] == ORDER[:19]                    # QGroundControl's list, with Connect and Select under Robots ...
+    assert [i.label for i in CP.ITEMS if not i.parent] == TOP and [i.label for i in CP.ITEMS if not i.parent and not i.below] == TOP[:15]
     assert [i.label for i in CP.ITEMS if i.below] == ["Parameters", "Firmware", "Test", "Monitor"]    # ... a divider, then these
     assert ORDER.index("Connection") == ORDER.index("Robots") - 1                      # Connection is directly above Robots
     assert ORDER.index("Motors") > ORDER.index("Robots") and ORDER.index("Moves") == ORDER.index("Motors") + 1 and ORDER.index("Joint") == ORDER.index("Moves") + 1      # Motors, Moves, Joint below Robots
     labels = {i.label for i in CP.ITEMS}
     assert not labels & {"Flight Modes", "ESC", "Airframe", "Ports", "Connect"}        # Drive Modes and Robots replace two; Connection replaces Ports; ESC is not used
-    assert [i.label for i in CP.visible(False)] == ["Test", "Monitor"] and len(CP.visible(True)) == 19      # user mode
+    assert [i.label for i in CP.visible(False)] == ["Test", "Monitor"] and len(CP.visible(True)) == 23      # user mode
 
 
 def test_pages_are_numbered_and_every_item_opens_one():
-    assert sorted(CP.PAGE.values()) == list(range(CP.PAGE_COUNT)) == list(range(20))
+    assert sorted(CP.PAGE.values()) == list(range(CP.PAGE_COUNT)) == list(range(22))
     assert [CP.PAGE[k] for k in ("connect", "select", "limits", "enable", "move", "test", "monitor", "parameters", "robots")] == list(range(9))   # the old pages keep their numbers
     ids = [i.id for i in CP.ITEMS]
     assert len(set(ids)) == len(ids) and all(i.page in CP.PAGE.values() for i in CP.ITEMS) and all(i.subtitle for i in CP.ITEMS)
@@ -31,13 +33,13 @@ def test_pages_are_numbered_and_every_item_opens_one():
     assert [CP.item_for_page(p).id for p in range(9)] == ["connect", "robots", "failsafes", "motors", "moves", "test", "monitor", "parameters", "robots"]
     assert CP.BY_ID["failsafes"].page == CP.PAGE["limits"] and CP.BY_ID["motors"].page == CP.PAGE["enable"]      # Failsafes IS the Limits page
     assert CP.subtitle(2) == CP.BY_ID["failsafes"].subtitle and CP.subtitle(3) == CP.BY_ID["motors"].subtitle and CP.subtitle(99) == ""
-    assert CP.allowed(5, False) and CP.allowed(6, False) and not CP.allowed(2, False) and CP.allowed(2, True) and not CP.allowed(20, True)
+    assert CP.allowed(5, False) and CP.allowed(6, False) and not CP.allowed(2, False) and CP.allowed(2, True) and not CP.allowed(22, True)
     assert not [i for i in CP.ITEMS if not i.dev_only and i.page not in CP.USER_PAGES]
 
 
 def test_sections_are_built_from_real_parameters():
     new_items = {i.id for i in CP.ITEMS if i.page >= 9}
-    assert set(CP.SECTIONS) <= new_items and new_items - set(CP.SECTIONS) == {"overview"}      # every new page but the Overview is a section
+    assert set(CP.SECTIONS) <= new_items and new_items - set(CP.SECTIONS) == {"overview", "lidars", "imus", "imu_vn100", "imu_livox"}      # every new page is a section but the Overview and the sensor pages under Sensors (0.8.101)
     assert "failsafes" not in CP.SECTIONS                                                      # it is the Limits page, not a section
     for iid, sec in CP.SECTIONS.items():
         assert sec.intro and all(n in P.DEFS for n in sec.params), iid
@@ -58,6 +60,25 @@ def test_every_parameter_can_be_found_from_the_sidebar():
     assert CP.item_for_param("TRV_WORKING") == "failsafes" and CP.item_for_param("MAN_JOG") == "motors"
     assert CP.item_for_param("SAF_WKC_MISS") == "failsafes" and CP.item_for_param("GAIN_KP") == "drive_modes" and CP.item_for_param("LIM_MIN_BUS_V") == "battery"
     assert CP.item_for_param("NOT_A_PARAM") is None
+
+
+def test_sensors_has_its_sub_items():
+    """0.8.101: Sensors > Lidars, IMUs > VN-100, Livox Mid-360 IMU - listed under their parent, set in by depth, each opening a page."""
+    by = CP.BY_ID
+    assert [i.id for i in CP.ITEMS if i.parent == "sensors"] == ["lidars", "imus"] and [i.id for i in CP.ITEMS if i.parent == "imus"] == ["imu_vn100", "imu_livox"]
+    assert [CP.depth(i) for i in ("sensors", "lidars", "imus", "imu_vn100", "imu_livox", "battery")] == [0, 1, 1, 2, 2, 0]
+    assert CP.ancestors("imu_livox") == ["imus", "sensors"] and CP.ancestors("lidars") == ["sensors"] and CP.ancestors("sensors") == []
+    ids = [i.id for i in CP.ITEMS]
+    assert ids.index("sensors") < ids.index("lidars") < ids.index("imus") < ids.index("imu_vn100") < ids.index("imu_livox") < ids.index("battery")   # a parent, then its items
+    assert by["sensors"].page == by["imus"].page == by["imu_vn100"].page == CP.PAGE["sensors"] == 17            # the VN-100 page is the Sensors page it always was
+    assert by["lidars"].page == CP.PAGE["lidars"] == 20 and by["imu_livox"].page == CP.PAGE["imu_livox"] == 21
+    assert CP.item_for_page(17).id == "sensors" and CP.leaf_for_page(17).id == "imu_vn100"                      # the page's item, and the one the sidebar marks
+    assert CP.leaf_for_page(20).id == "lidars" and CP.leaf_for_page(21).id == "imu_livox" and CP.leaf_for_page(3).id == "motors" and CP.leaf_for_page(99) is None
+    assert all(i.dev_only for i in CP.ITEMS if i.parent) and {by[i].icon for i in ("lidars", "imu_livox")} == {"lidar", "imu"}
+    found = [i.id for i in CP.search("livox")]
+    assert "lidars" in found and "imu_livox" in found and "battery" not in found and [i.id for i in CP.search("vectornav")] == ["imu_vn100"]
+    gc = open(os.path.join(HERE, "src", "gui_config.py")).read()
+    assert "CP.depth(it.id)" in gc and "CP.ancestors(iid)" in gc and "CP.leaf_for_page(page)" in gc         # the sidebar sets them in, keeps a found item's parents, marks the leaf
 
 
 def test_search():

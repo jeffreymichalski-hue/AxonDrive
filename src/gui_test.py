@@ -12,8 +12,10 @@ from .motion import Move, KINDS, MOTOR_TYPES, ActuatorModel, estimate, load_node
 from .syscfg import default_gains
 from .testplan import Test, Step, Dut, TestEngine, OPS, TEST_TYPES
 from .runner import MotionRunner
+from .gui_monitor_panel import imu_key as IMK
 
 from .theme import OK, BAD, WARN, ACCENT, MUTED, FIELD
+from . import theme as T
 
 
 class TestPagesMixin:
@@ -22,7 +24,9 @@ class TestPagesMixin:
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test)
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test, monitor=self._monitor_from_test, lidar_connect=self._lidar_connect_from_test,
+                                 imu_track_clear=self._imu_track_clear_from_test, metrics=self._metrics_from_test,
+                                 imu_track_save=self._imu_track_save_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
         self.app_mode = load_settings().get("mode", "developer")
         self._results_shown_for = None
@@ -117,6 +121,8 @@ class TestPagesMixin:
         return f
 
     def _refresh_tests(self):
+        if self.result_up():
+            return
         self.tests = Test.load_all(); self.moves = Move.load_all()
         self._fill_tests()
 
@@ -143,18 +149,21 @@ class TestPagesMixin:
         return self.tests.get(sel[0]) if sel else None
 
     def _run_test(self):
+        if self.result_up():
+            return
         self._hide_result_screen()
         t = self._selected_test()
         if not t:
             self._error("Run test", "Select a test in the list"); return
         if t.dut.require_serial:
-            self._dut_dialog(t)          # continues in _start_test when RUN Test is pressed
+            self._dut_dialog(t)          # continues in _start_series when RUN Test is pressed
             return
-        self._start_test(t, "")
+        self._start_series(t, "")
 
     def _dut_dialog(self, t):
         """AESCANS-style DUT entry: DUT name and part number shown, serial number typed or scanned,
-        Cancel / RUN Test. A barcode scanner types the serial and sends Enter, which also runs."""
+        Cancel / RUN Test. A barcode scanner types the serial and sends Enter, which also runs. The last serial is filled in and
+        selected (0.8.97): Enter runs the same unit again, a scan or a typed serial replaces it."""
         w = tk.Toplevel(self); w.title("DUT serial number"); w.transient(self); w.resizable(False, False)
         w.geometry("+%d+%d" % (self.winfo_rootx() + 300, self.winfo_rooty() + 220))
         f = ttk.Frame(w, padding=16); f.pack(fill="both", expand=True)
@@ -168,42 +177,333 @@ class TestPagesMixin:
         ttk.Label(f, text="DUT").grid(row=2, column=1, sticky="w"); ttk.Label(f, text=t.dut.name or "-", font=("TkDefaultFont", 10, "bold")).grid(row=2, column=2, sticky="w", padx=8)
         ttk.Label(f, text="Part number").grid(row=3, column=1, sticky="w"); ttk.Label(f, text=t.dut.part_number or "-", font=("TkFixedFont", 11, "bold")).grid(row=3, column=2, sticky="w", padx=8)
         ttk.Label(f, text="Serial number").grid(row=4, column=1, sticky="w", pady=(8, 0))
-        v_sn = tk.StringVar(value="")
+        v_sn = tk.StringVar(value=getattr(self, "dut_serial", "") or "")                     # 0.8.97: the last serial, ready for another run of the same unit
         e = ttk.Entry(f, textvariable=v_sn, width=32, font=("TkFixedFont", 13)); e.grid(row=4, column=2, sticky="w", padx=8, pady=(8, 0))
-        lbl_err = ttk.Label(f, text="", foreground=BAD); lbl_err.grid(row=5, column=1, columnspan=2, sticky="w", pady=(4, 0))
+        if v_sn.get():
+            try:
+                e.selection_range(0, "end"); e.icursor("end")                                    # selected: a scan or a new serial typed replaces it, Enter keeps it
+            except Exception:
+                pass
+        # 0.8.105: Run # - how many times to run the test on this DUT, one after the other, with nobody at the screen. 1 unless changed.
+        ttk.Label(f, text="Run #").grid(row=5, column=1, sticky="w", pady=(8, 0))
+        rf = ttk.Frame(f); rf.grid(row=5, column=2, sticky="w", padx=8, pady=(8, 0))
+        v_runs = tk.StringVar(value="1")
+        sp = ttk.Spinbox(rf, from_=1, to=self.SERIES_MAX, textvariable=v_runs, width=6, font=("TkFixedFont", 13)); sp.pack(side="left")
+        ttk.Label(rf, text="times in a row on this DUT", foreground=MUTED).pack(side="left", padx=8)
+        v_stop = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="stop the series at the first run that does not pass", variable=v_stop).grid(row=6, column=2, sticky="w", padx=8)
+        lbl_err = ttk.Label(f, text="", foreground=BAD); lbl_err.grid(row=7, column=1, columnspan=2, sticky="w", pady=(4, 0))
         def go(*a):
             sn = v_sn.get().strip()
             if not sn:
                 lbl_err.configure(text="a serial number is required for this test"); e.focus_set(); return
+            try:
+                runs = int(str(v_runs.get()).strip() or "1")
+            except ValueError:
+                runs = 0
+            if not 1 <= runs <= self.SERIES_MAX:
+                lbl_err.configure(text="Run # is a whole number from 1 to %d" % self.SERIES_MAX); sp.focus_set(); return
             w.grab_release(); w.destroy()
-            self._start_test(t, sn)
-        btns = ttk.Frame(f); btns.grid(row=6, column=0, columnspan=3, pady=(16, 0), sticky="ew")
+            self._start_series(t, sn, runs, bool(v_stop.get()))
+        btns = ttk.Frame(f); btns.grid(row=8, column=0, columnspan=3, pady=(16, 0), sticky="ew")
         ttk.Button(btns, text="Cancel", width=12, command=lambda: (w.grab_release(), w.destroy())).pack(side="left")
         ttk.Button(btns, text="RUN Test", style="BigGreen.TButton", width=14, command=go).pack(side="right")
-        e.bind("<Return>", go)
+        e.bind("<Return>", go); sp.bind("<Return>", go)
         w.protocol("WM_DELETE_WINDOW", lambda: (w.grab_release(), w.destroy()))
         w.grab_set(); e.focus_set()
+
+    # ---- a series (0.8.105): the same test Run # times in a row on one DUT, for reliability runs with nobody at the screen. Every run
+    # is a run like any other - its own folder, report, logs, fleet result. Between runs no result screen is shown: the next run starts
+    # SERIES_GAP_S after the last one ended. The series ends after its last run, at Stop / E-stop (ABORTED), when a run cannot start,
+    # and - unless the box in the dialog is cleared - at the first run that does not pass; then the result screen shows that run and
+    # the series' count.
+    SERIES_MAX = 100000
+    SERIES_GAP_S = 3.0
+
+    def _start_series(self, t, serial, runs=1, stop_on_fail=True):
+        self._series = {"test": t, "serial": serial, "total": int(runs), "done": 0, "pass": 0, "fail": 0, "stop_on_fail": bool(stop_on_fail), "t0": time.time(),
+                        "after": None, "failed_runs": []} if int(runs) > 1 else None
+        if self._series:
+            self.log("series: %s on %s, %d runs in a row%s" % (t.test_id, serial or "the DUT", int(runs), "; stops at the first run that does not pass" if stop_on_fail else "; runs on after a failed run"))
+        self._start_test(t, serial)
+        if self._series and not self.engine.running:                              # the first run could not start: no series
+            self._series = None
+
+    def _series_text(self):
+        """One line on where the series stands, "" when no series is on."""
+        sr = getattr(self, "_series", None)
+        if not sr:
+            return ""
+        return "run %d of %d   %d PASS, %d not passed%s" % (min(sr["done"] + (1 if self.engine.running else 0), sr["total"]), sr["total"], sr["pass"], sr["fail"],
+                                                          ("   (runs %s)" % ", ".join(str(n) for n in sr["failed_runs"][:12])) if sr["failed_runs"] else "")
+
+    def _series_after_run(self):
+        """A run of the series has ended and its files are written (Tk thread). True when another run follows - the result screen
+        is then not shown - False when the series is over (or none is on)."""
+        sr = getattr(self, "_series", None)
+        if not sr:
+            return False
+        out = str(self.engine.outcome or "")
+        sr["done"] += 1
+        if out == "PASS":
+            sr["pass"] += 1
+        else:
+            sr["fail"] += 1; sr["failed_runs"].append(sr["done"])
+        self.log("series: run %d of %d %s (%.1f s)   so far %d PASS, %d not passed" % (sr["done"], sr["total"], out, self.engine.duration_s, sr["pass"], sr["fail"]))
+        more = sr["done"] < sr["total"] and out != "ABORTED" and not sr.get("estop") and not (out != "PASS" and sr["stop_on_fail"])
+        if not more:
+            why = "all runs done" if sr["done"] >= sr["total"] else "E-stop" if sr.get("estop") else ("stopped" if out == "ABORTED" else "run %d did not pass" % sr["done"])
+            self.log("series over (%s): %d of %d runs, %d PASS, %d not passed, %.0f min" % (why, sr["done"], sr["total"], sr["pass"], sr["fail"], (time.time() - sr["t0"]) / 60.0))
+            sr["over"] = why
+            return False
+        self.lbl_test_outcome.configure(text="%s - next run in %.0f s (%d of %d done)" % (out, self.SERIES_GAP_S, sr["done"], sr["total"]), foreground=OK if out == "PASS" else BAD)
+        sr["after"] = self.after(int(self.SERIES_GAP_S * 1000), self._series_next)
+        return True
+
+    def _series_next(self):
+        sr = getattr(self, "_series", None)
+        if not sr or self.engine.running:
+            return
+        sr["after"] = None
+        fl = getattr(self, "fleet", None)
+        if fl is not None and getattr(fl, "recorder", None) is not None:        # the last run's recording is still being closed: wait for it
+            sr["after"] = self.after(500, self._series_next); return
+        self._start_test(sr["test"], sr["serial"])
+        if not self.engine.running:                                              # it could not start: the series ends here
+            self.log("series over: run %d could not start" % (sr["done"] + 1)); self._series = None
+
+    def _series_estop(self):
+        """E-stop: no run follows - the one running ends as it ends, a pending one is not started."""
+        sr = getattr(self, "_series", None)
+        if sr:
+            sr["estop"] = True
+            self._series_cancel()
+
+    def _series_cancel(self):
+        sr = getattr(self, "_series", None)
+        if sr and sr.get("after") is not None:                                   # Stop between two runs
+            try:
+                self.after_cancel(sr["after"])
+            except Exception:
+                pass
+            self.log("series stopped between runs: %d of %d done, %d PASS, %d not passed" % (sr["done"], sr["total"], sr["pass"], sr["fail"]))
+            self._series = None
+            self.lbl_test_outcome.configure(text="series stopped", foreground=WARN)
 
     def _start_test(self, t, serial):
         self.dut_serial = serial
         self.tree_prog.delete(*self.tree_prog.get_children())
         for i, s in enumerate(t.steps):
             self.tree_prog.insert("", "end", iid=str(i), values=(i + 1, s.label(), "pending", ""))
-        self.lbl_test_outcome.configure(text="running", foreground=ACCENT)
+        sr = getattr(self, "_series", None)
+        self.lbl_test_outcome.configure(text=("running %d of %d" % (sr["done"] + 1, sr["total"])) if sr else "running", foreground=ACCENT)
         if serial:
             self.log("DUT %s  part %s  serial %s" % (t.dut.name, t.dut.part_number, serial))
         missing = self._resolve_test_nodes(t)
         if missing:
             messagebox.showerror("Run", "This test names motors that are not in the system configuration it runs with: %s" % ", ".join(missing), parent=self); return
+        if getattr(t, "monitor", None):
+            self.apply_monitor_selection(t.monitor, "test %s" % t.test_id)   # the test's Monitor selection overrides the system's while it runs (0.8.79)
+            self.log("monitor: the test's selection applied - %s" % (self.mon_panel.describe_selection(t.monitor) if self.mon_panel is not None else t.monitor.get("source", "")))
         if not self.engine.start(t, self.moves, serial):
-            self.lbl_test_outcome.configure(text="not started", foreground=BAD)
+            self.lbl_test_outcome.configure(text="not started", foreground=BAD); return
+        self._imu_capture_start()
+        for mo in self.motors:                                                 # the simulated rotary's IMU follows the motor while the test runs
+            b = getattr(mo["master"], "b", None)
+            if getattr(b, "imu", False) and hasattr(b, "imu_follow_motor"):
+                b.imu_follow_base = float(getattr(b, "pos", 0.0)); b.imu_follow_motor = True
 
     def _stop_test(self):
+        self._series_cancel()
         self.engine.stop()
+
+    # ---- the IMU log of a test run (0.8.77): every sample the open IMU view records while the test runs, written when it ends as
+    # test_results/<run>/<start stamp>_<serial>_imu_monitor_<NNN>.ulg (ULog: QGroundControl / Flight Review / PlotJuggler / pyulog) and .csv (0.8.97; imu_data/ before)
+    def _imu_capture_start(self):
+        """0.8.104: every IMU recorded during the run is logged, each to its own file - the test's IMU (the one its Monitor selection
+        names) as imu_monitor, as before, any other as imu_<kind>_<serial>_monitor. An IMU joins when its recording is running at the
+        start, when a lidar_connect step connects it, or when an imu_zero step zeroes it."""
+        self._imu_caps = {}                                                    # recorder key -> {"rec", "samples", "tap"}
+        self._imu_first = []                                                   # the first IMU's samples: _imu_tap's list
+        self._imu_capture = self._imu_first; self._imu_capture_t0 = time.monotonic(); self._imu_capture_wall = time.time(); self._imu_capture_tracks = []; self._imu_capture_imu = ""
+        for rec in self._imu_recorders(running_only=True):
+            self._imu_capture_add(rec)
+        self._imu_capture_primary()
+        if not self._imu_caps and not any(s.op == "lidar_connect" for s in getattr(getattr(self.engine, "test", None), "steps", []) or []):
+            self.log("test: no IMU is being recorded - no IMU log for this run (pick the IMU on the Monitor, or give the test a Monitor selection)")
+
+    def _imu_capture_add(self, rec):
+        """This recording's samples go to the run's log from now on (once per IMU)."""
+        caps = self.__dict__.setdefault("_imu_caps", {})
+        if rec is None or rec.key in caps:
+            return
+        if not caps and getattr(self, "_imu_first", None) is not None and not self._imu_first:
+            samples = self._imu_first; tap = self._imu_tap                     # the first IMU: the tap a single-IMU run has always had
+        else:
+            samples = []
+            tap = lambda v, _s=samples: _s.append(dict(v))
+        rec.track.taps.append(tap)
+        caps[rec.key] = {"rec": rec, "samples": samples, "tap": tap}
+        self._imu_capture_tracks = [c["rec"].track for c in caps.values()]
+
+    def _imu_capture_primary(self):
+        """The test's own IMU among those logged: its samples are the run's imu_monitor file and feed the criteria."""
+        caps = getattr(self, "_imu_caps", {}) or {}
+        rec = self._test_recorder()
+        cap = caps.get(rec.key) if rec is not None else None
+        if cap is None and caps:
+            cap = next(iter(caps.values()))
+        if cap is not None:
+            self._imu_capture = cap["samples"]; self._imu_capture_imu = cap["rec"].label; self._imu_capture_mode = cap["rec"].track.mode
+            # an IMU no Monitor shows is tracked the way the test's IMU is (the arm mode, on its own mount's lever), so their tracks compare
+            shown = [getattr(p, "rec", None) for p in self.monitor_panels()] if hasattr(self, "monitor_panels") else []
+            for other in caps.values():
+                tr = other["rec"].track
+                if other is cap or other["rec"] in shown or tr.mode == cap["rec"].track.mode:
+                    continue
+                try:
+                    from .kinematics import model_for, robot_to_track
+                    tr.set_mode(cap["rec"].track.mode)
+                    tr.set_lever([v / 1000.0 for v in robot_to_track(model_for(self, other["rec"].imu)["imu"]["mount_mm"])])
+                except Exception as e:
+                    self.log("test: track mode of %s not set: %s" % (other["rec"].label, e))
+        return cap
+
+    def _imu_tap(self, v):                                                     # the first IMU's tap
+        self.__dict__.setdefault("_imu_first", []).append(dict(v))
+
+    def _imu_capture_stop(self):
+        for mo in self.motors:
+            b = getattr(mo["master"], "b", None)
+            if hasattr(b, "imu_follow_motor"):
+                b.imu_follow_motor = False
+        for cap in (getattr(self, "_imu_caps", {}) or {}).values():
+            try:
+                cap["rec"].track.taps.remove(cap["tap"])
+            except ValueError:
+                pass
+        for tr in getattr(self, "_imu_capture_tracks", []):
+            try:
+                tr.taps.remove(self._imu_tap)
+            except ValueError:
+                pass
+        self._imu_capture_tracks = []
+
+    def _status_log_of_run(self, eng):
+        """The status log as it stands when the run ends, to the run's folder as <run>_status_log_<NNN>.txt (0.8.97)."""
+        try:
+            path = eng.run_file("status_log", "txt")
+            self._drain_log()
+            lines = list(getattr(self, "log_lines", []))
+            with open(path, "w") as fh:
+                fh.write("\n".join(lines) + "\n")
+            self.log("status log of the run -> %s" % path)
+        except Exception as e:
+            self.log("status log of the run not written: %s" % e)
+
+    def _imu_log_write(self, eng):
+        """Write the run's IMU logs beside the results, off the Tk thread; nothing when no IMU was recorded. 0.8.104: one log per IMU
+        recorded - the test's IMU as <run>_imu_monitor_<NNN>, any other as <run>_imu_<kind>_<serial>_monitor_<NNN> - and the report
+        gets "imus": which IMU each file is (key, label, short name), its mount and its track mode, so the Analyze page labels them."""
+        if not eng.csv_path:
+            return
+        from . import ulog as UL
+        from .gui_monitor_panel import imu_short, imu_slug
+        from .kinematics import model_for
+        primary = self._imu_capture_primary()
+        caps = [c for c in (getattr(self, "_imu_caps", {}) or {}).values() if c["samples"]]
+        if not caps:
+            samples = list(getattr(self, "_imu_capture", []) or [])           # a log captured the old way
+            if not samples:
+                return
+            caps = [{"rec": None, "samples": samples}]; primary = caps[0]
+        if primary not in caps:
+            primary = caps[0]
+        t0 = self._imu_capture_t0; wall = self._imu_capture_wall
+        steps = [(r.label, r.status, r.t_start, r.t_end) for r in eng.results]
+        jobs = []; imus = []
+        for cap in caps:
+            rec = cap["rec"]; first = cap is primary
+            slug = imu_slug(rec.imu) if rec is not None else ""
+            what = "imu_monitor" if first or not slug else "imu_%s_monitor" % slug
+            label = rec.label if rec is not None else getattr(self, "_imu_capture_imu", "")
+            mode = rec.track.mode if rec is not None else getattr(self, "_imu_capture_mode", "")
+            info = {"test_id": eng.test.test_id if eng.test else "", "test_name": eng.test.name if eng.test else "", "outcome": eng.outcome, "imu": label,
+                    "track_mode": mode, "ver_sw": __import__("src").__version__}
+            jobs.append((eng.run_file(what, "ulg"), eng.run_file(what, "csv"), list(cap["samples"]), info, label))
+            ent = {"key": rec.key if rec is not None else "", "label": label, "short": imu_short(rec.imu) if rec is not None else label, "slug": slug,
+                   "primary": bool(first), "monitor": what[:-len("_monitor")], "track_mode": mode, "samples": len(cap["samples"])}
+            if rec is not None:
+                try:
+                    m = model_for(self, rec.imu)["imu"]
+                    ent["mount_mm"] = [float(v) for v in m.get("mount_mm", [])]; ent["mount_rpy_deg"] = [float(v) for v in m.get("mount_rpy_deg", [])]
+                except Exception:
+                    pass
+            imus.append(ent)
+        imus.sort(key=lambda e: not e["primary"])
+        try:                                                                    # the report names the IMUs of its files
+            import json
+            with open(eng.result_path) as fh:
+                rep = json.load(fh)
+            rep["imus"] = imus
+            with open(eng.result_path, "w") as fh:
+                json.dump(rep, fh, indent=2)
+        except Exception as e:
+            self.log("the report was not given its IMU list: %s" % e)
+        def work():
+            for path, csv_path, samples, info, label in jobs:
+                try:
+                    n = UL.write_imu_log(path, samples, t0, wall, info=info, steps=steps); UL.write_imu_csv(csv_path, samples, t0)
+                    self.ui_call(lambda n=n, samples=samples, path=path, label=label: self.log("IMU log of the run (%s): %d samples, %.1f s -> %s (and .csv)" % (
+                        label, n, samples[-1]["t"] - samples[0]["t"], path)))
+                except Exception as e:
+                    self.ui_call(lambda e=e, label=label: self.log("IMU log not written (%s): %s" % (label, e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _stop_recordings_after_test(self):
+        """The test is over: the Monitor's IMU recording (and with it the 3-D track) and the motors' recording stop (0.8.100). The track
+        keeps what it drew, the plots keep what they hold, and nothing is drained or redrawn for a test that has ended; a motor recording
+        is closed here whether or not a fleet is configured (before, only a station with a fleet key closed it)."""
+        from .gui_monitor_panel import recorders
+        n = 0
+        for r in recorders(self, running_only=True):
+            try:
+                r.stop(); n += 1
+            except Exception as e:
+                self.log("monitor: the IMU recording was not stopped: %s" % e)
+        for p in self.monitor_panels():
+            try:
+                if getattr(p, "is_imu", False) and hasattr(p, "_rec_button"):
+                    p._rec_button()
+            except Exception:
+                pass
+        if n:
+            self.log("test over: the IMU recording and track stopped")
+        fl = getattr(self, "fleet", None)
+        eng = self.engine
+        masters = []
+        for mo in self.motors:
+            if mo["master"] not in masters:
+                try:
+                    mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
+                    mo["master"].drive_kind = (mo["cfg"].type if mo.get("cfg") and mo["cfg"].type else None) or mo["master"].motor_type
+                except Exception:
+                    pass
+                masters.append(mo["master"])
+        if fl is None:
+            return
+        def work():                                                      # the last second's drain and the analysis take seconds: never on the Tk thread
+            if getattr(fl, "recorder", None) is not None:                # (0.8.100's first cut did, and the deadman stopped the drives after every run)
+                files, _ = fl.end_session_recording(eng)
+                if files:
+                    self.ui_call(lambda: self.log("test over: the recording of %d motor(s) stopped" % len(files)))
+            fl.send_test_result(eng, masters)                            # the result and the recording go to the fleet, after the recording is closed
+        threading.Thread(target=work, name="test-end", daemon=True).start()
 
     def _refresh_test_progress(self):
         if hasattr(self, "btn_test_stop"):
-            self.btn_test_stop.state(["!disabled"] if self.engine.running else ["disabled"])
+            waiting = bool((getattr(self, "_series", None) or {}).get("after"))     # between two runs of a series Stop ends the series (0.8.105)
+            self.btn_test_stop.state(["!disabled"] if (self.engine.running or waiting) else ["disabled"])
         fl = getattr(self, "fleet", None)
         if fl is not None and self.engine.running and getattr(fl, "recorder", None) is None and getattr(self.engine, "csv_path", "") and self._rec_for != self.engine.csv_path \
                 and self.motors and all(mo["master"].running for mo in self.motors):
@@ -212,6 +512,7 @@ class TestPagesMixin:
             for mo in self.motors:
                 if mo["master"] not in masters:
                     mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]; masters.append(mo["master"])
+                    mo["master"].drive_kind = (mo["cfg"].type if mo.get("cfg") and mo["cfg"].type else None) or mo["master"].motor_type   # the configuration knows a PB320 is linear; the field names do not
             fl.start_session_recording(self.engine, masters)
         if not self.engine.test:
             return
@@ -226,22 +527,17 @@ class TestPagesMixin:
                 self.tree_prog.item(str(r.index), values=(r.index + 1, r.label, r.status, r.detail[:120]), tags=(r.status,))
                 shown[r.index] = key
         if not self.engine.running and self.engine.outcome and self.engine.outcome != "running":
-            self.lbl_test_outcome.configure(text=self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
+            sr_ = getattr(self, "_series", None)
+            self.lbl_test_outcome.configure(text=("%s - next run starts in a moment (%d of %d done; Stop ends the series)" % (self.engine.outcome, sr_["done"], sr_["total"]))
+                                            if sr_ and sr_.get("after") else self.engine.outcome, foreground=OK if self.engine.outcome == "PASS" else BAD)
             if self._results_shown_for != self.engine.result_path and self.engine.result_path:
                 self._results_shown_for = self.engine.result_path
-                self._show_result_screen()
-                fl = getattr(self, "fleet", None)
-                if fl is not None:                                               # the result and the Monitor's recording go to the fleet, off the Tk thread
-                    masters = []
-                    for mo in self.motors:
-                        if mo["master"] not in masters:
-                            masters.append(mo["master"])
-                    for mo in self.motors:
-                        try:
-                            mo["master"].label = mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"]
-                        except Exception:
-                            pass
-                    threading.Thread(target=fl.send_test_result, args=(self.engine, masters), daemon=True).start()
+                self._imu_capture_stop(); self._imu_log_write(self.engine)
+                self._stop_recordings_after_test()
+                self._status_log_of_run(self.engine)
+                if not self._series_after_run():                                   # a series' runs follow one another without the result screen (0.8.105)
+                    self._show_result_screen()
+                    self._series = None
 
     RESULT_COLORS = {"PASS": "#6FC58B", "FAIL": "#E85555", "ABORTED": "#F2A03D"}
 
@@ -256,6 +552,8 @@ class TestPagesMixin:
         bg = self.RESULT_COLORS.get(eng.outcome, "#F2A03D")
         # drawn INSIDE the application window, not as a new toplevel: mapping a toplevel while the engine's threads wind down hung Tk
         # on the /usr/local build (gdb: MapFrame), exactly as the simulator window did on the connect (0.8.44)
+        # modal without covering the page and without a Tk grab (0.8.62): the page stays visible behind the panel, the sidebar and the
+        # Test page's actions refuse until the panel is acknowledged (see result_up), the Monitor window and E-STOP keep working
         w = tk.Frame(self, bg=bg, bd=2, relief="ridge")
         w.place(relx=0.5, rely=0.5, anchor="center", width=1100, height=640)
         w.lift()
@@ -275,7 +573,11 @@ class TestPagesMixin:
         if t.dut.name or eng.dut_serial:
             dut = "DUT: %s   P/N %s   S/N %s   -   %s" % (t.dut.name or "-", t.dut.part_number or "-", eng.dut_serial or "-", dut)
         tk.Label(f, text=dut, bg=bg, font=("Verdana", 12, "bold"), wraplength=1000).grid(row=2, column=0, columnspan=3, pady=2)
-        tk.Label(f, text="Test time: %.1f s      Result: %s      %s" % (eng.duration_s, eng.outcome, eng.started_str), bg=bg, font=("Verdana", 11)).grid(row=3, column=0, columnspan=3, pady=2)
+        sr = getattr(self, "_series", None)
+        series = ("      Series: %d of %d runs, %d PASS, %d not passed%s (%s)" % (sr["done"], sr["total"], sr["pass"], sr["fail"],
+                  (" - runs %s" % ", ".join(str(n) for n in sr["failed_runs"][:10])) if sr["failed_runs"] else "", sr.get("over", ""))) if sr else ""
+        tk.Label(f, text="Test time: %.1f s      Result: %s      %s%s" % (eng.duration_s, eng.outcome, eng.started_str, series), bg=bg, font=("Verdana", 11),
+                 wraplength=1040).grid(row=3, column=0, columnspan=3, pady=2)
         fails = [r for r in eng.results if r.status in ("fail", "aborted")]
         if fails:
             fd = tk.Frame(f, bg="white", relief="ridge", bd=2)
@@ -331,16 +633,30 @@ class TestPagesMixin:
         self.tree_prog.delete(*self.tree_prog.get_children())
         self.lbl_test_outcome.configure(text="")
         self.goto(5)
+        # 0.8.105: straight on to Run - the same test again, as if Run had been pressed: its DUT serial number dialog opens (scan the
+        # next unit, set Run #), or the test starts at once when it asks for no serial number
+        t = self.engine.test
+        if t is not None and t.test_id in self.tree_tests.get_children():
+            self.tree_tests.selection_set(t.test_id)
+        self.after(100, self._run_test)
 
     def _hide_result_screen(self):
         rs = getattr(self, "result_screen", None)
         if rs is not None and rs.winfo_exists():
-            try:
-                rs.grab_release()
-            except Exception:
-                pass
             rs.destroy()
         self.result_screen = None
+
+    def result_up(self, nudge=True):
+        """True while the result panel waits to be acknowledged; the panel is raised and the bell rings so the refusal is visible."""
+        rs = getattr(self, "result_screen", None)
+        if rs is not None and rs.winfo_exists():
+            if nudge:
+                try:
+                    rs.lift(); self.bell()
+                except Exception:
+                    pass
+            return True
+        return False
 
     def _show_results(self):
         """AESCANS-style results viewer: title bar, monospace body, button row. The same text
@@ -366,6 +682,21 @@ class TestPagesMixin:
             ts = ("%9.2f" % (r.t_start - t0)) if r.t_start else "%9s" % "-"
             te = ("%9.2f" % (r.t_end - t0)) if r.t_end else "%9s" % "-"
             lines.append("%-3d %-44s %-8s %s %s  %s" % (r.index + 1, r.label[:44], r.status.upper(), ts, te, r.detail))
+        if getattr(eng, "metrics", None):
+            from . import imu_analysis as IA
+            lines.append("")
+            lines.append("IMU analysis (over %.1f s, %d samples)" % (eng.metrics.get("imu.span_s", 0.0), int(eng.metrics.get("imu.samples", 0))))
+            lines.extend(IA.g_table_lines(eng.metrics))
+            resp = eng.metrics.get("step.responses") or []
+            if resp:
+                lines.append("Step response of the IMU's attitude, per step move")
+                lines.append("  %-5s %-9s %8s %8s %10s %9s %9s %9s" % ("step", "channel", "rise s", "peak s", "overshoot %", "settle s", "peak deg", "final deg"))
+                for r in resp:
+                    lines.append("  %-5s %-9s %8.3f %8.3f %10.1f %9.3f %9.2f %9.2f" % (r.get("step", "-"), r.get("channel", "-").replace("att_", ""), r.get("rise_s", float("nan")),
+                                                                                r.get("peak_s", float("nan")), r.get("overshoot_pct", float("nan")), r.get("settle_s", float("nan")),
+                                                                                r.get("peak_deg", float("nan")), r.get("final_deg", float("nan"))))
+                lines.append("  over the %d step moves: %s" % (len(resp), "; ".join("%s max %.3g min %.3g mean %.3g" % (k, eng.metrics.get("step.%s.max" % k, float("nan")), eng.metrics.get("step.%s.min" % k, float("nan")),
+                                                                                       eng.metrics.get("step.%s.mean" % k, float("nan"))) for k, _, _ in IA.STEP_METRICS[:4])))
         lines.append("")
         lines.append("Report files : %s (.csv/.json/.txt)" % os.path.splitext(eng.csv_path)[0])
         text = "\n".join(lines)
@@ -402,10 +733,7 @@ class TestPagesMixin:
                 pass
             w.destroy()
             if rs is not None and rs.winfo_exists():
-                try:
-                    rs.grab_set()                     # the Result window gets its grab back
-                except Exception:
-                    pass
+                rs.lift()                             # the result panel comes back on top (its blocker keeps it modal; no grab)
         ttk.Button(btns, text="Close", width=10, command=close).pack(side="left", padx=12)
         w.protocol("WM_DELETE_WINDOW", close)
         # the Result window holds a modal grab; while the report is open the report must own it, or its buttons are dead
@@ -427,6 +755,8 @@ class TestPagesMixin:
             self._saved_note(row, path)
 
     def _import_test(self):
+        if self.result_up():
+            return
         """Copy a test JSON (and, if it sits beside it, any move JSON it references) into the library.
         A clashing test_id gets the next free id; move ids are kept."""
         from tkinter import filedialog
@@ -463,6 +793,8 @@ class TestPagesMixin:
             self._error("Import test", "Imported, but these moves are missing from moves/: %s" % ", ".join(missing))
 
     def _export_test(self):
+        if self.result_up():
+            return
         """Write the selected test and every move it references into a folder of the user's choice."""
         from tkinter import filedialog
         import os, shutil
@@ -497,8 +829,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move")   # no duration of their own
-    PALETTE_ORDER = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect")   # no duration of their own
+    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -521,6 +853,68 @@ class TestPagesMixin:
         v_type = tk.StringVar(value=t.type)
         for tt_, txt in (("sequential", "Sequential - steps run one after another"), ("timed", "Timed - each step starts at its start time"), ("parallel", "Parallel - one step list per actuator, lists run at the same time")):
             ttk.Radiobutton(tr, text=txt, value=tt_, variable=v_type).pack(side="left", padx=10)
+        # ---- pass / fail criteria on the analysis at the end (0.8.76): metric, min, max
+        from . import imu_analysis as IA
+        criteria = [dict(c) for c in t.criteria]
+        cf = ttk.LabelFrame(w, text="Pass / fail criteria - judged on the IMU analysis when the test ends (the g-force table, the attitude, the step response over the step moves)", padding=6)
+        cf.pack(fill="x", padx=8)
+        tv_crit = ttk.Treeview(cf, columns=("metric", "min", "max"), show="headings", height=3, selectmode="browse")
+        for c_, head, wid in (("metric", "METRIC", 520), ("min", "MIN", 90), ("max", "MAX", 90)):
+            tv_crit.heading(c_, text=head); tv_crit.column(c_, width=wid, anchor="w" if c_ == "metric" else "e", stretch=(c_ == "metric"))
+        tv_crit.pack(side="left", fill="x", expand=True)
+        def redraw_crit():
+            for i in tv_crit.get_children():
+                tv_crit.delete(i)
+            for k, c in enumerate(criteria):
+                tv_crit.insert("", "end", iid=str(k), values=("%s   [%s]   %s" % (c["metric"], IA.UNITS.get(c["metric"], ""), IA.LABELS.get(c["metric"], "")),
+                                                              "" if c.get("min") is None else "%g" % c["min"], "" if c.get("max") is None else "%g" % c["max"]))
+        cr = ttk.Frame(cf); cr.pack(side="left", fill="y", padx=(8, 0))
+        ttk.Label(cr, text="Metric").grid(row=0, column=0, sticky="w")
+        v_cmetric = tk.StringVar(value=IA.CATALOG[0][0])
+        cmb_metric = ttk.Combobox(cr, textvariable=v_cmetric, state="readonly", width=34, values=[k for k, _, _ in IA.CATALOG]); cmb_metric.grid(row=0, column=1, columnspan=4, sticky="w")
+        lbl_cunit = ttk.Label(cr, text="", foreground=MUTED); lbl_cunit.grid(row=1, column=1, columnspan=4, sticky="w")
+        def crit_info(*a):
+            lbl_cunit.configure(text="%s   [%s]" % (IA.LABELS.get(v_cmetric.get(), ""), IA.UNITS.get(v_cmetric.get(), "")))
+        cmb_metric.bind("<<ComboboxSelected>>", crit_info); crit_info()
+        ttk.Label(cr, text="min").grid(row=2, column=0, sticky="w", pady=(4, 0)); v_cmin = tk.StringVar(); ttk.Entry(cr, textvariable=v_cmin, width=8).grid(row=2, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(cr, text="max").grid(row=2, column=2, sticky="w", padx=(8, 2), pady=(4, 0)); v_cmax = tk.StringVar(); ttk.Entry(cr, textvariable=v_cmax, width=8).grid(row=2, column=3, sticky="w", pady=(4, 0))
+        def num(v):
+            s_ = v.get().strip()
+            return float(s_) if s_ else None
+        def add_crit():
+            try:
+                lo, hi = num(v_cmin), num(v_cmax)
+            except ValueError:
+                self._error("Criterion", "min and max must be numbers (or empty)"); return
+            if lo is None and hi is None:
+                self._error("Criterion", "give a min, a max or both"); return
+            criteria.append({"metric": v_cmetric.get(), "min": lo, "max": hi}); redraw_crit()
+        def remove_crit():
+            sel = tv_crit.selection()
+            if sel:
+                del criteria[int(sel[0])]; redraw_crit()
+        ttk.Button(cr, text="Add criterion", width=14, command=add_crit).grid(row=2, column=4, padx=(10, 2), pady=(4, 0))
+        ttk.Button(cr, text="Remove criterion", width=16, command=remove_crit).grid(row=2, column=5, pady=(4, 0))
+        redraw_crit()
+        # ---- the Monitor selection the test applies when it runs (0.8.79): the source, the signals, the window, the IMU's track mode
+        monitor = dict(getattr(t, "monitor", None) or {})
+        mf = ttk.LabelFrame(w, text="Monitor while the test runs - the source and signals the Monitor shows when the test starts (overrides the system configuration's selection)", padding=6)
+        mf.pack(fill="x", padx=8, pady=(4, 0))
+        lbl_mon = ttk.Label(mf, text="", foreground=MUTED); lbl_mon.pack(side="left", fill="x", expand=True)
+        def show_mon():
+            p = (self.monitor_panels() or [None])[0]
+            lbl_mon.configure(text=(p.describe_selection(monitor) if p is not None else "%s: %s" % (monitor.get("source", ""), ", ".join(monitor.get("signals") or []))) if monitor
+                              else "none: the Monitor keeps its selection (the system configuration's)")
+        def take_mon():
+            p = (self.monitor_panels() or [None])[0]
+            if p is None:
+                self._error("Monitor", "open the Monitor first: its selection is what the test takes"); return
+            monitor.clear(); monitor.update(p.selection()); show_mon()
+        def clear_mon():
+            monitor.clear(); show_mon()
+        ttk.Button(mf, text="Take the Monitor's selection", width=26, command=take_mon).pack(side="left", padx=(8, 2))
+        ttk.Button(mf, text="None", width=7, command=clear_mon).pack(side="left", padx=2)
+        show_mon()
         # ---- body: palette | arrows | step lists
         body = ttk.Frame(w, padding=8); body.pack(fill="both", expand=True)
         pal = ttk.LabelFrame(body, text="Available: actions, dwell, saved moves", padding=6); pal.pack(side="left", fill="y")
@@ -617,12 +1011,20 @@ class TestPagesMixin:
             s = Step({"move": "move", "cmove": "coupled_move"}.get(kind_, key), node=node, move_id=key if kind_ in ("move", "cmove") else "")
             if s.op == "sync":
                 s.params = {"label": v_sync.get().strip() or "A", "timeout_s": 30.0}
+            if s.op == "imu_track_save":
+                s.params = {"label": v_sync.get().strip() or "track"}                       # the label entry names the track file (0.8.97)
             if s.op == "dwell":
                 s.duration_s = num(v_dur, 2.0) if v_dur.get() not in ("", "-") else 2.0
             if s.op == "limits":
                 s.params = {"position_window_rad": 6.5}
             if s.op == "find_center":
                 s.params = {"fast": 45.0, "slow": 12.0, "slow_zone": 10.0}
+            if s.op == "monitor":                                                   # the step takes what the Monitor shows now (0.8.81)
+                p_ = (self.monitor_panels() or [None])[0]
+                s.params = {"selection": p_.selection()} if p_ is not None and p_.selection() else {}
+                if not s.params:
+                    self._error("Monitor step", "open the Monitor and pick the source and signals first: the step records what it shows")
+                    return
             if v_type.get() == "timed" and (s.op not in self.ACTIONS or s.op == "sync"):
                 s.start_s = num(v_start, 0.0)
             idx = len(steps) if at is None else at
@@ -653,7 +1055,7 @@ class TestPagesMixin:
         ttk.Label(fld, text="node").grid(row=0, column=0); v_node = tk.StringVar(value="1"); e_node = ttk.Entry(fld, textvariable=v_node, width=5); e_node.grid(row=0, column=1, padx=4)
         ttk.Label(fld, text="start (s)").grid(row=0, column=2, padx=(10, 0)); v_start = tk.StringVar(value="0.0"); e_start = ttk.Entry(fld, textvariable=v_start, width=8); e_start.grid(row=0, column=3, padx=4)
         ttk.Label(fld, text="duration (s)").grid(row=0, column=4, padx=(10, 0)); v_dur = tk.StringVar(value="2.0"); e_dur = ttk.Entry(fld, textvariable=v_dur, width=8); e_dur.grid(row=0, column=5, padx=4)
-        ttk.Label(fld, text="sync label").grid(row=0, column=6, padx=(10, 0)); v_sync = tk.StringVar(value="A"); e_sync = ttk.Entry(fld, textvariable=v_sync, width=6); e_sync.grid(row=0, column=7, padx=4)
+        ttk.Label(fld, text="label").grid(row=0, column=6, padx=(10, 0)); v_sync = tk.StringVar(value="A"); e_sync = ttk.Entry(fld, textvariable=v_sync, width=6); e_sync.grid(row=0, column=7, padx=4)
         lbl_hint = ttk.Label(fld, text="", foreground=MUTED); lbl_hint.grid(row=0, column=9, padx=12)
         self.lbl_node_map = ttk.Label(fld, text="", foreground=MUTED); self.lbl_node_map.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
         self._refresh_node_choices()
@@ -677,6 +1079,8 @@ class TestPagesMixin:
                     s.duration_s = 0.0 if (mv_ is not None and abs(d - mv_.timeout_s) < 1e-9) else d
                 if s.op == "sync":
                     s.params = {"label": v_sync.get().strip() or "A", "timeout_s": float(s.params.get("timeout_s", 30.0))}
+                if s.op == "imu_track_save":
+                    s.params = {"label": v_sync.get().strip() or "track"}
                 if v_type.get() == "timed":
                     s.start_s = float(v_start.get() or 0.0)      # every step, actions included: the engine starts each at its start_s
             except ValueError as e:
@@ -693,8 +1097,8 @@ class TestPagesMixin:
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
             e_dur.state(["!disabled"] if s.op in ("dwell", "move", "coupled_move") else ["disabled"])
             e_node.state(["disabled"] if v_type.get() == "parallel" else ["!disabled"])
-            v_sync.set(s.params.get("label", "A") if s.op == "sync" else v_sync.get())
-            e_sync.state(["!disabled"] if s.op == "sync" else ["disabled"])
+            v_sync.set(s.params.get("label", "A" if s.op == "sync" else "track") if s.op in ("sync", "imu_track_save") else v_sync.get())
+            e_sync.state(["!disabled"] if s.op in ("sync", "imu_track_save") else ["disabled"])   # the label entry: a sync's checkpoint, a track's file name
             e_start.state(["!disabled"] if v_type.get() == "timed" else ["disabled"])
             lbl_hint.configure(text={"system": "connect every ticked interface, load the system configuration (the one selected on the Connection page unless the step names one), select every motor",
                                      "dwell": "a dwell always has a duration", "move": "duration: how long a sine or sweep runs, or the timeout of a ramp/step; it overrides the move's own timeout for this step",
@@ -770,6 +1174,8 @@ class TestPagesMixin:
         def save():
             t.name, t.type, t.description, t.steps = v_name.get(), v_type.get(), txt_desc.get("1.0", "end").strip(), steps
             t.dut = Dut(name=v_dut.get().strip(), part_number=v_pn.get().strip(), require_serial=bool(v_sn.get()))
+            t.criteria = [dict(c) for c in criteria]
+            t.monitor = dict(monitor)
             if not t.description:                                               # a default description, editable later: what the test does in one line
                 kinds = [st.op for st in steps]
                 t.description = "%s: %d step%s (%s)%s." % (t.name or t.test_id, len(steps), "" if len(steps) == 1 else "s", ", ".join(dict.fromkeys(kinds)),
@@ -838,6 +1244,14 @@ class TestPagesMixin:
         if img is not None:
             b.configure(image=img)
 
+    def _home_button(self, b, enabled: bool):
+        """Enable or disable a home button, its icon dimmed with it (a ttk button does not grey its image by itself)."""
+        b.state(["!disabled"] if enabled else ["disabled"])
+        name = getattr(self, "home_icons", {}).get(b)
+        img = self._icon(name, dim=not enabled) if name else None
+        if img is not None:
+            b.configure(image=img)
+
     def _ibutton(self, parent, icon, text, cmd, style="TButton"):
         """Icon button with the text as a tooltip-ish label underneath (keeps the row short)."""
         f = ttk.Frame(parent)
@@ -866,10 +1280,14 @@ class TestPagesMixin:
                                     ("save", "Save", self._save_move_fields, "Green.TButton"), ("cancel", "Cancel", self._load_move_fields, "TButton")):  # noqa
             fr = self._ibutton(row0, icon, text, cmd, st); fr.pack(side="left", padx=3)
             self.move_buttons[icon] = fr.winfo_children()[0]
-        self.btn_find_home = ttk.Button(row0, text="Find Home", style="BigSel.TButton", command=self._find_center_now); self.btn_find_home.pack(side="left", padx=(16, 3))
-        self.btn_go_home = ttk.Button(row0, text="Go Home", style="BigGreen.TButton", command=self._go_home_now, state="disabled"); self.btn_go_home.pack(side="left", padx=3)
-        self.btn_find_home_all = ttk.Button(row0, text="Find Home All", style="BigSel.TButton", command=lambda: self._home_all("find")); self.btn_find_home_all.pack(side="left", padx=(12, 3))
-        self.btn_go_home_all = ttk.Button(row0, text="Go Home All", style="BigGreen.TButton", command=lambda: self._home_all("go"), state="disabled"); self.btn_go_home_all.pack(side="left", padx=3)
+        # the home buttons are icon buttons like Cancel - the glyph on the button, the name in small text under it - in the colors they
+        # had (Find: the page's button green, Go: the brighter green); the icon dims with the button (0.8.79)
+        fr = self._ibutton(row0, "find_home", "Find Home", self._find_center_now); fr.pack(side="left", padx=(16, 3)); self.btn_find_home = fr.winfo_children()[0]
+        fr = self._ibutton(row0, "go_home", "Go Home", self._go_home_now, "Green.TButton"); fr.pack(side="left", padx=3); self.btn_go_home = fr.winfo_children()[0]
+        fr = self._ibutton(row0, "find_home_all", "Find Home All", lambda: self._home_all("find")); fr.pack(side="left", padx=(12, 3)); self.btn_find_home_all = fr.winfo_children()[0]
+        fr = self._ibutton(row0, "go_home_all", "Go Home All", lambda: self._home_all("go"), "Green.TButton"); fr.pack(side="left", padx=3); self.btn_go_home_all = fr.winfo_children()[0]
+        self.home_icons = {self.btn_find_home: "find_home", self.btn_go_home: "go_home", self.btn_find_home_all: "find_home_all", self.btn_go_home_all: "go_home_all"}
+        self._home_button(self.btn_go_home, False); self._home_button(self.btn_go_home_all, False)
         self.btn_move_delete = ttk.Button(row0, text="Delete", style="Red.TButton", width=7, command=self._delete_move, state="disabled")
         self.btn_move_delete.pack(side="left", padx=8)
         self.btn_save_cfg_move = ttk.Button(row0, text="Save System Config", style="Green.TButton", width=18, command=self._save_syscfg, state="disabled")
@@ -965,6 +1383,10 @@ class TestPagesMixin:
             return
         vals = ["%s  %s  [%s]" % (m.move_id, m.name, m.kind) for m in self.moves.values()]
         self.cmb_moves["values"] = vals
+        try:
+            self.sidebar.sync_motors()                                  # the moves under the sidebar's Moves > motor (0.8.108)
+        except Exception:
+            pass
         n = self._an()
         c = self.runner.nodes.get(n) if hasattr(self, "runner") else None
         if c and c.center_rad is not None and self.runner._cal_valid(n):
@@ -1047,7 +1469,31 @@ class TestPagesMixin:
         if hasattr(self, "btn_move_delete"):
             self.btn_move_delete.state(["!disabled"] if saved else ["disabled"])
 
+    def pick_move(self, move_id):
+        """Pick a move on the Moves page by its id, as choosing it in the page's list does (the sidebar's Moves > motor > move,
+        0.8.108). False when the page has no such move."""
+        want = next((v for v in (self.cmb_moves["values"] or ()) if str(v).split("  ", 1)[0] == move_id), None)
+        if want is None:
+            self._refresh_moves()
+            want = next((v for v in (self.cmb_moves["values"] or ()) if str(v).split("  ", 1)[0] == move_id), None)
+        if want is None:
+            return False
+        self.v_move_sel.set(want)
+        self._load_move_fields()
+        return True
+
+    def picked_move_id(self):
+        """The id of the move showing in the Moves page's list, "" when none."""
+        try:
+            return str(self.v_move_sel.get()).split("  ", 1)[0].strip()
+        except Exception:
+            return ""
+
     def _load_move_fields(self):
+        try:
+            self.sidebar.select_page(self.step)                        # the sidebar's move row follows the page's list (0.8.108)
+        except Exception:
+            pass
         mv = self._selected_move()
         if mv:
             self._fields_from_move(mv)
@@ -1100,6 +1546,301 @@ class TestPagesMixin:
         self.log("test %s: motors resolved against %s: %s" % (t.test_id, os.path.basename(getattr(cfg, "path", "") or "the loaded configuration") or "the loaded configuration",
                                                               ", ".join("%s=node %d" % (s.motor, s.node) for s in t.steps if s.motor)))
         return missing
+
+    def _imu_zero_from_test(self, node, params, abort):
+        """The `imu_zero` test step, run from the engine thread: pick the IMU (params["imu"]: any / node / usb / sim), zero its attitude
+        where it is now (sensors.zero_imu, the same store as the Sensors page's Set zero) and reset the Monitor's IMU track and
+        g-force statistics, so the test's recording starts from the origin. Returns (ok, detail)."""
+        from . import sensors as S, config_pages as CP
+        page = self.page_widgets.get(CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
+        want = str(params.get("imu", "any") or "any").lower(); hold_s = float(params.get("hold_s", 1.5) or 1.5)
+        imus = list(getattr(page, "imus", []) or []) if page is not None else []
+        lx = getattr(self, "livox", None)
+        livox = list(lx.imus()) if lx is not None else []                          # the lidar's own IMU: "livox" (0.8.103), "livox_sim" / "livox_real" to say which
+        if want.startswith("livox"):
+            pick = [i for i in livox if want == "livox" or (i.sim is not None) == (want == "livox_sim")]
+            if want == "livox" and len(pick) > 1:                                  # both open: the one the test's Monitor selection names, else the real one
+                src = str((getattr(getattr(self.engine, "test", None), "monitor", None) or {}).get("source", ""))
+                pick = [i for i in pick if "imu:" + IMK(i) == src] or [i for i in pick if i.sim is None] or pick
+            if not pick:
+                return False, "imu_zero: no Livox IMU is connected (put a lidar_connect step before this one, or connect it on the Lidars page)"
+            imu = pick[0]
+            ok, detail, _info = S.zero_imu(imu, hold_s=hold_s, abort=abort, log=self.log)
+            if ok:
+                def put_lx():
+                    self._record_for_test(imu)
+                    for rec in self._imu_recorders():
+                        if rec.imu is imu or rec.key == IMK(imu):
+                            rec.reset()
+                self.ui_call(put_lx)
+            return ok, ("%s: %s" % (imu.host, detail)) if detail else imu.host
+        if not imus:
+            imus = S.find_imus(getattr(self, "motors", []) or [])
+            if not imus and getattr(self, "simulate", False) and page is not None:
+                try:
+                    self.ui_call(page.refresh); time.sleep(0.5); imus = list(page.imus)
+                except Exception:
+                    pass
+        boards = [i for i in imus if getattr(i, "kind", "") in ("vn100", "spi_imu")]
+        on_node = [i for i in boards if getattr(i, "host", "") == "node %d" % node]
+        usb = [i for i in imus if getattr(i, "kind", "") == "vn100_serial"]; sims = [i for i in imus if getattr(i, "kind", "") == "vn100_sim"]
+        pick = {"node": on_node, "usb": usb, "sim": sims, "any": on_node or boards or usb or sims}.get(want, [])
+        if not pick:
+            return False, "imu_zero: no IMU for '%s' (step node %d; IMUs known: %s)" % (want, node, ", ".join(getattr(i, "host", "?") for i in imus) or "none")
+        imu = pick[0]
+        if page is not None and getattr(page, "_busy", False):
+            return False, "imu_zero: the Sensors page is busy (%s)" % page._busy
+        ok, detail, info = S.zero_imu(imu, hold_s=hold_s, abort=abort, log=self.log)
+        if ok and page is not None:
+            def put():
+                try:
+                    if page.cur is imu:
+                        page._show_stored_mount(info["frame"])
+                    if getattr(imu, "serial_no", None) or getattr(imu, "serial", None):
+                        page.cur, keep = imu, page.cur
+                        try:
+                            page._mark("zero", {"before": info["before"], "after": info["after"], "by": "test step"})
+                        finally:
+                            page.cur = keep
+                    self._record_for_test(imu)                             # 0.8.104: an IMU a test zeroes is recorded and logged for the run
+                    for rec in self._imu_recorders():                      # the Monitor's recording of this IMU (every Monitor shows it)
+                        if rec.imu is imu or rec.key == IMK(imu):
+                            rec.reset()                                    # the track so far kept or dropped as Keep previous tracks says; velocity, position and the g-force statistics from the origin
+                except Exception as e:
+                    self.log("imu_zero: bookkeeping: %s" % e)
+            self.ui_call(put)
+        return ok, detail
+
+    def _record_for_test(self, imu):
+        """An IMU the running test uses (zeroed by imu_zero, connected by lidar_connect) is recorded and joins the run's IMU logs
+        (0.8.104), so a run with the VN-100 and the lidar's IMU leaves a log of each. Tk thread."""
+        if not getattr(self.engine, "running", False):
+            return None
+        try:
+            from .gui_monitor_panel import recorder_for
+            rec = recorder_for(self, imu)
+            self._imu_capture_add(rec); self._imu_capture_primary()
+            return rec
+        except Exception as e:
+            self.log("test: the IMU is not recorded: %s" % e)
+            return None
+
+    def _test_recorder(self, running_only=False):
+        """The IMU recording a test's log, criteria and track steps use (0.8.103): the one the running test's Monitor selection names
+        (its "monitor" source, "imu:<key>"), else the first the application holds - as before, when there was one IMU."""
+        recs = self._imu_recorders(running_only)
+        if not recs:
+            return None
+        src = str((getattr(getattr(self.engine, "test", None), "monitor", None) or {}).get("source", ""))
+        return next((r for r in recs if "imu:" + r.key == src), recs[0])
+
+    def _lidar_connect_from_test(self, node, params, abort):
+        """The `lidar_connect` test step (0.8.103), run from the engine thread: connect the Livox Mid-360 - the simulated one, which
+        rides the robot's chain at the Livox mount, or the one on the network - so its IMU can be zeroed, monitored and recorded.
+        params: lidar ("sim" / "real" / "auto": simulated under --sim, else real), lidar_ip, host_ip (else the system configuration's
+        lidars.livox, else the settings), mount ({"mount_mm", "mount_rpy_deg"}: the IMU's mount for this run, put into the robot
+        model). A lidar already connected is kept. The test's Monitor selection is applied again, now that its IMU is there, and the
+        test's IMU log follows it."""
+        from . import livox as LX, kinematics as K
+        lx = LX.manager(self)
+        want = str(params.get("lidar", "auto") or "auto").lower()
+        if want not in ("sim", "real", "auto"):
+            return False, "lidar_connect: lidar must be sim, real or auto (not '%s')" % want
+        key = ("sim" if getattr(self, "simulate", False) else "real") if want == "auto" else want
+        mount = params.get("mount")
+        if isinstance(mount, dict):
+            try:
+                K.set_mount(self, "livox", mount_rpy_deg=mount.get("mount_rpy_deg"), mount_mm=mount.get("mount_mm"))
+            except Exception as e:
+                return False, "lidar_connect: the mount is not usable (%s)" % e
+        notes = []
+        if not lx.is_open(key):
+            st = lx.settings()
+            try:
+                notes = lx.connect(host_ip=str(params.get("host_ip") or st.get("host_ip", "") or ""), lidar_ip=str(params.get("lidar_ip") or st.get("lidar_ip", "") or ""),
+                                   claim=bool(st.get("claim", True)), simulated=(key == "sim"), activate=False)
+            except Exception as e:
+                return False, "lidar_connect (%s): %s" % (key, e)
+        imu = lx.links[key]["imu"]
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0 and not imu.read().get("ok"):          # the IMU stream has to arrive
+            if abort is not None and abort.is_set():
+                return False, "aborted"
+            time.sleep(0.05)
+        if not imu.read().get("ok"):
+            return False, "lidar_connect (%s): connected, but the IMU sends no data (IMU data switched off in the lidar, or its data goes to another host)" % key
+        for n in notes:
+            self.log("lidar_connect: " + n)
+        done = threading.Event()
+        def put():
+            try:
+                t = getattr(self.engine, "test", None)
+                sel = dict(getattr(t, "monitor", None) or {})
+                if sel.get("source") == "imu:" + IMK(imu):
+                    self.apply_monitor_selection(sel, "lidar_connect")              # its IMU is there now: recorded, and every Monitor shows it
+                from .gui_monitor_panel import recorder_for
+                self._imu_capture_add(recorder_for(self, imu)); self._imu_capture_primary()   # recorded and logged, beside any other IMU of the run (0.8.104)
+            except Exception as e:
+                self.log("lidar_connect: bookkeeping: %s" % e)
+            finally:
+                done.set()
+        self.ui_call(put)
+        done.wait(5.0)
+        m = K.model_for(self, "livox")["imu"]
+        return True, "%s; IMU %s; mount %s mm, roll, pitch, yaw %s deg" % (lx.links[key]["label"], "imu:" + IMK(imu), [round(float(v), 1) for v in m["mount_mm"]],
+                                                                         [round(float(v), 1) for v in m.get("mount_rpy_deg", [0, 0, 0])])
+
+    def _metrics_from_test(self, eng):
+        """The analysis at the end of a test, for its pass / fail criteria (imu_analysis): the IMU recorded in an open IMU view, over
+        the window from the last imu_track_clear / imu_zero step that passed (else the test's start) to the end; the step response of
+        the IMU's attitude over every move step whose move is a step. {} when no IMU was recorded."""
+        from . import imu_analysis as IA
+        rec0 = self._test_recorder()
+        if rec0 is None or not eng.results:
+            return {}
+        hist = rec0.track.hist
+        self._imu_capture_primary()
+        cap = list(getattr(self, "_imu_capture", []) or [])
+        if cap:
+            class _Cap:                                                            # the run's own samples, with the history's rows() interface
+                def rows(self_, t_from=None, t_to=None, names=None):
+                    sel = [s for s in cap if (t_from is None or s["t"] >= t_from) and (t_to is None or s["t"] <= t_to)]
+                    keys = names or [k for k in (sel[0] if sel else cap[0]) if k not in ("t",)]
+                    return [s["t"] for s in sel], {k: [s.get(k, float("nan")) for s in sel] for k in keys}
+            hist = _Cap()
+        starts = [r.t_start for r in eng.results if r.t_start]
+        t_from = min(starts) if starts else None
+        for r in eng.results:
+            if r.status == "pass" and r.label.startswith(("imu_track_clear", "imu_zero")) and r.t_end:
+                t_from = r.t_end                                                  # the statistics start over there, as the Monitor's do
+        t, cols = hist.rows(t_from, None)
+        metrics = IA.imu_metrics(t, cols)
+        responses = []
+        for r in eng.results:
+            if r.index >= len(eng.test.steps):
+                continue
+            s = eng.test.steps[r.index]
+            mv = eng.moves.get(s.move_id) if s.op in ("move", "coupled_move") else None
+            if mv is None or getattr(mv, "kind", "") != "step" or not r.t_start or not r.t_end:
+                continue
+            ts, cs = hist.rows(r.t_start - 0.3, r.t_end)
+            idx = [i for i, ti in enumerate(ts) if ti >= r.t_start]
+            if len(idx) < 6:
+                continue
+            ch = IA.pick_attitude_channel(cs, idx)
+            resp = IA.step_response(ts, cs.get(ch, []), r.t_start)
+            if resp:
+                resp["channel"] = ch; resp["step"] = r.index + 1
+                t0c = getattr(self, "_imu_capture_t0", None)
+                if t0c:
+                    resp["t_s"] = round(r.t_start - t0c, 3); resp["hold_s"] = round(r.t_end - r.t_start, 3)   # on the IMU log's clock (the Analyze window's plot)
+                responses.append(resp)
+        if responses:
+            metrics.update(IA.step_metrics(responses))
+            metrics["step.responses"] = responses                                  # kept for the report (not a criterion)
+        return metrics
+
+    def _monitor_from_test(self, node, params):
+        """The `monitor` test step, run from the engine thread: every Monitor shows the step's selection (and the IMU it names is
+        recorded), as the test's own selection is applied at the start."""
+        sel = params.get("selection") if isinstance(params.get("selection"), dict) else params
+        if not isinstance(sel, dict) or not sel.get("source"):
+            return False, "monitor: the step carries no selection (add it from the editor's palette with the Monitor open)"
+        done = threading.Event(); opened = {}
+        def put():
+            try:
+                if params.get("open", True) and not self.monitor_panels():            # 0.8.97: the step launches the Monitor window when none is up
+                    try:
+                        self.open_monitor_window(); opened["yes"] = True
+                    except Exception as e:
+                        self.log("monitor step: the Monitor window did not open (%s); the IMU is recorded all the same" % e)
+                self.apply_monitor_selection(sel, "test step")
+            finally:
+                done.set()
+        self.ui_call(put)
+        if not done.wait(5.0):
+            return False, "the Monitor did not answer"
+        p_ = (self.monitor_panels() or [None])[0]
+        return True, "Monitor%s: %s" % (" opened" if opened else "", p_.describe_selection(sel) if p_ is not None else sel.get("source", ""))
+
+    def _imu_recorders(self, running_only=False):
+        """The IMU recordings the application holds (gui_monitor_panel.ImuRecorder): the Monitor's, shared by the page, the window and
+        the test's IMU log, criteria and track steps."""
+        from .gui_monitor_panel import recorders
+        return recorders(self, running_only)
+
+    def _imu_track_clear_from_test(self, node, params):
+        """The `imu_track_clear` test step, run from the engine thread: every IMU recording's tracks are cleared (the kept ones too) and
+        its velocity / position and g-force statistics start over. Nothing to do when no IMU is being recorded."""
+        recs = self._imu_recorders()
+        if not recs:
+            return True, "no IMU is being recorded (pick the IMU on the Monitor, or give the test a Monitor selection): nothing to clear"
+        done = threading.Event()
+        def put():
+            try:
+                for rec in recs:
+                    rec.clear_tracks(reset=True)
+                for p in self.monitor_panels():
+                    try:
+                        if p.is_imu:
+                            p.track3d.draw([], kept=())
+                    except Exception:
+                        pass
+            finally:
+                done.set()
+        self.ui_call(put)
+        if not done.wait(5.0):
+            return False, "the Monitor did not answer"
+        return True, "IMU tracks cleared; velocity, position and g-force statistics start over (%s)" % ", ".join(r.label for r in recs)
+
+    def _imu_track_save_from_test(self, node, params, path_fn):
+        """The `imu_track_save` test step (0.8.97), run from the engine thread: the IMU recording's track since the last imu_zero /
+        imu_track_clear goes to the run's folder as <start stamp>_<serial>_<label>_track_<NNN>.<ext> in the Settings page's track
+        format (params["label"]: find_home_all, sine_move, ...). The Monitor need not be open: the recording is."""
+        from . import appsettings as A
+        from . import trackfile as TF
+        from .gui_monitor_panel import save_track_file
+        recs = [r for r in (self._test_recorder(),) if r is not None]          # the test's IMU (0.8.103), as the log and the criteria
+        if not recs:
+            return False, "no IMU is being recorded (give the test a Monitor selection, or a monitor step, naming the IMU)"
+        label = str(params.get("label") or "track").strip() or "track"
+        fmt = A.get("track_format")
+        path = path_fn(label, TF.FORMATS.get(fmt, TF.FORMATS[TF.DEFAULT])["ext"])
+        out = {}
+        done = threading.Event()
+        def put():                                                                 # only the Monitor's settings are read on the GUI thread (0.8.99)
+            try:
+                panel = next((p for p in self.monitor_panels() if getattr(p, "is_imu", False) and getattr(p, "rec", None) is recs[0]), None)
+                out["rezero"] = bool(panel.var_rezero.get()) if panel is not None else False
+                out["lever"] = panel._lever_mm() if panel is not None else None
+            except Exception as e:
+                out["err"] = str(e)
+            finally:
+                done.set()
+        self.ui_call(put)
+        if not done.wait(10.0):
+            return False, "the Monitor did not answer"
+        if "err" in out:
+            return False, "track not saved: %s" % out["err"]
+        try:
+            out["n"], out["truth"] = save_track_file(self, recs[0], path, fmt, rezero=out["rezero"], lever_mm=out["lever"])   # the file is written here, on the engine's thread
+        except Exception as e:
+            return False, "track not saved: %s" % e
+        self.log("saved %d track points%s to %s (%s)" % (out["n"], " + the simulator's true path" if out["truth"] else "", path, TF.FORMATS[fmt]["label"]))
+        extra = []
+        from .gui_monitor_panel import imu_slug
+        for cap in (getattr(self, "_imu_caps", {}) or {}).values():                # 0.8.104: every other IMU of the run, as <label>_<kind>_<serial>_track
+            rec = cap["rec"]
+            if rec is recs[0]:
+                continue
+            try:
+                p2 = path_fn("%s_%s" % (label, imu_slug(rec.imu)), TF.FORMATS.get(fmt, TF.FORMATS[TF.DEFAULT])["ext"])
+                n2, _ = save_track_file(self, rec, p2, fmt, rezero=out["rezero"], lever_mm=None)
+                extra.append("%d points -> %s" % (n2, os.path.basename(p2)))
+                self.log("saved %d track points of %s to %s" % (n2, rec.label, p2))
+            except Exception as e:
+                self.log("track of %s not saved: %s" % (rec.label, e))
+        return True, "; ".join(["%d points -> %s" % (out["n"], os.path.basename(path))] + extra)
 
     def _system_setup_from_test(self, params):
         """The `system` test step, run from the engine thread: on the Tk thread connect every ticked
@@ -1570,7 +2311,7 @@ class TestPagesMixin:
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
         self._homing = True
-        self.btn_find_home.state(["disabled"]); self.btn_go_home.state(["disabled"])
+        self._home_button(self.btn_find_home, False); self._home_button(self.btn_go_home, False)
         self.log("Find Home (%s): searching for both end stops ..." % self._active_label())
         self._set_check_text([("Find Home (%s): starting" % self._active_label(), "info")])
         self._poll_runner_progress("Find Home")
@@ -1795,7 +2536,7 @@ class TestPagesMixin:
             self.log("%s: %s skipped (not enabled%s)" % ("Find Home All" if what == "find" else "Go Home All", mo["cfg"].label() if mo.get("cfg") else "node %d" % mo["node"], " or no center" if what == "go" else ""))
         self._homing = True
         for b in (self.btn_find_home, self.btn_go_home, self.btn_find_home_all, self.btn_go_home_all):
-            b.state(["disabled"])
+            self._home_button(b, False)
         ab = threading.Event(); self._move_abort = ab; self.move_gen = None
         name = "Find Home" if what == "find" else "Go Home"
         scope = why or "All"
@@ -1884,7 +2625,7 @@ class TestPagesMixin:
         ab = threading.Event(); self._move_abort = ab
         self.move_gen = None
         self._homing = True
-        self.btn_go_home.state(["disabled"]); self.btn_find_home.state(["disabled"])
+        self._home_button(self.btn_go_home, False); self._home_button(self.btn_find_home, False)
         self.log("Go Home (%s): ramping to center" % self._active_label())
         self._set_check_text([("Go Home (%s): ramping to the center" % self._active_label(), "info")])
         self._poll_runner_progress("Go Home")
@@ -1907,13 +2648,13 @@ class TestPagesMixin:
         if hasattr(self, "btn_go_home"):
             if getattr(self, "_homing", False):          # a Find Home / Go Home in progress keeps every home button greyed
                 for b in (self.btn_go_home, self.btn_find_home, self.btn_find_home_all, self.btn_go_home_all):
-                    b.state(["disabled"])
+                    self._home_button(b, False)
                 return
-            self.btn_go_home.state(["!disabled"] if have else ["disabled"])
-            self.btn_find_home.state(["!disabled"])
-            self.btn_find_home_all.state(["!disabled"])
+            self._home_button(self.btn_go_home, bool(have))
+            self._home_button(self.btn_find_home, True)
+            self._home_button(self.btn_find_home_all, True)
             any_cal = any(self.runner._cal_valid(mo["node"]) for mo in self.motors) if self.motors else have
-            self.btn_go_home_all.state(["!disabled"] if any_cal else ["disabled"])
+            self._home_button(self.btn_go_home_all, bool(any_cal))
 
     def _delete_move(self):
         mv = self.moves.get(self._edit_move_id) if self._edit_move_id else None

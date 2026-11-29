@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 1 - Running Tests (User Mode)
 
-*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.48, November 2026.*
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.106, November 2026.*
 
 ## 1. What AxonDrive is
 
@@ -47,9 +47,18 @@ The words are only the state; the solid button beside them is what you press. **
 2. If the test starts with a **system** step it will connect, load the bench configuration and select every motor by itself. If it does not, an engineer has to connect first (that is a developer-mode page); `tm01` has one.
 3. Press **Run**. The Progress table fills in: one row per step with STATUS (running, pass, fail, skipped, aborted) and DETAIL (what was measured). The outcome label next to the buttons shows RUNNING, then PASS, FAIL or ABORTED.
 4. **Stop** aborts the run: every motor is told to stop and the drives are disabled.
-5. At the end a result window appears: PASS in green or FAIL in red, the DUT and serial, test time, and for a FAIL the failed steps with what was measured. **Show Report** opens the CSV. **Test Next DUT** restarts the same test for the next unit; **Close** returns to the Test page.
+5. At the end a result window appears: PASS in green or FAIL in red, the DUT and serial, test time, and for a FAIL the failed steps with what was measured. **Show Report** opens the CSV. **Test Next DUT** goes straight on to Run for the same test (0.8.105): the serial prompt opens by itself, or the test starts at once when it asks for no serial; **Close** returns to the Test page.
 
 Serial numbers: a test can require a serial. If it does, a prompt asks for it before the run starts and it goes into the report file name and header.
+
+**Run # - many runs on one unit (0.8.105).** The serial prompt has a **Run #** box, 1 unless you change it. Set it to the number of times the test is to run in a row on this unit and press **RUN Test**: the runs follow one another with nobody at the screen. No result window appears between runs; the next run starts three seconds after the last one ended and the outcome label reads *running 4 of 50*. Each run is a complete run with its own folder, report and logs. The series ends:
+
+- after its last run;
+- when you press **Stop** - during a run (that run is ABORTED) or in the three seconds between two runs;
+- at an **E-stop**;
+- at the first run that does not pass. The box *stop the series at the first run that does not pass* in the prompt is ticked; an engineer may clear it for a soak test that is to run on and count its failures.
+
+The result window at the end shows the last run and the count of the series: *Series: 50 of 50 runs, 49 PASS, 1 not passed - runs 17*. The status log has one line per run.
 
 ## 5. Reading the result
 
@@ -60,7 +69,7 @@ Serial numbers: a test can require a serial. If it does, a prompt asks for it be
 1. **PASS** in green (FAIL in red, ABORTED in amber): every step on every node passed. On a FAIL the failed steps are listed with the measured value and the pass criterion.
 2. **DUT** name and part number from the test, the serial if one was entered, and node 1's identity as read from the firmware (Axon Linear, HW 6.2, firmware 1.7, PB320_03).
 3. **Test time, result and timestamp.** tm01 took 56.5 s: about 17 s to home the rotary, 30 s of sine, and the de-energize confirmations.
-4. **Test Next DUT** closes this window and runs the same test again for the next unit (asks for a serial if the test requires one).
+4. **Test Next DUT** closes this window and goes to Run for the same test: the serial prompt opens with the last serial selected (scan the next unit, or press Enter for the same one) and its Run # box at 1.
 5. **Show Report** opens the CSV: a header block (test, DUT, serial, start, duration) and one row per step with timing and detail.
 6. **Close** returns to the Test page with the Progress table still showing this run.
 7. **The report path:** axddata/<date_time>-<test id>-<test name>[-SN<serial>].csv, with a .json beside it carrying the raw step results.
@@ -76,9 +85,9 @@ Serial numbers: a test can require a serial. If it does, a prompt asks for it be
 
 Three motors: ML_001 and ML_002 (two coupled linears) and MR_003 (a rotary). The test connects and configures the bench, enables all three, has each find its end stops, waits until all three are ready, then runs a 30-second sine wave on all three at once with the two linears kept in step, and finally turns every drive off. PASS means every motor did every step. The sines are +/-10 mm and +/-10 deg with a 4 s period. See the RCM Test Fixture Script Guide for the details.
 
-## 7. The Monitor page
+## 7. The Monitor window
 
-The Monitor page plots the active motor's signals at 400 Hz (one tab per motor, plus "All motors" to overlay them): position, velocity, effort, or any PDO field you choose with **Signals to plot**. Use it while a test runs to see the sine waves and the effort they take. In **Signals to plot**, type part of a signal name in the Search box to show only those signals; the ticks of the others are kept. **Save CSV ...** writes the last two minutes of every signal to `monitor_data/` for analysis. **Read** (parameter or service by name) reads one value from the drive over SDO.
+The Monitor (always its own window beside the application window, so it never disturbs a running test; **Monitor** on the launch menu or in the sidebar) plots the signals of the source picked on its tabs: each motor at 400 Hz, **All motors** overlaid, and every IMU the bench knows - a board's, a VN-100 on USB. The list on the left is the signals of that source; the buttons above it keep the list short - **Physical**, **Mechanical**, **Electrical** ... for a motor, **Attitude**, **Rates**, **G force**, **Track** ... for an IMU - each listing one group (they tick nothing; the ticks are yours); **All** lists everything and **Search** narrows the list. Use it while a test runs to see the sine waves and the effort they take. The icon buttons work as the Move page's: Stop / Run plot, Newest, Zoom in / out, Clear plots, **Save CSV** (the last two minutes of every signal to `monitor_data/`). An IMU tab adds Stop / Start recording, Reset track and Rescan, the 3-D track beside the chart (hold the right mouse button and drag to turn it about what is on the screen, the left to move it, the scrollbars when zoomed in; the buttons under it give the six orthogonal views, the Home view and Save track) and, with a g-force channel ticked, the g-force table (per axis and the vector, gravity included and removed, instantaneous / minimum / maximum / average since Reset) under it. A test may carry its own Monitor selection: when it starts, the Monitor shows the source and signals the test's author chose.
 
 ## 8. If something goes wrong
 

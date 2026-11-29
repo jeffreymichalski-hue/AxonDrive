@@ -452,17 +452,23 @@ class MotionRunner:
             # so a threshold can be set from real runs (a healthy PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm).
             follow = mv.to_rad(mv.max_tracking) if getattr(mv, "max_tracking", 0.0) and mv.max_tracking > 0 else None
             off_since = None; worst = 0.0
+            pt_prev = None; el_prev = 0.0; stalls = 0; longest = 0.0; jump = 0.0
             while time.monotonic() - t0 < dur and not abort.is_set():
                 el = time.monotonic() - t0
                 pt = min(hi, max(lo, p0 + A * math.sin(w * el)))
+                p = m.position()
+                had = pt if pt_prev is None else pt_prev                # 0.8.100: the error is measured against the command the drive has HAD, not the one
+                if el - el_prev > 0.1:                                  # about to be sent: a host that stood still jumps the command, not the motor (a 0.3 s
+                    stalls += 1; longest = max(longest, el - el_prev)   # stall of the GUI process read as a 13 mm "tracking error" of a 10 mm sine)
+                    jump = max(jump, abs(pt - had))
+                el_prev = el; pt_prev = pt
                 m.set_targets(position_rad=pt, velocity_radps=A * w * math.cos(w * el), effort_nm=self._ff(mv, pt, center))
                 self._kick(m)
                 lost = self._drive_lost(m)
                 if lost:
                     return False, lost
-                p = m.position()
                 if p is not None and el > 0.5 * mv.period_s:
-                    err = abs(p - pt); worst = max(worst, err)
+                    err = abs(p - had); worst = max(worst, err)
                     if follow is not None and err > follow:
                         off_since = off_since or time.monotonic()
                         if time.monotonic() - off_since > 0.25:
@@ -473,10 +479,15 @@ class MotionRunner:
                         off_since = None
                 time.sleep(TICK_S)
             m.set_targets(position_rad=m.position() or p0, velocity_radps=0.0)
+            host = ""
+            if stalls:
+                host = "; the host stood still %d time(s), %.2f s at the longest (the command jumped %s)" % (stalls, longest, self._fmt(jump).lstrip("+"))
+                self.log("sine %s: the host stood still %d time(s) for more than 0.1 s, %.2f s at the longest - the command jumped %s; the tracking "
+                         "error is measured against the command the drive had, so this counts as host latency, not motor error" % (mv.move_id, stalls, longest, self._fmt(jump).lstrip("+")))
             if A > 0 and worst >= 0.9 * A:
-                return False, "motor did not follow the sine at all: worst tracking error %s of a %s amplitude (stalled, load not lifted, or disabled)" % (
-                    self._fmt(worst).lstrip("+"), self._fmt(A).lstrip("+"))
-            return (not abort.is_set()), ("sine ran %.1f s, worst tracking error %s" % (time.monotonic() - t0, self._fmt(worst).lstrip("+")))
+                return False, "motor did not follow the sine at all: worst tracking error %s of a %s amplitude (stalled, load not lifted, or disabled)%s" % (
+                    self._fmt(worst).lstrip("+"), self._fmt(A).lstrip("+"), host)
+            return (not abort.is_set()), ("sine ran %.1f s, worst tracking error %s%s" % (time.monotonic() - t0, self._fmt(worst).lstrip("+"), host))
         if mv.kind == "sweep":
             return self._sweep(mv, lo, hi, abort)
         return False, "unsupported kind %s" % mv.kind

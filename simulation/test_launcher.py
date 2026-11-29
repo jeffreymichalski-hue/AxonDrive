@@ -8,15 +8,15 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def test_menu_items_and_order():
-    assert [k for k, _ in L.MENU_ITEMS] == ["work", "test", "analyze", "configure", "settings", "help", "close"]
-    assert [n for _, n in L.MENU_ITEMS] == ["Work", "Test", "Analyze", "Configure", "Settings", "Help", "Close"]
+    assert [k for k, _ in L.MENU_ITEMS] == ["work", "test", "monitor", "analyze", "configure", "settings", "close", "help"]
+    assert [n for _, n in L.MENU_ITEMS] == ["Work", "Test", "Monitor", "Analyze", "Configure", "Settings", "Close", "Help"]
 
 
 def test_layout_tiles_inside_panel_and_apart():
     lay = L.layout()
     px0, py0, px1, py1 = lay["panel"]
     rects = list(lay["tiles"].values())
-    assert len(rects) == 7
+    assert len(rects) == 8
     for r in rects:
         assert px0 <= r[0] and r[2] <= px1 and py0 <= r[1] and r[3] <= py1
     for i, a in enumerate(rects):
@@ -41,7 +41,7 @@ def test_hit_testing():
 
 def test_every_page_renders_at_several_sizes():
     for size in ((1280, 800), (820, 560), (1900, 800), (700, 1000), (50, 50)):
-        for page in ("home", "work", "configure", "test", "analyze", "settings", "help"):
+        for page in ("home", "work", "configure", "test", "monitor", "analyze", "settings", "help"):
             for menu in (False, True):
                 for hover in (None, "logo", "tile:configure"):
                     im = L.render(size[0], size[1], page, menu, hover, simulate=True)
@@ -69,7 +69,7 @@ def test_apollo_picture_is_used_on_home_and_work_only():
 
 
 def test_coming_soon_pages():
-    assert set(L.COMING_SOON_PAGES) == set()                                           # Help and Analyze open windows
+    assert set(L.COMING_SOON_PAGES) == set()                                           # Help, Monitor and Analyze open windows (Analyze live since 0.8.81)
 
 
 def test_status_panel_layout_and_hit_testing():
@@ -102,7 +102,7 @@ def test_status_panel_is_small_and_sits_in_its_own_strip():
     for page in L.STATUS_PAGES:                                                                          # every page keeps the strip, so the panel is
         pim = L.render(1366, 700, page, False)                                                           # in view with a window open as well
         assert pim.crop((683, 700 - L.BOTTOM_H + 30, 1366, 700)).convert("L").getextrema()[0] > 150 or page == "settings", page    # the right half, where the panel is
-    assert set(L.STATUS_PAGES) >= {"home", "work", "configure", "test", "analyze", "help"}
+    assert set(L.STATUS_PAGES) >= {"home", "work", "configure", "test", "monitor", "analyze", "help"}
 
 
 def test_status_panel_renders_and_follows_the_snapshot():
@@ -287,7 +287,7 @@ def _src(name):
 
 def test_wiring_in_source():
     ls, gui, gt = _src("launch_screen.py"), _src("gui.py"), _src("gui_test.py")
-    assert 'COMING_SOON = ("work",)' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls
+    assert 'COMING_SOON = ("work",)' in ls and "self.app.open_help()" in ls and "self.app.open_monitor()" in ls and "self.app.open_analyze()" in ls
     assert 'self.app.open_app("developer", CP.PAGE["robots"])' in ls and 'self.app.open_app("user")' in ls      # Configure = developer, on the Robots page; Test = user
     assert "self.app._on_close()" in ls and "self.app.estop()" in ls                          # Close and the launch screen's E-STOP
     # Canvas.lift raises canvas items; the widget's own raise is Misc.lift - every lift in the file must be that one
@@ -298,7 +298,7 @@ def test_wiring_in_source():
         assert name in gui, name
     assert "except ImportError as e:" in gui and "traceback.print_exc()" in gui                 # a failed launch screen says why
     assert "self.launch.mode_changed(self.app_mode)" in gt
-    for need in ("def show_help(self, topic=None, query=None):", "win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)", "HelpFrame(win.body"):
+    for need in ("def show_help(self, topic=None, query=None):", "win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize(\"help\"))", "HelpFrame(win.body"):
         assert need in ls, need
     for need in ("def open_help(self, topic=None, query=None):", 'self.bind("<F1>", self._on_f1)', "def _on_f1(self, _e=None):"):
         assert need in gui, need

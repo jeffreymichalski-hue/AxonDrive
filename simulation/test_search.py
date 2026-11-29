@@ -29,9 +29,11 @@ def test_the_pages_use_it():
                  'self.var_test_q.trace_add("write", lambda *a: self._fill_tests())', "self.lbl_test_count"):
         assert need in gt, need
     assert "self.tests = Test.load_all(); self.moves = Move.load_all()\n        self._fill_tests()" in gt        # typing does not re-read the disk
-    for need in ("self.var_signal_q = tk.StringVar()", 'self.var_signal_q.trace_add("write", lambda *a: self._fill_signal_panel())',
-                 "cat = SIG.catalog(self.plot_vars.keys(), drive, q)", "No signals match."):
-        assert need in gui, need
+    mon = open(os.path.join(HERE, "src", "gui_monitor_panel.py"), encoding="utf-8").read()          # the Monitor's signal list (0.8.79)
+    for need in ("self.var_q = tk.StringVar()", 'self.var_q.trace_add("write", lambda *a: self._fill_signals())',
+                 "cat = SIG.catalog(self.motor_vars.keys(), drive, q)", "No signals match."):
+        assert need in mon, need
+    assert "var_signal_q" not in gui
 
 
 if __name__ == "__main__":

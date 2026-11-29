@@ -25,33 +25,32 @@ Each card shows a **photo** of the robot, the name, and the category with the nu
 Press **Connect** at the top right. When the buses have been scanned the **Robots page opens by itself** (in developer mode; in user mode the same setup happens without leaving the Test page). A line under the strip at the top says what was found, for example "Found 3 motors (linear PB320, linear PB320, rotary RB430)", and then:
 
 - **Exactly one saved configuration fits the motors found** (the same number, order, type and part). The robot is **identified**: its card is chosen, the file is loaded and the motors are selected, with no question. The line reads "Identified: Torso Arm - arm_rcm.json." and the status line "arm_rcm.json loaded for the Torso Arm. 3 of 3 motors selected."
-- **Several fit.** There is more than one version or make of the robot (or a file for it that no robot type owns). Nothing is loaded; the line lists the files that fit. If they all belong to one robot its card is chosen. Pick one (step 2 below) and press **Apply**, or use **Load file ...**.
-- **None fits.** The line says so. Choose the robot and **Save current as new ...** for the build on the bench, or **Load file ...** to use a file.
+- **Several fit.** There is more than one version or make of the robot (or a file for it that no robot type owns). Nothing is loaded; the line lists the files that fit. If they all belong to one robot its card is chosen. Pick one (step 2 below) and press **Apply**, or use **Browse ...**.
+- **None fits.** The line says so. Choose the robot, save the build on the bench with **Save as ...** and mark it with **Assign file ...**, or **Browse ...** to use a file.
 - **No motor was found.** Check the cables and the power, and press **Connect** again.
 
 ## 4. Setting up a robot by hand: choose, load, select
 
-The same three steps, when the automatic setup could not decide or you want a different configuration:
+The same two steps, when the automatic setup could not decide or you want a different configuration:
 
 1. **Choose the robot.** Click its card. The panel on the right shows its name and its system configurations.
-2. **Choose its system configuration.** Click one in the list. The panel says **Selected: ... Click 'Apply'**. Click the one marked **Current** and nothing is pending. **Discard** drops your choice.
-3. **Apply.** A message says what will change; confirm it. Apply **loads** the file and then **selects the motors**: every Axon found is ticked and read (the Select page's button, **Select and Read Node Information**), so the robot is ready to use. The status line says what happened, for example "arm_rcm.json loaded for the Torso Arm. 3 of 3 motors selected." The strip at the top then reads "3 motors found, 3 selected".
+2. **Choose its system configuration and Apply.** Click one in the list; the panel says **Selected: ... Click 'Apply'** (click the one marked **Current** and nothing is pending; **Discard** drops your choice). **Apply** A message says what will change; confirm it. Apply **loads** the file and then **selects the motors**: every Axon found is ticked and read (the Select page's button, **Select and Read Node Information**), so the robot is ready to use. The status line says what happened, for example "arm_rcm.json loaded for the Torso Arm. 3 of 3 motors selected." The strip at the top then reads "3 motors found, 3 selected".
 
-The **tick under the list**, *Also select the motors*, turns the second half off: Apply then only loads the file, and the **Select motors** button selects them when you want. The button also works on its own when the right configuration is already loaded.
+The **tick under the list**, *Also select the motors*, turns the second half off: Apply then only loads the file; tick it again and Apply to select the motors.
 
-**Load file ...** is the alternative to the cards: it opens a file dialog (in `systems/`, but any folder works) for **any** system configuration file, for a version or make that has no card of its own or a file kept elsewhere. If the file names a robot, that robot's card is chosen; otherwise the card that is selected is used. It asks first, loads the file like Apply, and selects the motors with the same tick. The **System config** box and its **Load** and **Browse ...** buttons at the foot of the page do the same for the files in `systems/`.
+**Assign file ...** is the alternative to the cards: it opens a file dialog (in `systems/`, but any folder works; a file from elsewhere is copied into `systems/`) and marks the file for the robot, so it gets a line in the list and can be applied.
 
 **The EtherCAT interfaces must be connected first**, because a configuration is matched against the motors found. If they do not match, the page says what differs and keeps what you had; nothing is selected. Nothing is written to the drives. The Select item stays in the sidebar for choosing motors by hand.
 
 ## 5. The motor names and the system configuration controls
 
-At the foot of the Robots page, under the cards, are the controls for the robot's profile: the **motors** found with a name box each and **Apply names**; the **System config** box (the files in `systems/`) with **Load** and **Browse ...**; **Save system config** and **Save as ...**, which write the current names, limits, move defaults, home speeds and couplings; and a line saying where the configuration came from ("3 motor(s): ML_001, ML_002, MR_003  source: arm_rcm.json"), with "[unsaved changes]" in orange while a Save is pending. They used to be on the Connection page.
+Under the configurations are the robot's profile controls: **Save** and **Save as ...** write the current names, limits, move defaults, home speeds and couplings to the robot's configuration in `systems/`, and the **motors** found have a name box each, taken when you save; a line says where the configuration came from ("3 motor(s): ML_001, ML_002, MR_003  source: arm_rcm.json"), with "[unsaved changes]" in orange while a Save is pending.
 
 ## 6. Giving a robot a configuration
 
 A robot with no configuration says so in the list. There are two ways to give it one:
 
-- **Save current as new ...** saves the configuration that is on the bench now, with the robot's name in it, under a name you choose in `systems/`. Connect and select the motors, set them up (names, limits, home, couplings), choose the robot card, then press it.
+- **Save as ...** saves the configuration that is on the bench now under a name you choose in `systems/`; then **Assign file ...** marks it for the robot.
 - **Assign file ...** marks a file that is already in `systems/` and not yet assigned to a robot (for instance an older bench file). Pick it from the list.
 
 **Unassign selected** takes the robot's name out of the selected file again; the file stays in `systems/`.
@@ -86,4 +85,4 @@ At the foot of the Robots page is **Select the EtherCAT Device Nodes**: every Ax
 
 ## The fleet
 
-AxonDrive announces itself on the local network every few seconds (id, type, the configuration loaded, a hash of it), so AxonFleet's **Scan** finds it and **Import new robots** adds it to the fleet without anyone typing an id or copying a key: the fleet hands the key to AxonDrive, which keeps it in `fleet.json` next to its settings. From then on AxonDrive reports what it is doing every 5 s (cycles, enabled drives, E-STOP, link, tests) and the fleet can send it a configuration, which lands in `systems/` and is announced in the Status Log and on this page; load it with **Load file ...**. Nothing is loaded or moved by the fleet itself. Every Status Log line is sent to the fleet as well (its Logs page keeps every session, searchable), and when a test ends its report and the Monitor's recording of every motor go to the fleet's Tests page, where the steps and the signals can be read later from anywhere. `AXONDRIVE_NO_FLEET=1` switches the link off; delete `fleet.json` to re-import.
+The system configuration also carries the robot IMU's orientation (`imus`, saved from the Sensors page). AxonDrive announces itself on the local network every few seconds (id, type, the configuration loaded, a hash of it), so AxonFleet's **Scan** finds it and **Import new robots** adds it to the fleet without anyone typing an id or copying a key: the fleet hands the key to AxonDrive, which keeps it in `fleet.json` next to its settings. From then on AxonDrive reports what it is doing every 5 s (cycles, enabled drives, E-STOP, link, tests) and the fleet can send it a configuration, which lands in `systems/` and is announced in the Status Log and on this page; load it with **Browse ...**. Nothing is loaded or moved by the fleet itself. Every Status Log line is sent to the fleet as well (its Logs page keeps every session, searchable), and when a test ends its report and the Monitor's recording of every motor go to the fleet's Tests page, where the steps and the signals can be read later from anywhere. `AXONDRIVE_NO_FLEET=1` switches the link off; delete `fleet.json` to re-import.

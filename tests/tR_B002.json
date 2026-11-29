@@ -3,10 +3,17 @@
   "name": "Step response: 5 deg steps with dwell",
   "description": "Rotary step response: 5 deg steps with dwells.",
   "type": "sequential",
+  "version": "",
+  "dut": {
+    "name": "Axon rotary actuator",
+    "part_number": "RB430-02",
+    "require_serial": false
+  },
   "steps": [
     {
       "op": "connect",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -15,6 +22,7 @@
     {
       "op": "select",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -23,6 +31,7 @@
     {
       "op": "enable",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -31,6 +40,7 @@
     {
       "op": "hold",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -39,6 +49,7 @@
     {
       "op": "move",
       "node": 1,
+      "motor": "",
       "move_id": "mR_B003",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -47,6 +58,7 @@
     {
       "op": "dwell",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 2.0,
       "start_s": 0.0,
@@ -55,6 +67,7 @@
     {
       "op": "move",
       "node": 1,
+      "motor": "",
       "move_id": "mR_B003",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -63,6 +76,7 @@
     {
       "op": "dwell",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 2.0,
       "start_s": 0.0,
@@ -71,6 +85,7 @@
     {
       "op": "hold",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
@@ -79,15 +94,27 @@
     {
       "op": "disable",
       "node": 1,
+      "motor": "",
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
       "params": {}
     }
   ],
-  "dut": {
-    "name": "Axon rotary actuator",
-    "part_number": "RB430-02",
-    "require_serial": false
+  "monitor": {
+    "source": "imu:serial:100426",
+    "group": "Attitude",
+    "signals": [
+      "att_pitch",
+      "att_roll",
+      "att_yaw"
+    ],
+    "window_s": 10.0,
+    "track_mode": "arm",
+    "lever_mm": [
+      0.0,
+      1200.0,
+      -150.0
+    ]
   }
 }

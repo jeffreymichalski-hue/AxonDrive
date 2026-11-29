@@ -44,9 +44,9 @@ class BannerHeader(tk.Frame):
     def _apply(self, w):
         if self.src is None:
             return
-        h = max(36, min(120, int(self.src.height * w / self.src.width)))
+        h = BN.compact_height(w)                                 # the compact banner (0.8.63), as the application's own
         try:
-            self._img = ImageTk.PhotoImage(self.src.resize((w, h), Image.LANCZOS))
+            self._img = ImageTk.PhotoImage(BN.render_sized(self.title, w, h))
             self.lbl.configure(image=self._img)
         except Exception:
             pass

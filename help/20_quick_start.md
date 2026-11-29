@@ -9,6 +9,7 @@
 3. Click a test. Its id tells you what it is for: `t...` rotary single-axis, `tL...` linear single-axis, `tm...` multi-axis.
 4. Press **Run**. The Progress table fills in. When it finishes a result window shows PASS in green or FAIL in red.
 5. **Show Report** opens the CSV; **Test Next DUT** runs the same test again for the next unit.
+6. **Many runs on one unit (0.8.105).** In the serial number dialog set **Run #** to how many times the test is to run in a row (1 unless changed). The runs follow one another without the result screen; the page reads *running 4 of 50*, **Stop** or an E-stop ends the series, and so does the first run that does not pass unless that box is cleared. The result screen at the end counts the series. Every run has its own folder under `test_results/`, so Analyze > Repeatability compares them.
 
 Stop the run with **Stop**; stop everything at once with **E-STOP**. The full story is in [Training, Part 1](Training_1_User_Mode.md).
 
@@ -16,7 +17,7 @@ Stop the run with **Stop**; stop everything at once with **E-STOP**. The full st
 
 1. Choose **Configure** on the launch screen. The list down the left is the sidebar ([The Configure Window](50_configure.md)).
 2. **Connect:** press **Connect** at the top right (with `--sim` the simulated buses are ticked by default; live, the wired ports are; the **Connection** item shows the interfaces). The state changes to **Connected - N bus(es)**.
-3. **Robots:** this page opens by itself. It identifies the robot from the motors found, loads its system configuration and selects the motors, and the state changes to **Connected - N motor(s)**. If more than one saved configuration fits, or none does, it says so: choose the robot and a configuration and press **Apply**, or **Load file ...**.
+3. **Robots:** this page opens by itself. It identifies the robot from the motors found, loads its system configuration and selects the motors, and the state changes to **Connected - N motor(s)**. If more than one saved configuration fits, or none does, it says so: choose the robot and a configuration and press **Apply**, or **Browse ...**.
 4. **Failsafes** (the limits): check each motor's limits, then **Apply limits**.
 5. **Motors**, tab **Enable**: enable a motor. Keep a hand near E-STOP.
 6. **Motors**, tab **Move**: try a small move, then Find Home.
@@ -29,7 +30,7 @@ Start `python run_axondrive.py --sim`, choose **Configure**, tick the simulator 
 
 ## 4. Choose the robot
 
-Open **Configure**, then **Robots** in the sidebar. Click the robot type (Torso Arm, A2 Biped, A2.5 Wheelbase, A3 or A3 Wheelbase), pick one of its system configurations and press **Apply** (or **Load file ...** for any file). The interfaces must be connected first; Apply selects the motors too. See [Robots](40_robots.md).
+Open **Configure**, then **Robots** in the sidebar. Click the robot type (Torso Arm, A2 Biped, A2.5 Wheelbase, A3 or A3 Wheelbase), pick one of its system configurations and press **Apply** (or **Browse ...** for any file). The interfaces must be connected first; Apply selects the motors too. See [Robots](40_robots.md).
 
 ## 5. Change a setting
 

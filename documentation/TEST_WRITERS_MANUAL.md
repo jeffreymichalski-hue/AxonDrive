@@ -1,6 +1,6 @@
 # AxonDrive Test Writer's Manual
 
-*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.48.*
+*For engineers writing moves and tests directly in JSON. AxonDrive 0.8.100.*
 
 AxonDrive runs **tests**, which are sequences of **primitives** and **moves**, against one or more
 EtherCAT actuator nodes. Both tests and moves are plain JSON files in the project directory, so
@@ -14,7 +14,15 @@ engine reads and writes, their units and semantics, and how a test executes.
   moves/          mR_B001.json, mR_B002.json ...   one Move per file, named <move_id>.json
   tests/          tR_B001.json, tR_B002.json ...   one Test per file, named <test_id>.json
   nodes.json                                 per-node calibration written by find_center
-  axddata/        20261023_101047-tR_B001-Bench_smoke.csv  one report per run: .csv (auto-saved), .json, .txt
+  test_results/   20261127_093012_SN0042_017_PASSED/    one folder per run (0.8.97; _PASSED / _FAILED appended when it ends, 0.8.99), every file in it <start stamp>_<serial>_<what>_<run no>.<ext>:
+                    ..._report_017.csv, .json           the report
+                    ..._status_log_017.txt              the status log as it stands when the run ends
+                    ..._ML_001_monitor_017.csv ...      the 400 Hz telemetry of every motor for the whole run
+                    ..._report_analysis_017.json        the tracking-error analysis of those recordings (0.8.100)
+                    ..._imu_monitor_017.ulg, .csv       every IMU sample of the run
+                    ..._find_home_all_track_017.csv     the tracks the test's imu_track_save steps name (<label>_track)
+                  the run number counts every run on the computer (run_counter.txt); the test id stands in for a serial the test does not ask for.
+                  (axddata/ and imu_data/ hold the reports and IMU logs of earlier versions.)
 
   monitor_data/   CSV exports of the 400 Hz telemetry history
   status_logs/    saved Status Log text
@@ -61,7 +69,7 @@ a linear node. Reports use the node's units from its center.
 
 **All motors, mixed view.** On the Move page the All motors box runs every manual move (jog, sine,
 step, ramp, sweep) on every enabled motor at once, the other motors moving the same percentage of
-their travel as the active one. On the Monitor page the last tab, All motors, overlays the selected
+their travel as the active one. On the Monitor the All motors tab overlays the selected
 signals from every motor, one band per motor and signal, each on its own bus clock.
 
 **Several buses.** With more than one NIC ticked on the Connect page, each gets its own EtherCAT
@@ -281,6 +289,8 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | `type` | `sequential`, `parallel` or `timed` (see 4.3) |
 | `dut` | What is under test (see 4.2a); optional |
 | `steps` | Ordered list of step objects |
+| `criteria` | Pass / fail criteria judged on the IMU analysis when the test ends (see 4.5); optional |
+| `monitor` | The Monitor selection the test applies when it runs (see 4.6); optional. A `monitor` step switches it during the run |
 
 ### 4.2a DUT block
 
@@ -295,8 +305,8 @@ move that would fail them still runs, with the master clamping what it can. Writ
 | `require_serial` | `true`: pressing **Run** opens a modal dialog showing the DUT name and part number and asking for the serial number, typed or scanned (a barcode scanner types it and sends Enter, which also runs). **Cancel** abandons the run. `false`: the test runs without asking. |
 
 The serial number is written into every report (CSV header rows `dut_name`, `dut_part_number`,
-`dut_serial`; the JSON `dut` object; the text rendering) and appended to the report file name as
-`-SN<serial>`, so results for one unit can be found by name. Tests for a bench rig or a fixture
+`dut_serial`; the JSON `dut` object; the text rendering) and is the second part of every file name of the run
+(`test_results/<start stamp>_<serial>_<run no>/<start stamp>_<serial>_<what>_<run no>.<ext>`, 0.8.97), so the files of one unit can be found by name. Tests for a bench rig or a fixture
 rather than a tracked unit leave `require_serial` false.
 
 ### 4.2 Step object
@@ -323,11 +333,79 @@ rather than a tracked unit leave `require_serial` false.
 | `hold` | Locks the joint at its current position. | `kp`, `kd` (default: last used, or 150 / 1.25) |
 | `halt` | Stops any running generator and holds. | — |
 | `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
+| `imu_zero` | (`imu: livox` zeroes the Livox Mid-360's IMU a `lidar_connect` step connected - `livox_sim` / `livox_real` when both are open; 0.8.103.) Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Monitor's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
+| `lidar_connect` | Connects the Livox Mid-360 and its IMU (0.8.103), so the IMU can be zeroed (`imu_zero` with `imu: livox`), shown on the Monitor and recorded for the test's IMU log and criteria. `lidar`: `sim` - the simulated lidar, which rides the robot's chain at the Livox mount; `real` - the lidar on the network (address from `lidar_ip`, else the system configuration's `lidars.livox`, else the settings file); `auto` - the simulated one under `--sim`, the real one otherwise. `mount` is the IMU's mount the test runs with, put into the robot model (`robot_model.imus.livox`): `mount_mm` [x, y, z] in the robot frame and `mount_rpy_deg` [roll, pitch, yaw] from level. A lidar that is already connected is kept. The step fails when the lidar does not answer or sends no IMU data. Needs the GUI. A setup step like `system` and `imu_zero`: in a parallel or timed test it runs first, in file order - put it after `system` and before the Livox `imu_zero`. When the test's Monitor selection names this lidar's IMU (`imu:serial:<the lidar's serial number>`; the simulated lidar is `47MCPSIM000001`) the selection is applied again once the lidar is connected, and the run's IMU log, criteria and track files are that IMU's. | `lidar` (`sim` / `real` / `auto`), `lidar_ip`, `host_ip`, `mount` |
+| `monitor` | Switches every Monitor to the step's selection (`params.selection`, as Save to Test writes it): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81); opens the Monitor window when none is up (0.8.97; `open: false` leaves it closed - the IMU named is recorded either way). The editor's palette records what the Monitor shows when the step is added | `selection`, `open` |
+| `imu_track_clear` | Clears the Monitor's IMU tracks (the kept ones too) and starts its velocity / position and g-force statistics over; the IMU's own zero is not touched. A lane step: it runs where it is put - after the home, before the moves under test (in a parallel test put it after the sync that follows both homes). Passes with nothing to do when no IMU is being recorded. | — |
+| `imu_track_save` | Saves the Monitor's IMU track since the last `imu_zero` / `imu_track_clear` to the run's folder as `<start stamp>_<serial>_<label>_track_<run no>.<ext>` in the Settings page's track format (0.8.97): `find_home_all` after the sync that follows both homes, `sine_move` after the moves. The Monitor need not be open - the recording is; fails when no IMU is being recorded. The editor's label entry names it. | `label` |
 | `deenergize` | Disables the drive and **waits for the firmware to confirm MOTOR_DISABLED**; passes only on confirmation. Use it as the last step when the test must be known to have left the motor off. | `timeout_s` (default 3) |
 
 Steps run against whichever master is current: a test that starts with `connect` and `select` is
 self-contained; one that omits them assumes the GUI has already connected (the **Connect** button at the top right of the frame, which also
 selects the motors; **Disconnect** stops a running test). For User mode write self-contained tests.
+
+### 4.5 Pass / fail criteria on the analysis
+
+A test can carry `criteria`: a list of `{"metric": name, "min": number or null, "max": number or null}`. When the test ends (not when it
+is aborted), AxonDrive analyzes the IMU the Monitor is recording (its tab picked on the Monitor, or named in the test's `monitor` selection) over the
+window from the last `imu_track_clear` / `imu_zero` step that passed to the end, and the step response of the IMU's attitude over every
+`move` / `coupled_move` whose move is a `step`. Each criterion becomes a result row after the steps - `criterion: <label>`, pass or
+fail, with the value and the bound in its detail - and a failing criterion fails the test. A criterion whose metric could not be
+measured (no IMU recorded, no step move) fails as *not measured*. The editor's **Pass / fail criteria** panel adds and removes them
+(the metric from a list, min and / or max); the report's text shows the g-force table and the step table under the steps, and the
+`.json` carries `criteria` and `metrics`.
+
+The metrics (`src/imu_analysis.py`, `catalog()`):
+
+| Metric | Meaning | Unit |
+|---|---|---|
+| `imu.g.{x,y,z,vec}.{max,min,mean,range}` | the g force as the accelerometer reads it (gravity included) | g |
+| `imu.gl.{x,y,z,vec}.{max,min,mean}` | the linear g force (gravity removed: the shaker's figure) | g |
+| `imu.att.{pitch,roll,yaw}.{max,min,mean,range}` | the attitude as the IMU reports it (zero corrected) | deg |
+| `imu.rate.{x,y,z,vec}.{max,min,mean}` | the angular velocity | deg/s |
+| `step.rise_s.{max,min,mean}` | rise time, 10 to 90 % of the change | s |
+| `step.peak_s.{...}` | time to the peak | s |
+| `step.overshoot_pct.{...}` | overshoot, % of the change (0 when none) | % |
+| `step.settle_s.{...}` | settling time: the last time the attitude leaves a +-2 % band around its final value | s |
+| `step.sse_deg.{...}` | the peak-to-peak of the last 0.3 s (how quiet it is at the end) | deg |
+| `step.peak_deg.{...}`, `step.final_deg.{...}` | the peak and the final value of the attitude | deg |
+| `step.count`, `imu.samples` | how many step responses / IMU samples were measured (a test can require them) | - |
+
+The `step.*` figures are taken over every step move of the test - max is the worst repeat, min the best, mean the average - so a test with
+three or six repeated steps is judged on all of them. The attitude channel is the one that swings most during the move (pitch for the
+RCM fixture's rotary). A step move for this analysis should hold its target for the whole response: `completion: continuous` with
+`timeout_s` of a few seconds (`mS_R001` / `mS_R002` and `mS_L001` / `mS_L002`: +-5 deg and +-5 mm, held 3 s). The step tests `tS_R001`
+(rotary) and `tS_L001` (coupled linears) run three +5 / -5 pairs after `imu_zero`, home and `imu_track_clear`, with criteria on the
+overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
+linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar). It names
+`arm_rcm_R1_L2_L3.json` - the rig's wiring, the rotary on node 1 - so the system step refuses it where the motors come up in another
+order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.96) is the same fifteen steps with the coupled
+linears on nodes 1 and 2 and the rotary on node 3, naming `arm_rcm.json`: the one to run under `--sim`.
+
+### 4.6 The Monitor selection of a test
+
+A test can carry `monitor`: the Monitor's selection, written by the Monitor's **Save to Test** button (enabled while a test is chosen in
+the Test page's list) or taken by the editor's **Monitor while the test runs** panel (**Take the Monitor's selection**; **None** drops it).
+Every test shipped carries one: the simulated rotary's board IMU (`imu:serial:100425`), the Attitude group and the three zero-corrected
+attitude channels, so a run under `--sim` shows the IMU riding the motor; on a rig without that IMU the selection waits for it. When the test is run, every Monitor open shows that source and those signals
+in place of the system configuration's selection, and the IMU it names is recorded even with no Monitor open - the run's IMU log
+and criteria then have their recording. The object is what the Monitor's **Save Config** writes into the system configuration:
+
+```json
+"monitor": {"source": "imu:serial:100426", "group": "G force", "signals": ["g_x", "g_y", "g_z", "g_vec"], "window_s": 10.0,
+            "selections": {"imu:serial:100426": {"shown": ["g_x", "g_y", "g_z", "g_vec"], "hidden": ["att_pitch"]},
+                           "motor:MR_003": {"shown": ["position_rad", "actuator__velocity__fxp_radps"], "hidden": []}},
+            "selection_list": false, "track_mode": "shaker", "lever_mm": [300, 0, 0], "keep_tracks": false, "track_3d": true, "track_rezero": false}
+```
+
+A `monitor` **step** carries the same object in `params.selection` and applies it when it runs (`tD_TORSO_001` uses three: the linear motor for the bow steps, the rotary for the hip steps, All motors at the end). `source` is the tab in front: `motor:<motor id>` (the id in the system configuration, `MR_003`, `ML_001` ...), `all` (every motor
+overlaid) or `imu:<key>` (`serial:<serial number>` for a VN-100 and the simulated IMUs, `host:<node>` for a board IMU without one);
+`group` is the group button (`""` for All); `selections` is every source's selection - `shown` is plotted, `hidden` is kept in the
+Monitor's selection list but off the chart - with the history keys as names (a motor's PDO field names, an IMU's channel names:
+`att_pitch`, `rate_x`, `g_vec`, `pos_x` ...); `signals` repeats the shown list of `source` (a file with `signals` and no `selections`,
+from 0.8.79, still applies). The last five are an IMU's: the track mode, the arm mode's lever in the robot frame (mm; the IMU's mount by
+default), Keep previous tracks, the 3-D track box and Re-zero at home (0.8.84: off, the track is drawn where the IMU is, the origin at
+the hip axis). A source that is not connected when the test starts is shown when it appears.
 
 ### 4.3 Test types
 
@@ -393,7 +471,10 @@ keeps holding where the ramp ended.
 `min_bus_voltage_v` limit (supply droop or a supply in current limit; set it on the Limits page, 0 = not checked), or a
 motor not following its sine: a sine move's `max_tracking` (units; 0 = off) is the lag behind the command, held for
 0.25 s after the first half period, that fails the move. Every sine step reports its worst tracking error, so set
-`max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy).
+`max_tracking` from measured runs (a PB320 at Kp 20000 lags a 10 mm, 4 s sine by 2-3 mm when healthy). The lag is
+measured against the command the drive has had, not the one about to be sent (0.8.100): when the host itself stands
+still (the GUI process busy; 0.3 s seen in `--sim`), the command jumps, the motor does not, and the step's detail says
+*the host stood still n time(s), x s at the longest* - host latency, logged as such, not motor error.
 
 ### Per-motor Move page defaults
 
@@ -494,7 +575,20 @@ of the same content beside it (the text shown in the Results dialog).
 }
 ```
 
-`outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`.
+When an IMU is being recorded during the run (its tab picked on the Monitor, or named in the test's `monitor` selection), the run's IMU samples are written as `imu_data/<same stem>.ulg` (ULog: QGroundControl, Flight Review, PlotJuggler, pyulog; topics vehicle_attitude, vehicle_angular_velocity, sensor_combined, vehicle_local_position and axondrive_imu with every recorder channel; the steps as logged lines) and `.csv` beside it. `outcome` is `PASS` when every step passed, `ABORTED` if the run was stopped, otherwise `FAIL`. A test with `criteria` has one result row per criterion after the steps (`criterion: ...`) and `criteria` / `metrics` objects beside `steps`; a failing criterion makes the outcome `FAIL`.
+**More than one IMU in a run (0.8.104).** Every IMU a run uses is recorded and logged: the IMU the test's `monitor` selection names (the test's IMU: the criteria and the step responses are its), any IMU an `imu_zero` step zeroes, and the lidar's IMU a `lidar_connect` step connects. The test's IMU is written as `<run>_imu_monitor_<NNN>.ulg` / `.csv` as before; each other IMU as `<run>_imu_<kind>_<serial>_monitor_<NNN>` (`imu_vn100_100426_monitor`, `imu_livox_47MCP370030100_monitor`). An `imu_track_save` step writes a track for each: `<label>_track` for the test's IMU and `<label>_<kind>_<serial>_track` for the others (an IMU no Monitor shows is tracked in the test IMU's track mode, on its own mount). The report says which is which:
+
+```json
+"imus": [
+  {"key": "serial:47MCP370030100", "short": "Livox Mid-360 IMU 47MCP370030100", "label": "Livox Mid-360 IMU - Ethernet, lidar at 192.168.1.3 (serial 47MCP370030100)",
+   "slug": "livox_47MCP370030100", "primary": true, "monitor": "imu", "track_mode": "arm", "mount_mm": [0, 1000, -100], "mount_rpy_deg": [45, 0, 270], "samples": 6245},
+  {"key": "serial:100426", "short": "VectorNav VN-100 100426", "slug": "vn100_100426", "primary": false, "monitor": "imu_vn100_100426", "track_mode": "arm",
+   "mount_mm": [0, 1200, -150], "mount_rpy_deg": [270, 0, 90], "samples": 6240}
+]
+```
+
+Each IMU log also carries three channels made for comparing IMUs, `link_pitch`, `link_roll`, `link_yaw` (degrees): the attitude of the link the IMU rides on, in the robot frame, worked out from the IMU's own attitude, its mount in the robot model and the joints' positions when its track was last reset. Two IMUs on the same link report the same three angles whatever their mounts and zeros; they are empty when no motor's center is known. The Analyze window's Repeatability tab names every IMU, compares each with itself over the runs, and compares the IMUs of a run with each other.
+
 Step `status` is one of `pass`, `fail`, `skipped`, `aborted`. Details for moves report positions in
 radians (the master's unit); the degree equivalent is radians × 57.3.
 
@@ -532,7 +626,7 @@ the next free id, and any referenced move file found beside the imported file is
 
 ## Session Recording and Analysis
 
-From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `reports/<test stem>_monitor_<motor>.csv` beside the report (one column per telemetry and command field, relative time), and analyzed when the test ends into `<test stem>_analysis.json`: per signal min, max, mean, RMS, standard deviation and peak to peak, and the tracking error (max, RMS, mean) of position, velocity and effort against their commands. The Status Log prints one line per motor. The same files, the analysis and a 50 Hz copy of the recordings are sent to AxonFleet with the result. `src/analysis.py` recomputes the analysis from a recording: `python -c "from src.analysis import analyze_file; print(analyze_file('reports/x_monitor_ML_001.csv', 'linear'))"`.
+From 0.8.24 every motor is recorded for the whole of a test at 400 Hz, into `reports/<test stem>_monitor_<motor>.csv` beside the report (one column per telemetry and command field, relative time; from 0.8.86 the last two columns, `t_mono_s` and `t_epoch_s`, are the host's monotonic clock and Unix seconds, the same two the IMU log `imu_data/<stem>.csv` and the Monitor's Save track carry, so the recordings of one run line up to the sample), and analyzed when the test ends into `<test stem>_analysis.json`: per signal min, max, mean, RMS, standard deviation and peak to peak, and the tracking error (max, RMS, mean) of position, velocity and effort against their commands. The Status Log prints one line per motor. The same files, the analysis and a 50 Hz copy of the recordings are sent to AxonFleet with the result. `src/analysis.py` recomputes the analysis from a recording: `python -c "from src.analysis import analyze_file; print(analyze_file('reports/x_monitor_ML_001.csv', 'linear'))"`.
 
 
 ## Test Version

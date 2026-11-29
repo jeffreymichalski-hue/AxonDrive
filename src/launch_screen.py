@@ -20,7 +20,7 @@ from . import theme as T
 from . import winframe as W
 
 COMING_SOON = ("work",)
-TITLES = {"configure": "Configure", "test": "Test", "analyze": "Analyze"}
+TITLES = {"configure": "Configure", "test": "Test"}
 POLL_MS = 250
 GRIP, CORNER, TITLE_H = 5, 14, 32
 MIN_W, MIN_H = 960, 680
@@ -30,7 +30,7 @@ class FloatingWindow(tk.Frame):
     """A window inside its parent: title bar to move, edges and corners to resize, Fit and Home buttons.
     The application's widgets are built in .body."""
 
-    def __init__(self, parent, bounds, on_home, fit_bounds=None):
+    def __init__(self, parent, bounds, on_home, fit_bounds=None, on_minimize=None):
         super().__init__(parent, bg=T.EDGE, bd=0, highlightthickness=0)
         self._bounds = bounds                              # callable: (x0, y0, x1, y1) the window may be moved and resized within: the whole frame
         self._fit_bounds = fit_bounds or bounds            # callable: where the default size and Fit put it: the frame above the status panel's strip
@@ -46,6 +46,8 @@ class FloatingWindow(tk.Frame):
         self.lbl_hint = tk.Label(self.bar, text="", bg=T.TITLE_BG, fg=T.MUTED, font=("TkDefaultFont", 9))
         self._bar_button("home", on_home, "Home - back to the launch screen")
         self._bar_button("fit", self.toggle_fit, "Fit to the frame / restore")
+        if on_minimize is not None:
+            self._bar_button("minimize", on_minimize, "Minimize - down to an icon on the desktop")
         self.lbl_hint.pack(side="right", padx=(0, 8))
         self.body = tk.Frame(self, bg=T.BG, bd=0, highlightthickness=0)
         self.body.pack(fill="both", expand=True, padx=GRIP, pady=(0, GRIP))
@@ -91,29 +93,43 @@ class FloatingWindow(tk.Frame):
         self.place(x=x, y=y, width=w, height=h)
 
     def default_rect(self):
+        """How a window opens: filling the frame's height, up and to the left of the status panel (0.8.63; 0.8.60 filled the width above
+        the panel's strip instead), so the Test page's Progress list, the Sensors page's live view and the status panel's E-STOP are all in
+        view. The centered three-quarter size is the alternative the Fit button toggles to."""
+        return W.clamp_rect(W.fit_rect(self._fit_bounds()), self._bounds(), MIN_W, MIN_H)
+
+    def compact_rect(self):
         b = self._fit_bounds()
         return W.clamp_rect(W.centered_rect(b, 0.75), self._bounds(), MIN_W, MIN_H)
 
     def apply_default(self):
-        """Three quarters of the frame, centered (how a window opens)."""
+        """Fill the frame above the status strip (how a window opens)."""
         self.mode = "default"
         self.apply(self.default_rect())
 
     def fit(self):
-        """Fill the frame."""
+        """Fill the frame (the same rectangle as the default since 0.8.60; kept for the callers that ask for it by name)."""
         self.mode = "fit"
         self.apply(W.clamp_rect(W.fit_rect(self._fit_bounds()), self._bounds(), MIN_W, MIN_H))
 
+    def compact(self):
+        """Three quarters of the frame, centered."""
+        self.mode = "compact"
+        self.apply(self.compact_rect())
+
     def toggle_fit(self):
-        """The Fit button and a double-click on the title bar: fill the frame, or go back to the default size."""
-        self.apply_default() if self.mode == "fit" else self.fit()
+        """The Fit button and a double-click on the title bar: the centered three-quarter size, or back to filling the frame."""
+        self.compact() if self.mode in ("default", "fit") else self.fit()
 
     def refit(self):
-        """The frame changed size: a default window stays 3/4 and centered, a fitted one fills it, a moved or resized one stays inside."""
+        """The frame changed size: a default or fitted window keeps filling it, a compact one stays 3/4 and centered, a moved or resized
+        one stays inside."""
         if self.mode == "default":
             self.apply_default()
         elif self.mode == "fit":
             self.fit()
+        elif self.mode == "compact":
+            self.compact()
         else:
             self.apply(W.clamp_rect(self.rect, self._bounds(), MIN_W, MIN_H))
 
@@ -158,8 +174,12 @@ class LaunchOverlay:
         self._pending = None
         self.backdrop = tk.Canvas(app, bg=T.BG, highlightthickness=0, bd=0)
         self._image_item = self.backdrop.create_image(0, 0, anchor="nw")
-        self.window = FloatingWindow(app, self._bounds, self.go_home, self._fit_bounds)
+        self.window = FloatingWindow(app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize("main"))
         self.body = self.window.body                 # the application's widgets are built in here
+        self.minimized = []                          # the windows minimized to icons on the desktop, in the order they went down: "main", "help", "settings"
+        self._min_labels = {}
+        self._min_icons = {}
+        self._min_page = None                        # the page the main window showed when it was minimized
         self.menu_lbl = tk.Label(app, bd=0, highlightthickness=0, padx=0, pady=0, bg=T.BG)
         self.status_lbl = tk.Label(app, bd=0, highlightthickness=0, padx=0, pady=0, bg=T.BG)
         self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
@@ -184,6 +204,8 @@ class LaunchOverlay:
     # ---------------------------------------------------------------- pages
     def show_window(self, page):
         """Configure or Test: the application window opens (3/4 of the frame, centered, unless the operator moved it)."""
+        if "main" in self.minimized:
+            self.minimized.remove("main")
         self.page = page
         self.window_open = True
         self.help_open = False
@@ -191,7 +213,7 @@ class LaunchOverlay:
         self.menu_open = False
         self.window.set_title(TITLES.get(page, "AxonDrive"))
         if page in TITLES:
-            self.app.set_banner_title(TITLES[page])              # the banner inside the window names it: AxonDrive Configure / Test / Analyze
+            self.app.set_banner_title(TITLES[page])              # the banner inside the window names it: AxonDrive Configure / Test / Monitor
         self.window.refit()
         self._redraw()
         self.window.body.focus_set()
@@ -205,11 +227,75 @@ class LaunchOverlay:
         self.menu_open = True
         self._redraw()
 
+    # ---------------------------------------------------------------- minimized windows: icons on the desktop
+    def minimize(self, which):
+        """The title bar's minimize button: the window goes down to an icon at the bottom left of the frame (the desktop); a click on
+        the icon brings it back as it was. With nothing left open the menu is shown, as after Home."""
+        if which == "main":
+            if not self.window_open:
+                return
+            self._min_page = self.page; self.window_open = False; self.page = "home"
+        elif which == "help":
+            if not self.help_open:
+                return
+            self.help_open = False
+        elif which == "settings":
+            if not self.settings_open:
+                return
+            self.settings_open = False
+        else:
+            return
+        if which not in self.minimized:
+            self.minimized.append(which)
+        if not (self.window_open or self.help_open or self.settings_open):
+            self.menu_open = True
+        self._redraw()
+
+    def restore(self, which):
+        """The icon on the desktop clicked: the window comes back."""
+        if which in self.minimized:
+            self.minimized.remove(which)
+        if which == "main":
+            self.show_window(self._min_page or "configure")
+        elif which == "help":
+            self.show_help()
+        elif which == "settings":
+            self.show_settings()
+
+    def _draw_minimized(self):
+        """One icon per minimized window, along the bottom left of the frame (left of the status panel), named for the window."""
+        names = {"main": TITLES.get(self._min_page, "AxonDrive") if self._min_page else "AxonDrive", "help": "Help", "settings": "Settings"}
+        kinds = {"main": self._min_page or "configure", "help": "help", "settings": "settings"}
+        for which, lbl in list(self._min_labels.items()):
+            if which not in self.minimized:
+                lbl.place_forget()
+        w, h = self._size()
+        x = 16; y = h - L.BOTTOM_H + 14
+        for which in self.minimized:
+            lbl = self._min_labels.get(which)
+            if lbl is None:
+                lbl = tk.Label(self.app, bg=T.TITLE_BG, fg=T.TEXT, font=("TkDefaultFont", 10, "bold"), padx=10, pady=6, cursor="hand2", compound="left", bd=0, highlightthickness=1, highlightbackground=T.EDGE)
+                lbl.bind("<Button-1>", lambda e, which=which: self.restore(which))
+                lbl.bind("<Enter>", lambda e, lbl=lbl: lbl.configure(bg=T.BTN_HOVER))
+                lbl.bind("<Leave>", lambda e, lbl=lbl: lbl.configure(bg=T.TITLE_BG))
+                self._min_labels[which] = lbl
+            try:
+                icon = ImageTk.PhotoImage(L._icon(kinds[which] if kinds[which] in ("configure", "test", "monitor", "analyze", "help", "settings", "work") else "work", 22, (255, 255, 255, 255), 8))
+                self._min_icons[which] = icon
+                lbl.configure(image=icon, text="  " + names[which])
+            except Exception:
+                lbl.configure(text=names[which])
+            lbl.place(x=x, y=y)
+            tk.Misc.lift(lbl)
+            x += lbl.winfo_reqwidth() + 10
+
     def show_settings(self):
         """The Settings window, like Help's: three quarters of the frame, centered, with the banner and the E-STOP row."""
+        if "settings" in self.minimized:
+            self.minimized.remove("settings")
         if self.settings_window is None:
             from .gui_settings import SettingsFrame
-            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)
+            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize("settings"))
             win.set_title("Settings")
             try:
                 from .gui_banner import BannerHeader
@@ -239,9 +325,11 @@ class LaunchOverlay:
     def show_help(self, topic=None, query=None):
         """The Help window: three quarters of the frame, centered, like the application window. topic: a topic id to open at;
         query: words to search for."""
+        if "help" in self.minimized:
+            self.minimized.remove("help")
         if self.help_window is None:
             from .gui_help import HelpFrame
-            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds)
+            win = FloatingWindow(self.app, self._bounds, self.go_home, self._fit_bounds, on_minimize=lambda: self.minimize("help"))
             win.set_title("Help")
             try:
                 from .gui_banner import BannerHeader
@@ -274,7 +362,7 @@ class LaunchOverlay:
 
     def mode_changed(self, mode):
         """The Mode button inside the application: the title and the top bar follow it."""
-        if self.window_open and self.page != "analyze":
+        if self.window_open:
             self.page = "configure" if mode == "developer" else "test"
             self.window.set_title(TITLES[self.page])
             self.app.set_banner_title(TITLES[self.page])
@@ -291,8 +379,10 @@ class LaunchOverlay:
             self.app.open_settings()
         elif key == "help":
             self.app.open_help()
-        elif key == "analyze":
+        elif key == "monitor":
             self.app.open_monitor()
+        elif key == "analyze":
+            self.app.open_analyze()
         elif key == "configure":
             self.app.open_app("developer", CP.PAGE["robots"])      # Configure opens on the Robots page: the robot first
         elif key == "test":
@@ -311,25 +401,75 @@ class LaunchOverlay:
         return (0, L.BAR_H, w, h)                    # a window can be moved and resized anywhere in the frame (the status panel is drawn over it)
 
     def _fit_bounds(self):
-        """Where the default size and Fit put a window: above the strip at the bottom, so the status panel is clear of it."""
+        """Where the default size and Fit put a window (0.8.63): the full height of the frame, and the width up to the status panel's
+        column at the right, so the E-STOP and the cycle counts are clear of it and the window has the height a page needs (the Sensors
+        page's live view, the Test page's Progress list). Before 0.8.63 it was the full width above the panel's strip, which gave up the
+        height instead."""
         x0, y0, x1, y1 = self._bounds()
-        return (x0, y0, x1, max(y0 + 300, y1 - L.BOTTOM_H))
+        return (x0, y0, max(x0 + 600, x1 - L.STATUS_W - 2 * L.STATUS_MARGIN), y1)
 
     def _stack(self):
         """The windows that are shown sit above the backdrop; the ones that are not sit below it (still laid out, so their widgets
         keep working); the menu and the status panel are above everything, so the E-STOP and the cycle counts stay visible and clickable
-        whichever window is open."""
+        whichever window is open.
+        0.8.109: only what changed is restacked. Before, every redraw - a window opened, the mouse over the logo or the Connect button,
+        the connection state changing - raised each window, then the backdrop over them, then the shown windows again: the X server
+        painted a window, covered it and painted it once more, which is the blink seen when changing screens. Now a window that
+        stays shown is not touched, a window that goes away is put under the backdrop, and one that appears is raised once."""
+        wins = [w for w in (self.window, self.help_window, self.settings_window) if w is not None]
         shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else []) \
             + ([self.settings_window] if self.settings_open and self.settings_window is not None else [])
-        for w in (self.window, self.help_window, self.settings_window):
-            if w is not None:
-                tk.Misc.lift(w)                      # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
-        tk.Misc.lift(self.backdrop)
-        for w in shown:
-            tk.Misc.lift(w)
-        if self.menu_open:
-            tk.Misc.lift(self.menu_lbl)
-        tk.Misc.lift(self.status_lbl)                # also with a window open: the E-STOP and the cycle counts are always in view
+        key = (tuple(id(w) for w in wins), tuple(id(w) for w in shown), bool(self.menu_open))
+        prev = getattr(self, "_stack_key", None)
+        if key == prev:
+            return
+        self._stack_key = key
+        if prev is None:                             # the first time: the backdrop over everything, the panels over it
+            tk.Misc.lift(self.backdrop)
+            was_shown = ()
+        else:
+            was_shown = prev[1]
+        for w in wins:
+            new = prev is not None and id(w) not in prev[0]
+            if (w not in shown and (prev is None or id(w) in was_shown)) or new:
+                tk.Misc.lower(w, self.backdrop)      # under the backdrop: gone from view, or just built and not laid out yet
+        up = [w for w in shown if id(w) not in was_shown]
+        self._to_raise = [w for w in getattr(self, "_to_raise", []) if w in shown] + up
+        if up:
+            self._raise_when_settled()
+        if prev is None or (self.menu_open and not prev[2]):
+            if self.menu_open:
+                tk.Misc.lift(self.menu_lbl)
+            tk.Misc.lift(self.status_lbl)            # also with a window open: the E-STOP and the cycle counts are always in view
+
+    SETTLE_TURNS = 2
+
+    def _raise_when_settled(self):
+        """A window that is to appear is raised once Tk has laid it out, not at once (0.8.109). It is mapped behind the backdrop all the
+        time, so its page is packed, sized and - the first time - built out of sight; raised straight away it showed each of those
+        steps: the empty frame, the panes, then their contents. Two turns of Tk's idle work are enough for the nested geometry to settle;
+        the wait is a few milliseconds."""
+        self._raise_gen = getattr(self, "_raise_gen", 0) + 1
+        gen = self._raise_gen
+        def turn(n):
+            if gen != self._raise_gen:
+                return                               # something else was opened or closed meanwhile: its own raise is on the way
+            if n <= 0:
+                self._raise_now(); return
+            self.app.after_idle(lambda: self.app.after(1, lambda: turn(n - 1)))
+        turn(self.SETTLE_TURNS)
+
+    def _raise_now(self):
+        """Raise the windows that wait to appear (those still meant to be shown), then the menu and the status panel over them."""
+        shown = ([self.window] if self.window_open else []) + ([self.help_window] if self.help_open and self.help_window is not None else []) \
+            + ([self.settings_window] if self.settings_open and self.settings_window is not None else [])
+        todo, self._to_raise = [w for w in getattr(self, "_to_raise", []) if w in shown], []
+        for w in todo:
+            tk.Misc.lift(w)                          # Misc.lift: the widget's own raise (Canvas.lift would raise canvas items)
+        if todo:
+            if self.menu_open:
+                tk.Misc.lift(self.menu_lbl)
+            tk.Misc.lift(self.status_lbl)
 
     # ---------------------------------------------------------------- drawing
     def _schedule(self):
@@ -353,6 +493,7 @@ class LaunchOverlay:
         self._draw_menu()
         self._draw_status()
         self._stack()
+        self._draw_minimized()
 
     def _draw_menu(self):
         if not self.menu_open or self._base is None:
@@ -368,7 +509,7 @@ class LaunchOverlay:
 
     def _draw_status(self):
         """The bottom-right panel: the bus state, cycle counts, position and the E-STOP. It is always shown, also while the Configure,
-        Test, Analyze or Help window is open (the windows keep clear of its strip)."""
+        Test, Monitor or Help window is open (the windows keep clear of its strip)."""
         if self._base is None:
             self.status_lbl.place_forget()
             return

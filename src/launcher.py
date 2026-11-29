@@ -14,10 +14,10 @@ import subprocess
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 BAR_H = 66
-STATUS_PAGES = ("home", "work", "configure", "test", "analyze", "help", "settings")     # every launch page keeps the status panel at the bottom right
-MENU_ITEMS = [("work", "Work"), ("test", "Test"), ("analyze", "Analyze"), ("configure", "Configure"),
-              ("settings", "Settings"), ("help", "Help"), ("close", "Close")]
-COMING_SOON_PAGES = ()                                        # plain pages (none now); "work" has the Apollo picture, "help", "settings" and "analyze" open windows
+STATUS_PAGES = ("home", "work", "configure", "test", "monitor", "analyze", "help", "settings")     # every launch page keeps the status panel at the bottom right
+MENU_ITEMS = [("work", "Work"), ("test", "Test"), ("monitor", "Monitor"), ("analyze", "Analyze"), ("configure", "Configure"),
+              ("settings", "Settings"), ("close", "Close"), ("help", "Help")]
+COMING_SOON_PAGES = ()                                        # plain "Coming soon" pages: none now; "work" has the Apollo picture, "help", "settings", "monitor" and "analyze" open windows (Analyze: the step-response analysis, 0.8.81)
 
 _PALETTES = {
     "dark": dict(PANEL=(22, 24, 28, 214), PANEL_EDGE=(255, 255, 255, 46), BAR=(16, 18, 21, 208), TILE=(255, 255, 255, 16),
@@ -177,6 +177,10 @@ def _icon(kind, size=34, color=None, weight=7):
         poly(15, 12, 15, 86, 90, 86)
         for x0, top in ((28, 56), (48, 38), (68, 22)):
             d.rectangle([x0 * k, top * k, (x0 + 13) * k, 78 * k], fill=color)
+    elif kind == "monitor":                             # a scope: a screen with a trace
+        rr(10, 16, 90, 76, 9)
+        poly(20, 50, 32, 50, 40, 28, 52, 70, 60, 42, 68, 50, 80, 50)
+        poly(36, 88, 64, 88)
     elif kind == "configure":                           # gear
         for a in range(8):
             r0, r1, ang = 28, 41, math.radians(a * 45)
@@ -203,6 +207,8 @@ def _icon(kind, size=34, color=None, weight=7):
         poly(42, 88, 42, 62, 58, 62, 58, 88)
     elif kind == "fit":                                 # a square: fill the frame
         rr(16, 16, 84, 84, 5)
+    elif kind == "minimize":                            # a bar along the bottom: down to an icon on the desktop
+        poly(18, 78, 82, 78)
     elif kind == "close":                               # an open door
         poly(22, 12, 60, 12, 60, 88, 22, 88, closed=True)
         poly(60, 12, 82, 22, 82, 78, 60, 88)
@@ -249,7 +255,7 @@ def _gradient(w, h, top=(34, 39, 46), bottom=(18, 20, 24)):
 
 
 def _background(w, h, page):
-    pic = page in ("home", "work", "configure", "test", "analyze", "help", "settings") and _apollo_src() is not None
+    pic = page in ("home", "work", "configure", "test", "monitor", "analyze", "help", "settings") and _apollo_src() is not None
     reserve = BOTTOM_H if page in STATUS_PAGES else 0                  # the pages that show the status panel keep a strip for it under the picture
     key = (w, h, pic, reserve)
     if key not in _bg_cache:

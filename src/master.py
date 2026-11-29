@@ -31,10 +31,23 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.48"
+__version__ = "0.8.109"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
+
+
+def _tail(d, n):
+    """The last n items of a deque, as a list. Walking in from the END costs n steps; islice(d, start, end) walks from the FRONT and cost
+    the whole two-minute ring (48000 steps per column, 77 columns) under the master's lock every recorder pass - the cycle thread, which
+    needs the lock for every exchange, was held off ~100 ms per master per second, and a coupled pair skewed by whichever member's bus
+    was stalled (0.8.100)."""
+    from itertools import islice
+    if n <= 0:
+        return []
+    out = list(islice(reversed(d), n))
+    out.reverse()
+    return out
 
 
 @dataclass
@@ -394,6 +407,14 @@ def _linear_layout(entries):
     return out
 
 
+SIM_IMU_FIELDS = ["imu__delta_vel_x__mps", "imu__delta_vel_y__mps", "imu__delta_vel_z__mps", "imu__delta_time__s",
+                  "imu__c1_gyro_x__radps__c2_delta_theta_x__deg", "imu__c1_gyro_y__radps__c2_delta_theta_y__deg", "imu__c1_gyro_z__radps__c2_delta_theta_z__deg",
+                  "imu__quaternion_x__x", "imu__quaternion_y__x", "imu__quaternion_z__x", "imu__quaternion_w__x", "imu__timestamp__ns", "imu__status__bits",
+                  "imu__config_detected", "imu__packets_sent__x", "imu__packets_dropped__x", "imu__rx_errors__x", "diag__status_1__x"]
+SIM_IMU_PARAMS = ["imu__ref_frame__r%d%d" % (i, j) for i in range(3) for j in range(3)] + ["imu__gyro_cal__gain%d%d" % (i, j) for i in range(3) for j in range(3)] + \
+                 ["imu__gyro_cal__bias_x", "imu__gyro_cal__bias_y", "imu__gyro_cal__bias_z"]
+
+
 class SimBackend(Backend):
     """A one-joint Axon stand-in: CiA 402 state machine plus a mass-spring-damper joint."""
     KT_N = 0.046 * 100.0       # Nm per A at the joint (Kt x N)
@@ -401,7 +422,7 @@ class SimBackend(Backend):
     J = 0.05                   # kg m^2 reflected
     B = 0.6                    # viscous friction Nm s/rad
 
-    def __init__(self, debug_build=True, linear=False, legacy=False):
+    def __init__(self, debug_build=True, linear=False, legacy=False, board_imu=True):
         self.linear = linear
         self.legacy = legacy            # 1.7-style control: 'mode' service instead of a control word
         self.svc_mode = 0
@@ -416,6 +437,25 @@ class SimBackend(Backend):
         if legacy:
             mo = [e for e in mo if e[0] not in ("control_word", "control_mode")]
             mi = [e for e in mi if e[0] not in ("diag__status_0__x", "diag__faults_0__x")] + [("fsm_state", 16, "u"), ("diag__faults__x", 16, "u"), ("diag__warnings__x", 16, "u")]
+        self.imu = (not linear) and (not legacy) and bool(board_imu)   # the simulated rotary can carry a VectorNav VN100 on its board, as the PMU does; --sim leaves it out (the bench has one external IMU, 0.8.81)
+        if self.imu:
+            mi = list(mi) + [(n, 32, "u" if n in ("imu__timestamp__ns", "imu__status__bits", "imu__config_detected", "imu__packets_sent__x",
+                                                   "imu__packets_dropped__x", "imu__rx_errors__x") else "f") for n in SIM_IMU_FIELDS]
+            self.imu_params = {n: 0.0 for n in SIM_IMU_PARAMS}
+            for k in ("imu__ref_frame__r00", "imu__ref_frame__r11", "imu__ref_frame__r22", "imu__gyro_cal__gain00", "imu__gyro_cal__gain11", "imu__gyro_cal__gain22"):
+                self.imu_params[k] = 1.0
+            self.imu_nvm = dict(self.imu_params)              # what the IMU itself holds; READ copies it out, WRITE copies it in
+            self.imu_cmds = {"imu__ref_frame__rw_cmd": 0, "imu__gyro_cal__rw_cmd": 0}
+            self.imu_pose = [0.0, 0.0, 0.0]                   # roll, pitch, yaw (deg) of the simulated body; the page can tilt it
+            self.imu_follow_motor = False                     # True while a test runs: the body pitches with the rotary's output (from imu_follow_base), so
+            self.imu_follow_base = 0.0                        #   a step move shows the simulated plant's own response on the IMU (0.8.78)
+            self.imu_packets = 0
+            # what the firmware does not know yet: the IMU is really mounted yawed 90 deg with a 1.5 deg roll error, and the gyro has a bias.
+            # The six-side calibration finds the mounting, the level trim the residual, the hold-still capture the bias (0.8.53)
+            from . import sensors as _S0
+            self.imu_true_mount = _S0._mul(_S0.MOUNT_ORIENTATIONS["ROTATION_YAW_90"], _S0._rot("x", 1.5))
+            self.imu_true_bias = (0.012, -0.008, 0.004)       # rad/s
+            self.imu_noise = 0.02                             # m/s^2 on the accelerometer, scaled on the gyro
         self.layout_in = PdoLayout.from_entries(mi)
         self.layout_out = PdoLayout.from_entries(mo)
         self.scales = {"fxp_rad": FxpScale(0.0, 7.85 / 65536), "fxp_radps": FxpScale(0.0, 25.0 / 65536),
@@ -460,11 +500,34 @@ class SimBackend(Backend):
     def sdo_read(self, pos, index, sub, size):
         if index == D.IDX_PARAMS and sub == 1 and size == 4:       # Actuator__Speed_ratio
             return struct.pack("<f", 4000.0 if self.linear else 80.0)
+        if getattr(self, "imu", False):
+            if index == D.IDX_PARAMS and 0x40 <= sub < 0x40 + len(SIM_IMU_PARAMS):
+                return struct.pack("<f", float(self.imu_params[SIM_IMU_PARAMS[sub - 0x40]]))[:size]
+            if index == D.IDX_SERVICES and sub in (0x60, 0x61):
+                return struct.pack("<H", self.imu_cmds["imu__ref_frame__rw_cmd" if sub == 0x60 else "imu__gyro_cal__rw_cmd"])[:size]
+            if index == D.IDX_SERVICES and sub == 0x62:
+                return struct.pack("<I", 100425)[:size]
+            if index == D.IDX_SERVICES and sub == 0x63:
+                return struct.pack("<I", 0x0205)[:size]
         if self.legacy and index == D.IDX_SERVICES and sub == 0x82:
             return struct.pack("<H", self.svc_mode)[:size]
         return b"\x00" * size
 
     def sdo_write(self, pos, index, sub, data):
+        if getattr(self, "imu", False):
+            if index == D.IDX_PARAMS and 0x40 <= sub < 0x40 + len(SIM_IMU_PARAMS):
+                self.imu_params[SIM_IMU_PARAMS[sub - 0x40]] = struct.unpack("<f", bytes(data[:4]))[0]; return
+            if index == D.IDX_SERVICES and sub in (0x60, 0x61):
+                cmd = int.from_bytes(bytes(data[:2]), "little")
+                group = [n for n in SIM_IMU_PARAMS if n.startswith("imu__ref_frame")] if sub == 0x60 else [n for n in SIM_IMU_PARAMS if n.startswith("imu__gyro_cal")]
+                if cmd == 1:                                   # READ: the IMU's copy into the parameters
+                    for n in group:
+                        self.imu_params[n] = self.imu_nvm[n]
+                elif cmd == 2:                                 # WRITE: the parameters into the IMU (and flash)
+                    for n in group:
+                        self.imu_nvm[n] = self.imu_params[n]
+                self.imu_cmds["imu__ref_frame__rw_cmd" if sub == 0x60 else "imu__gyro_cal__rw_cmd"] = 0   # done at once: back to IDLE
+                return
         if self.legacy and index == D.IDX_SERVICES and sub == 0x82:
             self.svc_mode_pending = int.from_bytes(bytes(data[:2]), "little")
         if self.legacy and index == D.IDX_SERVICES and sub == 0x7F:
@@ -489,6 +552,11 @@ class SimBackend(Backend):
         for i, f in enumerate(self.layout_out.fields, start=1):
             names[(D.IDX_MOSI, i)] = (f.name, 8)
         names[(D.IDX_PARAMS, 1)] = ("Actuator__Speed_ratio", 8)
+        if getattr(self, "imu", False):
+            for i, n in enumerate(SIM_IMU_PARAMS, start=0x40):
+                names[(D.IDX_PARAMS, i)] = (n, 8)
+            names[(D.IDX_SERVICES, 0x60)] = ("imu__ref_frame__rw_cmd", 6); names[(D.IDX_SERVICES, 0x61)] = ("imu__gyro_cal__rw_cmd", 6)
+            names[(D.IDX_SERVICES, 0x62)] = ("imu__serial_number", 7); names[(D.IDX_SERVICES, 0x63)] = ("imu__firmware_version", 7)
         if self.legacy:
             names[(D.IDX_SERVICES, 0x82)] = ("mode", 6)
             names[(D.IDX_SERVICES, 0x7F)] = ("clear_faults", 6)
@@ -580,6 +648,38 @@ class SimBackend(Backend):
                 "A1339_temp_c": 33.0, "driver_fet_temp_A_c": 36.0, "driver_fet_temp_B_c": 36.5, "driver_fet_temp_C_c": 35.8,
                 "motor__phase_current_A_a": self.cur * 0.8, "motor__phase_current_B_a": -self.cur * 0.4,
                 "motor__phase_current_C_a": -self.cur * 0.4, "vbus_current__a__fxp": abs(self.cur) * 0.2}
+        if self.imu:
+            import random
+            from . import sensors as _S
+            r, pch, y = self.imu_pose
+            if self.imu_follow_motor and not self.linear:
+                pch += math.degrees(self.pos - self.imu_follow_base)          # the IMU rides on the rotary's output
+            Rpose = _S.rpy_to_matrix(r, pch, y)                               # world <- body
+            Rstored = _S.unflat([self.imu_nvm[n] for n in _S.REF_FRAME])        # what the IMU applies (sensor -> body, as calibrated)
+            Rtrue = self.imu_true_mount                                        # how it is really mounted (sensor -> body)
+            g_body = _S.apply(_S.transpose(Rpose), (0.0, 0.0, _S.G))           # gravity in the body frame for this pose
+            g_sens = _S.apply(_S.transpose(Rtrue), g_body)                     # what the sensor's axes feel
+            g_out = _S.apply(Rstored, g_sens)                                  # what the IMU reports after its stored reference frame
+            g_out = [v + random.gauss(0.0, self.imu_noise) for v in g_out]
+            # attitude as the IMU reports it: right once the stored frame equals the true one
+            Rrep = _S._mul(_S._mul(Rpose, Rtrue), _S.transpose(Rstored))
+            q = _S.matrix_to_quat(Rrep)
+            gain = _S.unflat([self.imu_nvm[n] for n in _S.GYRO_GAIN]); bias_cal = [self.imu_nvm[n] for n in _S.GYRO_BIAS]
+            prev = getattr(self, "_imu_prev_pose", None)                      # the body's turn since the last cycle is what the gyro feels
+            rate_body = _S.body_rate(prev, Rpose, dt) if prev is not None else [0.0, 0.0, 0.0]
+            self._imu_prev_pose = Rpose
+            rate_sens = _S.apply(_S.transpose(Rtrue), rate_body)
+            raw = [rate_sens[i] + self.imu_true_bias[i] + random.gauss(0.0, self.imu_noise * 0.05) for i in range(3)]
+            gy = _S.apply(Rstored, _S.apply(gain, [raw[i] - bias_cal[i] for i in range(3)]))   # the stored gyro calibration and the reference frame applied
+            self.imu_packets += 1
+            vals.update({"imu__delta_vel_x__mps": g_out[0] * dt, "imu__delta_vel_y__mps": g_out[1] * dt, "imu__delta_vel_z__mps": g_out[2] * dt,
+                         "imu__delta_time__s": dt,
+                         "imu__c1_gyro_x__radps__c2_delta_theta_x__deg": gy[0], "imu__c1_gyro_y__radps__c2_delta_theta_y__deg": gy[1],
+                         "imu__c1_gyro_z__radps__c2_delta_theta_z__deg": gy[2],
+                         "imu__quaternion_x__x": q[0], "imu__quaternion_y__x": q[1], "imu__quaternion_z__x": q[2], "imu__quaternion_w__x": q[3],
+                         "imu__timestamp__ns": int(self.t * 1e9) & 0xFFFFFFFF, "imu__status__bits": 0, "imu__config_detected": 1,
+                         "imu__packets_sent__x": self.imu_packets & 0xFFFFFFFF, "imu__packets_dropped__x": 0, "imu__rx_errors__x": 0,
+                         "diag__status_1__x": 0})
         if self.legacy:
             vals["fsm_state"] = self.fsm17
             vals["diag__faults__x"] = (self.svc_faults | (0x0002 if self.fsm17 != 2 else 0)) & 0xFFFF   # idle over-current reading, as on the bench
@@ -628,6 +728,7 @@ class AxonMaster:
         self.HIST_S = 120.0                                   # seconds of full-rate history kept
         self.hist_n = int(self.HIST_S / D.CYCLE_PERIOD_S)
         self.hist_t = deque(maxlen=self.hist_n)               # monotonic time of each sample
+        self.hist_count = 0                                   # samples recorded since the start (the ring forgets, this does not)
         # repeated-frame watch: the slave's packet_counter should step every cycle; a repeat means our
         # frame did not reach the slave before it refreshed its data (frames arriving in bunches, a
         # USB adapter trait) and the slave counts the same event in ecat_miss_count
@@ -1306,8 +1407,8 @@ class AxonMaster:
         return ok
 
     def write_param(self, name: str, value: float, commit=True):
-        if self.status_word & D.SW_OPERATION_ENABLED:
-            raise RuntimeError("refusing to write parameters while operation is enabled")
+        if (self.status_word & D.SW_OPERATION_ENABLED) and not name.startswith("imu__"):
+            raise RuntimeError("refusing to write parameters while operation is enabled")   # gains and limits; the IMU's calibration does not touch motion
         sub = self.params_by_name.get(name)
         if sub is None:
             raise KeyError(name)
@@ -1590,6 +1691,7 @@ class AxonMaster:
         the columns stay aligned with hist_t however long the ring has been full."""
         now = time.monotonic()
         self.hist_t.append(now)
+        self.hist_count += 1
         n = len(self.hist_t)
         seen = set()
         for k, v in tele.items():
@@ -1618,12 +1720,31 @@ class AxonMaster:
             if k not in seen:
                 d.append(float("nan"))
 
+    def history_tail(self, names, n):
+        """The last n samples of the time column and of each named column, copied under the lock. The copy is bounded by n (not the
+        ring's two minutes), so the cycle thread, which needs the same lock for every exchange, is held off for microseconds: copying
+        the whole ring here let the drives miss process-data deadlines and fault on the rig (0.8.61)."""
+        with self.lock:
+            total = len(self.hist_t)
+            n = max(0, min(int(n), total))
+            ts = _tail(self.hist_t, n)
+            cols = {}
+            for nme in names:
+                d = self.hist.get(nme)
+                cols[nme] = [] if d is None else _tail(d, n)
+        return ts, cols
+
     def history_window(self, names, t_end_offset_s, window_s, max_points=1200):
         """Return (t_rel list, {name: values}) for the window ending t_end_offset_s before the newest sample.
-        Decimated to about max_points by min/max pairs so spikes survive."""
-        with self.lock:
-            ts = list(self.hist_t)
-            cols = {n: list(self.hist.get(n, [])) for n in names}
+        Decimated to about max_points by min/max pairs so spikes survive. Only the samples the window needs are copied (see history_tail)."""
+        rate = 400.0
+        try:
+            if len(self.hist_t) > 10:
+                rate = max(50.0, (len(self.hist_t) - 1) / max(1e-3, self.hist_t[-1] - self.hist_t[0]))
+        except Exception:
+            pass
+        need = int((window_s + max(0.0, t_end_offset_s)) * rate) + 40
+        ts, cols = self.history_tail(names, need)
         if not ts:
             return [], {n: [] for n in names}
         t_end = ts[-1] - t_end_offset_s
@@ -1661,12 +1782,14 @@ class AxonMaster:
             ts = list(self.hist_t)
             keys = sorted(names or self.hist.keys())
             cols = {k: list(self.hist[k]) for k in keys if k in self.hist}
+        from .analysis import epoch_of, CLOCK_COLS
+        off = epoch_of(0.0)
         with open(path, "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["t_s"] + keys)
+            w.writerow(["t_s"] + keys + list(CLOCK_COLS))                    # 0.8.86: the host's monotonic and wall clocks per row, so the files of one run line up
             t0 = ts[0] if ts else 0.0
             for i, t in enumerate(ts):
-                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % cols[k][i]) if k in cols and i < len(cols[k]) else "" for k in keys])
+                w.writerow(["%.4f" % (t - t0)] + [("%.6g" % cols[k][i]) if k in cols and i < len(cols[k]) else "" for k in keys] + ["%.4f" % t, "%.4f" % (t + off)])
         return len(ts)
 
     POS_RAIL = 32760   # int16 counts: at or beyond this the actuator position telemetry is saturated
