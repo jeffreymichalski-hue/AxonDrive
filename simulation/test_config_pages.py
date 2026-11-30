@@ -5,7 +5,7 @@ from PIL import ImageChops
 from src import config_icons as CI, config_pages as CP, helpsys, params as P
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORDER = ["Overview", "Connection", "Robots", "Motors", "Moves", "Joint", "Sensors", "Lidars", "IMUs", "VN-100", "Livox Mid-360 IMU", "Battery", "Collision", "Failsafes",
+ORDER = ["Overview", "Connection", "Robots", "Motors", "Moves", "FRU-Joints", "Sensors", "Lidars", "IMUs", "VN-100", "Livox Mid-360 IMU", "Battery", "Collision", "Failsafes",
          "Failure Injection", "Drive Modes", "Joystick", "Radio", "Return & Dock", "Parameters", "Firmware", "Test", "Monitor"]
 TOP = [n for n in ORDER if n not in ("Lidars", "IMUs", "VN-100", "Livox Mid-360 IMU")]       # the items that are not listed under another
 
@@ -16,7 +16,7 @@ def test_the_sidebar_is_the_requested_list_in_order():
     assert [i.label for i in CP.ITEMS if not i.parent] == TOP and [i.label for i in CP.ITEMS if not i.parent and not i.below] == TOP[:15]
     assert [i.label for i in CP.ITEMS if i.below] == ["Parameters", "Firmware", "Test", "Monitor"]    # ... a divider, then these
     assert ORDER.index("Connection") == ORDER.index("Robots") - 1                      # Connection is directly above Robots
-    assert ORDER.index("Motors") > ORDER.index("Robots") and ORDER.index("Moves") == ORDER.index("Motors") + 1 and ORDER.index("Joint") == ORDER.index("Moves") + 1      # Motors, Moves, Joint below Robots
+    assert ORDER.index("Motors") > ORDER.index("Robots") and ORDER.index("Moves") == ORDER.index("Motors") + 1 and ORDER.index("FRU-Joints") == ORDER.index("Moves") + 1      # Motors, Moves, Joint below Robots
     labels = {i.label for i in CP.ITEMS}
     assert not labels & {"Flight Modes", "ESC", "Airframe", "Ports", "Connect"}        # Drive Modes and Robots replace two; Connection replaces Ports; ESC is not used
     assert [i.label for i in CP.visible(False)] == ["Test", "Monitor"] and len(CP.visible(True)) == 23      # user mode

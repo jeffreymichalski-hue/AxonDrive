@@ -184,7 +184,12 @@ class Tree(W):
     def delete(self, *ids):
         for i in ids:
             self.items.pop(i, None)
+            for c in [k for k, v in self.items.items() if v.get("parent") == i]:     # a row's children go with it, as in Tk
+                self.delete(c)
         self.sel = tuple(i for i in self.sel if i in self.items)             # a deleted row is no longer selected, as in Tk
+
+    def exists(self, iid): return iid in self.items
+    def parent(self, iid): return self.items[iid]["parent"]
 
     def get_children(self, item=""):
         return tuple(i for i, v in self.items.items() if v["parent"] == item)
@@ -948,6 +953,54 @@ def test_the_sidebar_folds_sensors_imus_and_motors():
     assert _rows_showing(sb) == ["moves", "mmotor:1", "mv:1:mR_A"]
     sb.clear_search()
     del app.moves["mR_A"]; sb.sync_motors(); assert "mv:1:mR_A" not in sb._rows and "mv:1:mR_B" in sb._rows   # a move deleted: its row goes
+    # 0.8.110, FRU-Joints: the robot's FRUs under it (one level), each folding, its joints under it; a click shows it on the page
+    from src import frus as FR
+    shown_on_page = []
+    app.page_widgets = {CP.PAGE["joint"]: types.SimpleNamespace(show=lambda f, j: shown_on_page.append((f, j)))}
+    app.syscfg.robot = ""; sb.sync_motors()
+    assert CP.BY_ID["joint"].label == "FRU-Joints" and sb._kids("joint") == ["fru:%s" % f.id for f in FR.FRUS] and sb.folds("joint")
+    assert sb._kids("fru:left_leg") == ["fj:left_leg:hip", "fj:left_leg:knee", "fj:left_leg:ankle", "fj:left_leg:foot"]
+    assert _rows_showing(sb) == TOP and sb._marks["joint"].opts["text"] == "\u25b8"                               # closed until clicked
+    click("joint")
+    assert app.gotos[-1] == CP.PAGE["joint"] and [r for r in _rows_showing(sb) if r.startswith("fru:")] == ["fru:%s" % f.id for f in FR.FRUS]
+    assert not [r for r in _rows_showing(sb) if r.startswith("fj:")] and sb._rows["fru:torso"][1][-3].opts["text"] == "Torso"
+    click("fru:left_arm")
+    assert [r for r in _rows_showing(sb) if r.startswith("fj:")] == ["fj:left_arm:shoulder", "fj:left_arm:elbow", "fj:left_arm:wrist", "fj:left_arm:hand"]
+    assert shown_on_page[-1] == ("left_arm", "") and sb._shown_active == "fru:left_arm" and sb._rows["fj:left_arm:wrist"][1][-3].opts["text"] == "Left Wrist"
+    click("fj:left_arm:elbow")
+    assert shown_on_page[-1] == ("left_arm", "elbow") and sb._shown_active == "fj:left_arm:elbow" and app.gotos[-1] == CP.PAGE["joint"]
+    click("fru:left_arm"); assert sb._shown_active == "fru:left_arm" and not [r for r in _rows_showing(sb) if r.startswith("fj:")]     # folded: the FRU carries the mark
+    app.syscfg.robot = "a2_5_wheelbase"; sb.sync_motors()                                                     # a wheelbase robot: no legs, the wheelbase
+    assert "fru:left_leg" not in sb._rows and sb._kids("fru:wheelbase") == ["fj:wheelbase:z_stage", "fj:wheelbase:wheel_drives"] and sb.is_open("joint")
+    app.syscfg.robot = "a2_biped"; sb.sync_motors(); assert "fru:wheelbase" not in sb._rows and "fru:right_leg" in sb._rows
+    sb._hide_placeholder(); sb.var.set("right knee")                                                          # a search finds a joint under closed rows
+    assert _rows_showing(sb) == ["joint", "fru:right_leg", "fj:right_leg:knee"]
+    sb.clear_search(); click("joint"); assert _rows_showing(sb) == TOP
+    app.syscfg.robot = ""; sb.sync_motors()
+    # 0.8.111: the tests under the motors they run and the joints they move; a click opens the test's editor
+    from src.testplan import Test, Step
+    app.syscfg.motors[0].id = "ML_001"; app.syscfg.motors[1].id = "MR_003"
+    app.tests = {"tR_R001": Test("tR_R001", "rotary sine", steps=[Step("system", 3, params={"config": "arm_rcm.json"}), Step("enable", 3)]),
+                 "tL_R001": Test("tL_R001", "linear sine", steps=[Step("system", 1, params={"config": "arm_rcm.json"}), Step("enable", 1)]),
+                 "tR_B009": Test("tR_B009", "bench step", steps=[Step("enable", 1), Step("move", 1, move_id="mR_B")])}
+    edited = []; app.edit_test = lambda tid: edited.append(tid) or True; app.engine = types.SimpleNamespace(running=False)
+    sb.sync_motors()
+    assert sb._kids("fj:torso:waist_yaw") == ["tj:torso:waist_yaw:tR_R001"] and sb._kids("fj:torso:waist_pitch") == ["tj:torso:waist_pitch:tL_R001"]
+    assert sb._kids("motor:1") == ["tm:1:tR_R001", "tm:1:tR_B009"] and sb._kids("motor:0") == ["tm:0:tL_R001"]      # the rotary: its system test and the rotary bench test
+    assert sb._kids("fj:left_arm:elbow") == [] and not sb.folds("fj:left_arm:elbow") and sb.folds("fj:torso:waist_yaw") and sb.folds("motor:1")
+    click("joint"); click("fru:torso"); click("fj:torso:waist_yaw")
+    assert "tj:torso:waist_yaw:tR_R001" in _rows_showing(sb) and sb._rows["tj:torso:waist_yaw:tR_R001"][1][-3].opts["text"] == "tR_R001  rotary sine   [MR_003]"
+    assert sb._rows["tm:1:tR_B009"][1][-3].opts["text"] == "tR_B009  bench step" and sb._rows["tj:torso:waist_pitch:tL_R001"][1][-3].opts["text"].endswith("[ML_001, ML_002]")
+    assert sb._marks["joint"] is sb._rows["joint"][1][-1]                                                           # 0.8.112: the triangle is packed at the left
+    click("tj:torso:waist_yaw:tR_R001"); assert edited == ["tR_R001"] and app.gotos[-1] == CP.PAGE["test"]
+    click("motors"); click("motor:1"); assert "tm:1:tR_B009" in _rows_showing(sb) and app.gotos[-1] == CP.PAGE["enable"]
+    click("tm:1:tR_B009"); assert edited == ["tR_R001", "tR_B009"]
+    app.engine.running = True; click("tm:1:tR_R001"); assert len(edited) == 2                                       # not while a test runs
+    app.engine.running = False
+    sb._hide_placeholder(); sb.var.set("bench step"); assert "tm:1:tR_B009" in _rows_showing(sb) and "motors" in _rows_showing(sb)
+    sb.clear_search(); click("motor:1"); click("motors"); click("fj:torso:waist_yaw"); click("fru:torso"); click("joint")
+    del app.tests["tR_B009"]; sb.sync_motors(); assert "tm:1:tR_B009" not in sb._rows
+    app.tests = {}; sb.sync_motors()
     # the configuration's motors changed: the rows follow
     app.syscfg.motors.pop(); sb.sync_motors()
     assert "motor:1" not in sb._rows and "motor:0" in sb._rows
@@ -1029,11 +1082,29 @@ def test_test_page_and_monitor_search():
     try:
         app = G.AxonGui(simulate=True, launcher=True)
         n = len(app.tests)
-        assert n >= 2 and len(app.tree_tests.items) == n and app.lbl_test_count.opts["text"] == "%d tests" % n          # the whole list when the box is empty
+        rows = lambda: [i for i in app.tree_tests.items if not i.startswith("grp:")]            # the tests; "grp:..." rows are the headings (0.8.111)
+        heads = lambda: [i for i in app.tree_tests.items if i.startswith("grp:")]
+        assert n >= 2 and len(rows()) == n and app.lbl_test_count.opts["text"] == "%d tests" % n          # the whole list when the box is empty
+        # 0.8.111: under the FRU and joint each moves, bench tests after them; every test under exactly one heading
+        assert heads()[:3] == ["grp:joint:torso.waist_yaw", "grp:joint:torso.waist_pitch", "grp:fru:torso"] and "grp:bench:rotary" in heads()
+        assert app.tree_tests.items["grp:joint:torso.waist_yaw"]["text"].startswith("Torso  >  Waist yaw   (") and app.tree_tests.items["grp:joint:torso.waist_yaw"]["open"]
+        assert app.tree_tests.items["t_R001_R1_L2_L3"]["parent"] == "grp:fru:torso" and app.tree_tests.items["tR_R001"]["parent"] == "grp:joint:torso.waist_yaw"
+        assert app.tree_tests.items["tL_R001"]["parent"] == "grp:joint:torso.waist_pitch" and app.tree_tests.items["tR_B001"]["parent"] == "grp:bench:rotary"
+        assert sum(len(app.tree_tests.get_children(g)) for g in heads()) == n and all(app.tree_tests.items[g]["tags"] == ("group",) for g in heads())
+        app.tree_tests.selection_set("grp:fru:torso"); assert app._selected_test() is None       # a heading is not a test
+        # 0.8.112: the MOTORS column - a system test's motors, a bench test's node and type
+        assert app.tree_tests.items["tR_R001"]["values"][5] == "MR_003" and app.tree_tests.items["tL_R001"]["values"][5] == "ML_001, ML_002"
+        assert app.tree_tests.items["t_R001_R1_L2_L3"]["values"][5] == "MR_003, ML_001, ML_002" and app.tree_tests.items["tR_B001"]["values"][5] == "node 1 (rotary)"
+        src_t = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui_test.py")).read()
+        assert 'command=self.tree_tests.yview' in src_t and 'command=self.tree_prog.yview' in src_t and '("motors", "MOTORS", 150)' in src_t
+        assert 'anchor="center" if k not in ("name", "notes") else "w"' in src_t                 # DUT / P/N is centered
+        app.tree_tests.items["grp:bench:rotary"]["open"] = False; app._fill_tests()               # a heading the user folded stays folded
+        assert app.tree_tests.items["grp:bench:rotary"]["open"] is False and app.tree_tests.items["grp:fru:torso"]["open"] is True
         some = next(iter(app.tests.values()))
         app.var_test_q.set(some.test_id.upper())                             # the id, in capitals
-        shown = set(app.tree_tests.items)
+        shown = set(rows())
         assert some.test_id in shown and shown <= set(app.tests) and app.lbl_test_count.opts["text"] == "%d of %d tests" % (len(shown), n)
+        assert all(app.tree_tests.items[g]["open"] for g in heads())           # a search opens the headings it finds tests under
         app.var_test_q.set("zzzzqqq")
         assert not app.tree_tests.items and app.lbl_test_count.opts["text"] == "0 of %d tests" % n
         app.var_test_q.set(""); app.tree_tests.selection_set(some.test_id)
@@ -1041,7 +1112,11 @@ def test_test_page_and_monitor_search():
         assert app.tree_tests.sel == (some.test_id,)                           # the chosen test stays chosen while it is listed
         assert app._selected_test() is app.tests[some.test_id]
         app.var_test_q.set("zzzzqqq"); assert app.tree_tests.sel == ()         # a hidden test is no longer chosen
-        app.var_test_q.set(""); assert len(app.tree_tests.items) == n
+        app.var_test_q.set(""); assert len(rows()) == n
+        # edit_test: the sidebar's way to a test's editor
+        opened = []; app._test_editor = lambda t: opened.append(t.test_id)
+        app.var_test_q.set("zzzzqqq"); assert app.edit_test("tR_B001") and opened == ["tR_B001"] and app.var_test_q.get() == "" and app.tree_tests.sel == ("tR_B001",)
+        assert app.tree_tests.items["grp:bench:rotary"]["open"] is True and not app.edit_test("no_such_test") and opened == ["tR_B001"]
         words = some.name.split()[:2]                                          # words from its name, in any order, from different fields
         app.var_test_q.set(" ".join(reversed(words)).lower()); assert some.test_id in app.tree_tests.items
         app.tests_before = dict(app.tests)

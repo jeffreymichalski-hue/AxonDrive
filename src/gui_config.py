@@ -59,6 +59,8 @@ class ConfigSidebar(tk.Frame):
         self._dyn = {}                                # the rows made from the configuration: row id -> {"parent", "label", ...}
         self._dyn_order = []
         self._motor_sig = None
+        self._picked_joint = ("", "")                 # the FRU and joint the FRU-Joints page shows (0.8.110)
+        self._tests_own = None                        # the saved tests, read here until the Test page has them
         self._placeholder_on = False
         self.var = tk.StringVar(value="")
         self.ent = tk.Entry(self, textvariable=self.var, bg=T.FIELD, fg=T.MUTED, insertbackground=T.TEXT, bd=0, highlightthickness=1,
@@ -69,14 +71,16 @@ class ConfigSidebar(tk.Frame):
         self.list_canvas = tk.Canvas(holder, bg=T.BG, highlightthickness=0, bd=0)
         self.list_scroll = ttk.Scrollbar(holder, orient="vertical", command=self.list_canvas.yview)
         self.list_canvas.configure(yscrollcommand=self._on_list_scroll)
+        # 0.8.112: and sideways, when a row is wider than the sidebar - a test's id and name under a joint or a motor
+        self.list_xscroll = ttk.Scrollbar(holder, orient="horizontal", command=self.list_canvas.xview)
+        self.list_canvas.configure(xscrollcommand=self._on_list_xscroll)
         self.list_canvas.pack(side="left", fill="both", expand=True)
         self.list = tk.Frame(self.list_canvas, bg=T.BG)
         self._list_win = self.list_canvas.create_window((0, 0), window=self.list, anchor="nw")
-        self.list.bind("<Configure>", lambda e: self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all")))
-        self.list_canvas.bind("<Configure>", lambda e: self.list_canvas.itemconfigure(self._list_win, width=e.width))
+        self.list.bind("<Configure>", lambda e: self._fit_list())
+        self.list_canvas.bind("<Configure>", lambda e: self._fit_list())
         for w in (self.list_canvas, self.list):
-            w.bind("<MouseWheel>", lambda e: self.list_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-            w.bind("<Button-4>", lambda e: self.list_canvas.yview_scroll(-1, "units")); w.bind("<Button-5>", lambda e: self.list_canvas.yview_scroll(1, "units"))
+            self._bind_wheel(w)
         self._show_placeholder()
         self.var.trace_add("write", lambda *a: self.apply_filter())
         self.ent.bind("<FocusIn>", lambda e: self._hide_placeholder())
@@ -101,13 +105,41 @@ class ConfigSidebar(tk.Frame):
         except Exception:
             pass
 
+    def _bind_wheel(self, w):
+        """The wheel scrolls the list up and down; with Shift (or a tilt wheel) sideways."""
+        c = self.list_canvas
+        w.bind("<MouseWheel>", lambda e: c.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        w.bind("<Button-4>", lambda e: c.yview_scroll(-1, "units")); w.bind("<Button-5>", lambda e: c.yview_scroll(1, "units"))
+        w.bind("<Shift-MouseWheel>", lambda e: c.xview_scroll(-2 if e.delta > 0 else 2, "units"))
+        w.bind("<Shift-Button-4>", lambda e: c.xview_scroll(-2, "units")); w.bind("<Shift-Button-5>", lambda e: c.xview_scroll(2, "units"))
+
+    def _fit_list(self):
+        """The list is as wide as the sidebar, or as its widest row when that is wider - then it scrolls sideways (0.8.112)."""
+        try:
+            cw = int(self.list_canvas.winfo_width()); need = int(self.list.winfo_reqwidth())
+        except Exception:
+            return
+        w = max(cw, need)
+        if w != getattr(self, "_list_w", None):
+            self._list_w = w
+            self.list_canvas.itemconfigure(self._list_win, width=w)
+        self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all"))
+
+    def _on_list_xscroll(self, lo, hi):
+        """Show the sideways scrollbar only when a row is wider than the sidebar."""
+        self.list_xscroll.set(lo, hi)
+        if float(lo) <= 0.0 and float(hi) >= 1.0:
+            self.list_xscroll.pack_forget()
+        elif not self.list_xscroll.winfo_ismapped():
+            self.list_xscroll.pack(side="bottom", fill="x", before=self.list_canvas)
+
     def _on_list_scroll(self, lo, hi):
         """Show the scrollbar only when the list is taller than the window."""
         self.list_scroll.set(lo, hi)
         if float(lo) <= 0.0 and float(hi) >= 1.0:
             self.list_scroll.pack_forget()
         elif not self.list_scroll.winfo_ismapped():
-            self.list_scroll.pack(side="right", fill="y")
+            self.list_scroll.pack(side="right", fill="y", before=self.list_canvas)
 
     # ---- search box
     def _show_placeholder(self):
@@ -143,24 +175,25 @@ class ConfigSidebar(tk.Frame):
     def _make_row(self, iid, label, icon, ind, click):
         row = tk.Frame(self.list, bg=T.BG, highlightthickness=2, highlightbackground=T.BG, cursor="hand2", bd=0)
         kids = [row]
+        mark = tk.Label(row, text="", bg=T.BG, fg=T.MUTED, font=("TkDefaultFont", 9), width=2)      # a folding row's triangle: at the left (0.8.112),
+        mark.pack(side="left", padx=(2 + ind, 0))                                                 # in view however far the list reaches to the right
+        self._marks[iid] = mark
         ic = self._icon(icon) if icon else None
         if ic is not None:
             lab = tk.Label(row, image=ic, bg=T.BG, bd=0)
             lab.image = ic
-            lab.pack(side="left", padx=(8 + ind, 8), pady=5 if not ind else 3)
+            lab.pack(side="left", padx=(2, 8), pady=5 if not ind else 3)
             kids.append(lab)
         txt = tk.Label(row, text=label, bg=T.BG, fg=T.TEXT, font=("TkDefaultFont", 11 if not ind else 10), anchor="w")
-        txt.pack(side="left", fill="x", expand=True, pady=5 if not ind else 3, padx=(0 if ic is not None else 10 + ind, 6))
+        txt.pack(side="left", fill="x", expand=True, pady=5 if not ind else 3, padx=(0 if ic is not None else 4, 6))
         kids.append(txt)
         badge = tk.Label(row, text="", bg=T.BG, fg=T.WARN, font=("TkDefaultFont", 10, "bold"))     # the count of unsaved changes
         badge.pack(side="right", padx=(0, 10))
         kids.append(badge)
         self._badges[iid] = badge
-        mark = tk.Label(row, text="", bg=T.BG, fg=T.MUTED, font=("TkDefaultFont", 9))               # a folding item's triangle
-        mark.pack(side="right", padx=(0, 2))
         kids.append(mark)
-        self._marks[iid] = mark
         for w in kids:
+            self._bind_wheel(w)
             w.bind("<Button-1>", lambda e: click())
             w.bind("<Enter>", lambda e, i=iid: self._paint(i, hover=True))
             w.bind("<Leave>", lambda e, i=iid: self._paint(i, hover=False))
@@ -179,6 +212,10 @@ class ConfigSidebar(tk.Frame):
     #   motor:<n>          under Motors: the configuration's motors
     #   mmotor:<n>         under Moves: the same motors, each folding
     #   mv:<n>:<move id>   under a motor of Moves: the moves written for that motor's type (rotary / linear)
+    #   fru:<fru id>       under FRU-Joints: the robot's FRUs (frus.frus_for the robot picked), each folding (0.8.110)
+    #   fj:<fru>:<joint>   under a FRU: its joints
+    #   tm:<n>:<test id>   under a motor of Motors: the tests that run it (test_groups.for_motor; 0.8.111)
+    #   tj:<fru>:<joint>:<test id>   under a joint: the tests that move it (test_groups.for_joint)
     def _kids(self, iid):
         """The ids listed directly under a row: fixed items first, then the rows made from the configuration."""
         return CP.children(iid) + [r for r in self._dyn_order if self._dyn[r]["parent"] == iid]
@@ -204,7 +241,7 @@ class ConfigSidebar(tk.Frame):
             self.app.open_monitor()                                               # Monitor: its own window (0.8.80)
         else:
             self.app.goto(it.page)
-        if it.id in ("motors", "moves"):
+        if it.id in ("motors", "moves", "joint"):
             self.sync_motors(redraw=False)                                        # after the page is up: it may have just read the motors and moves
         if self.folds(it.id):
             self.toggle(it.id)
@@ -232,12 +269,15 @@ class ConfigSidebar(tk.Frame):
             moves = list((getattr(self.app, "moves", None) or {}).values())
         except Exception:
             moves = []
+        robot = str(getattr(cfg, "robot", "") or "")
+        tests = self._tests()
         sig = (tuple((getattr(mc, "id", "") or "", mc.label(), getattr(mc, "type", "")) for mc in motors),
-               tuple((m.move_id, m.name, m.kind, m.motor_type) for m in moves))
+               tuple((m.move_id, m.name, m.kind, m.motor_type) for m in moves), robot,
+               tuple((t.test_id, t.name, len(t.steps), next((str((x.params or {}).get("config", "")) for x in t.steps if x.op == "system"), "")) for t in tests))
         if sig == self._motor_sig:
             return
         try:
-            self._rebuild_dyn(motors, moves)
+            self._rebuild_dyn(motors, moves, robot, tests)
             self._motor_sig = sig                          # only once the rows stand: a failed build is tried again
         except Exception as e:
             import traceback; traceback.print_exc()
@@ -251,7 +291,20 @@ class ConfigSidebar(tk.Frame):
             self.apply_filter()
             self.select_page(getattr(self.app, "step", None))
 
-    def _rebuild_dyn(self, motors, moves):
+    def _tests(self):
+        """The saved tests: the application's list once its Test page has read them, else read here once."""
+        try:
+            got = getattr(self.app, "tests", None)
+            if isinstance(got, dict):
+                return list(got.values())
+            if self._tests_own is None:
+                from .testplan import Test
+                self._tests_own = list(Test.load_all().values())
+            return self._tests_own
+        except Exception:
+            return []
+
+    def _rebuild_dyn(self, motors, moves, robot="", tests=()):
         for rid in self._dyn_order:
             row = self._rows.pop(rid, (None, []))[0]
             self._badges.pop(rid, None); self._marks.pop(rid, None)
@@ -261,14 +314,29 @@ class ConfigSidebar(tk.Frame):
         def add(rid, parent, label, icon, ind, click, **more):
             self._make_row(rid, label, icon, ind, click)
             self._dyn[rid] = dict(parent=parent, label=label, **more); self._dyn_order.append(rid)
+        from . import test_groups as TG                   # 0.8.111: the tests under the motors they run and the joints they move
+        mvd = {m.move_id: m for m in moves}
+        def tlabel(t):                                    # a test's row: its id, its name and the motors it runs (0.8.112)
+            ms = TG.info(t, mvd)["motors"]
+            return "%s  %s%s" % (t.test_id, t.name, ("   [%s]" % ", ".join(ms)) if ms else "")
         for n, mc in enumerate(motors):
             add("motor:%d" % n, "motors", mc.label(), "motors", 18, lambda n=n: self._motor_clicked(n), motor=n)
+            for t in TG.for_motor(tests, getattr(mc, "id", "") or "", getattr(mc, "type", ""), mvd):
+                add("tm:%d:%s" % (n, t.test_id), "motor:%d" % n, tlabel(t), "test", 36, lambda tid=t.test_id: self._test_clicked(tid), test=t.test_id)
         for n, mc in enumerate(motors):
             add("mmotor:%d" % n, "moves", mc.label(), "motors", 18, lambda n=n: self._move_motor_clicked(n), motor=n)
             for m in moves:
                 if m.motor_type == getattr(mc, "type", m.motor_type):
                     add("mv:%d:%s" % (n, m.move_id), "mmotor:%d" % n, "%s  %s" % (m.move_id, m.name), "move", 36,
                         lambda n=n, mid=m.move_id: self._move_clicked(n, mid), motor=n, move=m.move_id)
+        from . import frus as FR                         # FRU-Joints (0.8.110): the robot's FRUs, each folding, and its joints
+        for f in FR.frus_for(robot):
+            add("fru:%s" % f.id, "joint", f.label, "robots", 18, lambda f=f: self._fru_clicked(f.id), fru=f.id)
+            for j in f.joints:
+                add("fj:%s:%s" % (f.id, j.id), "fru:%s" % f.id, j.label, "joint", 36, lambda f=f, j=j: self._joint_clicked(f.id, j.id), fru=f.id, joint=j.id)
+                for t in TG.for_joint(tests, f.id, j.id, mvd):
+                    add("tj:%s:%s:%s" % (f.id, j.id, t.test_id), "fj:%s:%s" % (f.id, j.id), tlabel(t), "test", 54,
+                        lambda tid=t.test_id: self._test_clicked(tid), test=t.test_id)
         self._open = {r for r in self._open if r in CP.BY_ID or r in self._dyn}
         self._open = {r for r in self._open if self.folds(r)}
 
@@ -299,6 +367,7 @@ class ConfigSidebar(tk.Frame):
     def _motor_clicked(self, n):
         """A motor under Motors: the Motors page, with this motor the active one when it is selected and running (the page lists
         every motor and takes its own selection as before)."""
+        self.toggle("motor:%d" % n)                      # its tests, listed or folded away (0.8.111)
         if not self._goto(CP.PAGE["enable"]):
             return
         self._activate(n)
@@ -324,6 +393,50 @@ class ConfigSidebar(tk.Frame):
         except Exception as e:
             app.log("sidebar: move %s not picked: %s" % (move_id, e))
         self.select_page(CP.PAGE["move"])
+
+    def _fru_clicked(self, fru_id):
+        """A FRU under FRU-Joints: its joints are listed or folded away, and the FRU-Joints page shows that FRU."""
+        self.toggle("fru:%s" % fru_id)
+        self._show_joint(fru_id, "")
+
+    def _joint_clicked(self, fru_id, joint_id):
+        """A joint under a FRU: the FRU-Joints page on that joint, and the tests that move it listed or folded away (0.8.111)."""
+        self.toggle("fj:%s:%s" % (fru_id, joint_id))
+        self._show_joint(fru_id, joint_id)
+
+    def _test_clicked(self, test_id):
+        """A test under a motor or a joint: the Test page with that test chosen, and its editor opened - as Edit on that page does
+        (0.8.111). Not while a test runs or a result waits."""
+        app = self.app
+        if not self._goto(CP.PAGE["test"]):
+            return
+        try:
+            if getattr(app.engine, "running", False):
+                app.log("a test is running: %s is not opened for editing" % test_id); return
+            app.edit_test(test_id)
+        except Exception as e:
+            app.log("sidebar: test %s not opened: %s" % (test_id, e))
+
+    def _show_joint(self, fru_id, joint_id):
+        if not self._goto(CP.PAGE["joint"]):
+            return
+        self._picked_joint = (fru_id, joint_id)
+        try:
+            w = self.app.page_widgets.get(CP.PAGE["joint"])
+            if w is not None:
+                w.show(fru_id, joint_id)
+        except Exception as e:
+            self.app.log("sidebar: FRU-Joints page: %s" % e)
+        self.select_page(CP.PAGE["joint"])
+
+    def _active_joint_row(self):
+        """Under an open FRU-Joints: the row of the FRU or joint the page shows."""
+        fru_id, joint_id = getattr(self, "_picked_joint", ("", ""))
+        rid = "fj:%s:%s" % (fru_id, joint_id)
+        if joint_id and rid in self._rows and not self._hidden(rid):
+            return rid
+        rid = "fru:%s" % fru_id
+        return rid if fru_id and rid in self._rows else None
 
     def _active_motor_n(self):
         app = self.app
@@ -432,6 +545,8 @@ class ConfigSidebar(tk.Frame):
             show = self._active_motor_row() or show
         elif show == "moves" and "moves" in self._open:   # the active motor, or the move picked, under an open Moves (0.8.108)
             show = self._active_move_row() or show
+        elif show == "joint" and "joint" in self._open:   # the FRU or the joint picked, under an open FRU-Joints (0.8.110)
+            show = self._active_joint_row() or show
         while show is not None and show not in self._dyn and self._hidden(show):
             show = CP.BY_ID[show].parent or None           # under a closed item: that item is marked
         old, self._shown_active = self._shown_active, show
@@ -666,19 +781,69 @@ class OverviewFrame(ttk.Frame):
 
 # ---------------------------------------------------------------------------------------------- the sensors page
 class JointFrame(ttk.Frame):
-    """Joint: the coupled motor groups of the loaded configuration (members, allowed skew) and what is planned (config_pages.SECTIONS["joint"])."""
+    """FRU-Joints: the robot's FRUs and the joints in each, with the motors the loaded configuration drives them with (0.8.110), then
+    the coupled motor groups of the configuration (members, allowed skew) and what is planned (config_pages.SECTIONS["joint"]).
+    show(fru, joint) marks a FRU or one of its joints - the sidebar's FRU-Joints > FRU > joint."""
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
         self.sec = CP.SECTIONS["joint"]
+        self.picked = ("", "")
         ttk.Label(self, text=self.sec.intro, wraplength=900, justify="left").pack(anchor="w", pady=(0, 8))
+        self.lbl_pick = ttk.Label(self, text="", font=("TkDefaultFont", 11, "bold"))
+        self.lbl_pick.pack(anchor="w", pady=(0, 4))
+        self.frus = tk.Frame(self, bg=T.BG)
+        self.frus.pack(anchor="w", fill="x")
+        tk.Label(self, text="COUPLED GROUPS AND MOTORS OF THE CONFIGURATION", bg=T.BG, fg=T.MUTED, font=("TkDefaultFont", 9, "bold"), anchor="w").pack(fill="x", pady=(14, 2))
         self.table = tk.Frame(self, bg=T.BG)
         self.table.pack(anchor="w", fill="x")
         if self.sec.planned:
             ttk.Label(self, text="Planned: " + "; ".join(self.sec.planned) + ".", foreground=T.MUTED, wraplength=900, justify="left").pack(anchor="w", pady=(12, 0))
         self.refresh()
 
+    def show(self, fru_id="", joint_id=""):
+        """Mark a FRU (all its joints) or one joint; "" for neither."""
+        self.picked = (fru_id or "", joint_id or "")
+        self._fill_frus()
+
+    def _fill_frus(self):
+        from . import frus as FR
+        from .kinematics import model_of
+        for w in self.frus.winfo_children():
+            w.destroy()
+        cfg = self.app.syscfg
+        robot = str(getattr(cfg, "robot", "") or "")
+        try:
+            drives = FR.motors_of(model_of(self.app)) if cfg.motors else {}
+        except Exception:
+            drives = {}
+        have = {(getattr(m, "id", "") or ""): m for m in cfg.motors}
+        fru_id, joint_id = self.picked
+        f0 = FR.BY_ID.get(fru_id); j0 = FR.joint(fru_id, joint_id) if joint_id else None
+        try:
+            from .robots import robot as robot_of
+            rname = getattr(robot_of(robot), "name", "") or "no robot picked: every FRU is listed"
+        except Exception:
+            rname = robot or "no robot picked: every FRU is listed"
+        self.lbl_pick.configure(text=("%s  >  %s" % (f0.label, j0.label) if j0 else f0.label if f0 else "FRUs and joints") + "     (%s)" % rname)
+        for c, h in enumerate(("FRU", "JOINT", "AXES", "MOTORS IN THIS CONFIGURATION", "NOTE")):
+            tk.Label(self.frus, text=h, bg=T.PANEL2, fg=T.MUTED, font=("TkDefaultFont", 9, "bold"), padx=10, pady=4, anchor="w").grid(row=0, column=c, sticky="ew")
+        r = 1
+        for f in FR.frus_for(robot):
+            for n, j in enumerate(f.joints):
+                ids = drives.get("%s.%s" % (f.id, j.id), [])
+                motors = ", ".join((have[i].label() if i in have else "%s (not in this configuration)" % i) for i in ids) if ids else "-"
+                on = f.id == fru_id and (not joint_id or j.id == joint_id)
+                bg = T.ROW_ACTIVE if on else T.FIELD
+                for c, v in enumerate((f.label if n == 0 else "", j.label, FR.describe(j), motors, j.note)):
+                    tk.Label(self.frus, text=v, bg=bg, fg=T.TEXT if (c != 4 and (ids or c < 3)) else T.MUTED, padx=10, pady=3, anchor="w",
+                             font=("TkDefaultFont", 10, "bold") if (c == 0 or (on and c == 1)) else ("TkDefaultFont", 10)).grid(row=r, column=c, sticky="ew", pady=(4 if n == 0 else 1, 1))
+                r += 1
+        for c in range(5):
+            self.frus.grid_columnconfigure(c, weight=1 if c == 4 else 0)
+
     def refresh(self):
+        self._fill_frus()
         for w in self.table.winfo_children():
             w.destroy()
         cfg = self.app.syscfg

@@ -9,6 +9,7 @@
 3. Click a test. Its id tells you what it is for: `t...` rotary single-axis, `tL...` linear single-axis, `tm...` multi-axis.
 4. Press **Run**. The Progress table fills in. When it finishes a result window shows PASS in green or FAIL in red.
 5. **Show Report** opens the CSV; **Test Next DUT** runs the same test again for the next unit.
+   The list is under headings (0.8.111): the FRU and joint a test moves - *Torso > Waist yaw* - and *Bench* for the tests of one actuator. Click a heading's triangle to fold it; pick the test itself, not the heading.
 6. **Many runs on one unit (0.8.105).** In the serial number dialog set **Run #** to how many times the test is to run in a row (1 unless changed). The runs follow one another without the result screen; the page reads *running 4 of 50*, **Stop** or an E-stop ends the series, and so does the first run that does not pass unless that box is cleared. The result screen at the end counts the series. Every run has its own folder under `test_results/`, so Analyze > Repeatability compares them.
 
 Stop the run with **Stop**; stop everything at once with **E-STOP**. The full story is in [Training, Part 1](Training_1_User_Mode.md).

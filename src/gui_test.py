@@ -104,19 +104,28 @@ class TestPagesMixin:
         ttk.Button(srow, text="Clear", width=6, command=lambda: self.var_test_q.set("")).pack(side="left")
         self.lbl_test_count = ttk.Label(srow, text="", foreground=MUTED); self.lbl_test_count.pack(side="left", padx=10)
         self.var_test_q.trace_add("write", lambda *a: self._fill_tests())
-        cols = (("id", "TEST ID", 80), ("name", "NAME", 240), ("dut", "DUT / P/N", 200), ("type", "TYPE", 90), ("steps", "STEPS", 60), ("notes", "DESCRIPTION", 420))
-        self.tree_tests = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=7, selectmode="browse")
+        cols = (("id", "TEST ID", 140), ("name", "NAME", 240), ("dut", "DUT / P/N", 170), ("type", "TYPE", 90), ("steps", "STEPS", 55), ("motors", "MOTORS", 150), ("notes", "DESCRIPTION", 400))
+        # 0.8.111: the tests under headings - the FRU and joint each moves (Torso > Waist yaw), bench tests of one actuator after them.
+        # The first column holds a heading's triangle (click it to fold the heading) and its name.
+        tf = ttk.Frame(f); tf.pack(anchor="w", fill="x", pady=6)                        # 0.8.112: with a scrollbar
+        self.tree_tests = ttk.Treeview(tf, columns=[c[0] for c in cols], show="tree headings", height=12, selectmode="browse")
+        self.tree_tests.heading("#0", text="FRU  >  JOINT", anchor="w"); self.tree_tests.column("#0", width=340, anchor="w", stretch=False)
         for k, h, w in cols:
-            self.tree_tests.heading(k, text=h, anchor="center"); self.tree_tests.column(k, width=w, anchor="center" if k not in ("name", "notes", "dut") else "w")
-        self.tree_tests.pack(anchor="w", fill="x", pady=6)
+            self.tree_tests.heading(k, text=h, anchor="center"); self.tree_tests.column(k, width=w, anchor="center" if k not in ("name", "notes") else "w")
+        self.tree_tests.tag_configure("group", font=("TkDefaultFont", 10, "bold"))
+        sb_t = ttk.Scrollbar(tf, orient="vertical", command=self.tree_tests.yview); self.tree_tests.configure(yscrollcommand=sb_t.set)
+        sb_t.pack(side="right", fill="y"); self.tree_tests.pack(side="left", fill="x", expand=True)
+        self._test_groups_closed = set()
         ttk.Label(f, text="Progress", style="Big.TLabel").pack(anchor="w")
         pc = (("n", "#", 40), ("step", "STEP", 360), ("status", "STATUS", 90), ("detail", "DETAIL", 620))
-        self.tree_prog = ttk.Treeview(f, columns=[c[0] for c in pc], show="headings", height=10)
+        pf = ttk.Frame(f); pf.pack(anchor="w", fill="both", expand=True)                  # 0.8.112: with a scrollbar
+        self.tree_prog = ttk.Treeview(pf, columns=[c[0] for c in pc], show="headings", height=10)
         for k, h, w in pc:
             self.tree_prog.heading(k, text=h, anchor="center"); self.tree_prog.column(k, width=w, anchor="center" if k in ("n", "status") else "w")
         self.tree_prog.tag_configure("pass", foreground=OK); self.tree_prog.tag_configure("fail", foreground=BAD)
         self.tree_prog.tag_configure("running", foreground=ACCENT); self.tree_prog.tag_configure("skipped", foreground=MUTED); self.tree_prog.tag_configure("aborted", foreground=WARN)
-        self.tree_prog.pack(anchor="w", fill="both", expand=True)
+        sb_p = ttk.Scrollbar(pf, orient="vertical", command=self.tree_prog.yview); self.tree_prog.configure(yscrollcommand=sb_p.set)
+        sb_p.pack(side="right", fill="y"); self.tree_prog.pack(side="left", fill="both", expand=True)
         self._refresh_tests()
         return f
 
@@ -127,22 +136,81 @@ class TestPagesMixin:
         self._fill_tests()
 
     def _fill_tests(self):
-        """The test table: every test whose id, name, DUT, type or description contains all the words in the Search box."""
+        """The test table: every test whose id, name, DUT, type or description contains all the words in the Search box, under the
+        heading of the FRU and joint it moves (test_groups.grouped; 0.8.111). A heading's row is "grp:<key>": it is not a test."""
         from .search import matches
+        from . import test_groups as TG
         q = self.var_test_q.get() if hasattr(self, "var_test_q") else ""
         keep = self.tree_tests.selection()
+        closed = getattr(self, "_test_groups_closed", None)
+        if closed is None:
+            closed = self._test_groups_closed = set()
+        for g in self.tree_tests.get_children():                    # which headings the user folded
+            if str(g).startswith("grp:"):
+                try:
+                    (closed.discard if self.tree_tests.item(g, "open") else closed.add)(g)
+                except Exception:
+                    pass
         self.tree_tests.delete(*self.tree_tests.get_children())
         shown = 0
+        want = []
         for t in self.tests.values():
             dut = ("%s %s%s" % (t.dut.name, t.dut.part_number, " (S/N)" if t.dut.require_serial else "")).strip()
-            if not matches(q, t.test_id, t.name, dut, t.type, t.description):
-                continue
-            self.tree_tests.insert("", "end", iid=t.test_id, values=(t.test_id, t.name, dut, t.type, len(t.steps), t.description[:80]))
-            shown += 1
-        if keep and keep[0] in self.tree_tests.get_children():
+            if matches(q, t.test_id, t.name, dut, t.type, t.description):
+                want.append(t)
+        try:
+            groups = TG.grouped(want, getattr(self, "moves", None))
+        except Exception as e:
+            self.log("tests are listed without headings: %s" % e)
+            groups = [("all", "Tests", want)]
+        for key, label, tests in groups:
+            gid = "grp:" + key
+            self.tree_tests.insert("", "end", iid=gid, text="%s   (%d)" % (label, len(tests)), values=("", "", "", "", "", "", ""), open=(gid not in closed) or bool(q), tags=("group",))
+            for t in tests:
+                dut = ("%s %s%s" % (t.dut.name, t.dut.part_number, " (S/N)" if t.dut.require_serial else "")).strip()
+                self.tree_tests.insert(gid, "end", iid=t.test_id, values=(t.test_id, t.name, dut, t.type, len(t.steps), self._test_motors(t), t.description[:120]))
+                shown += 1
+        if keep and not str(keep[0]).startswith("grp:") and self.tree_tests.exists(keep[0]):
             self.tree_tests.selection_set(keep[0])                  # the chosen test stays chosen while it is still listed
         if hasattr(self, "lbl_test_count"):
             self.lbl_test_count.configure(text=("%d of %d tests" % (shown, len(self.tests))) if (q or shown != len(self.tests)) else "%d tests" % len(self.tests))
+
+    def _test_motors(self, t):
+        """The MOTORS column (0.8.112): the motors the test runs, from its system configuration - "MR_003", "ML_001, ML_002" - and for a
+        bench test, which has none, the node it addresses and the type its moves are for: "node 1 (rotary)"."""
+        try:
+            from . import test_groups as TG
+            inf = TG.info(t, getattr(self, "moves", None))
+            if inf["motors"]:
+                return ", ".join(inf["motors"])
+            nodes = sorted({s.node for s in t.steps if s.op not in TG.NO_MOTOR_OPS and isinstance(s.node, int)})
+            kind = " (%s)" % " + ".join(inf["types"]) if inf["types"] else ""
+            return ("node %s%s" % (", ".join(str(n) for n in nodes), kind)) if nodes else "-"
+        except Exception:
+            return "-"
+
+    def edit_test(self, test_id):
+        """Choose a test in the Test page's list and open its editor, as Edit does (the sidebar's Motors > motor > test and
+        FRU-Joints > FRU > joint > test, 0.8.111). False when there is no such test."""
+        if test_id not in getattr(self, "tests", {}):
+            self._refresh_tests()
+        t = self.tests.get(test_id)
+        if t is None:
+            return False
+        if hasattr(self, "var_test_q") and self.var_test_q.get():
+            self.var_test_q.set("")                                  # the whole list, so the test is in it
+        if self.tree_tests.exists(test_id):
+            try:
+                self.tree_tests.item(self.tree_tests.parent(test_id), open=True)
+            except Exception:
+                pass
+            self.tree_tests.selection_set(test_id)
+            try:
+                self.tree_tests.see(test_id)
+            except Exception:
+                pass
+        self._test_editor(t)
+        return True
 
     def _selected_test(self):
         sel = self.tree_tests.selection()
@@ -636,7 +704,7 @@ class TestPagesMixin:
         # 0.8.105: straight on to Run - the same test again, as if Run had been pressed: its DUT serial number dialog opens (scan the
         # next unit, set Run #), or the test starts at once when it asks for no serial number
         t = self.engine.test
-        if t is not None and t.test_id in self.tree_tests.get_children():
+        if t is not None and self.tree_tests.exists(t.test_id):
             self.tree_tests.selection_set(t.test_id)
         self.after(100, self._run_test)
 

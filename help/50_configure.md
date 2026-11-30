@@ -6,7 +6,7 @@
 
 Choose **Configure** on the launch screen and the application opens **on the Robots page** - the robot comes first - with a list down the left, like QGroundControl's Vehicle Configuration view. Click an item to open its page. The line under the banner says what the page is for; on the Motors pages it also carries the tabs **Enable** and **Move**.
 
-The items are: **Overview, Connection, Robots, Motors, Moves, Joint, Sensors** (with **Lidars** and **IMUs > VN-100, Livox Mid-360 IMU** set in under it, 0.8.101)**, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**; under the divider **Parameters, Firmware, Test** and **Monitor**. User mode shows only Test and Monitor.
+The items are: **Overview, Connection, Robots, Motors, Moves, FRU-Joints, Sensors** (with **Lidars** and **IMUs > VN-100, Livox Mid-360 IMU** set in under it, 0.8.101)**, Battery, Collision, Failsafes, Failure Injection, Drive Modes, Joystick, Radio, Return & Dock**; under the divider **Parameters, Firmware, Test** and **Monitor**. User mode shows only Test and Monitor.
 
 **Folding (0.8.107).** An item with a list under it has a small triangle at its right and is closed when the window opens: **Sensors** (Lidars, IMUs), **IMUs** inside it (VN-100, Livox Mid-360 IMU) and **Motors** (the configuration's motors). A click opens the item's page and its list; a second click closes the list. A click on a motor under Motors opens the Motors page with that motor the active one, when it is selected and running; the Motors page still lists every motor and takes its own selection, and the sidebar's mark follows it. When the page showing is under a closed item, that item carries the mark. **Moves** folds the same way (0.8.108): the configuration's motors under it, and under each motor the saved moves for its type; a click on a move opens the Moves page with that motor active and that move picked. The Moves page is as it was.
 
@@ -34,7 +34,23 @@ Enable and disable the drives, reset faults, and set the gains a drive holds wit
 
 Define a move (ramp, hold, sine: limits, speed, amplitude, period, gains), run it by hand with Go and Stop, Find Home and Go Home, and **Save as move** to add it under a name to the motor's moves in the system configuration, which tests then reference. Moves was a tab of Motors until 0.8.29; it is its own page now.
 
-## Joint
+## FRU-Joints
+
+**FRUs and their joints (0.8.110).** The item was *Joint*; it is now **FRU-Joints** and folds like Sensors, Motors and Moves. Under it are the robot's FRUs - the parts that are swapped as one - and under each FRU its joints:
+
+| FRU | Joints (axes) |
+|---|---|
+| Torso | Waist yaw, Waist pitch (bow), Waist roll |
+| Head | Neck pitch, Neck yaw |
+| Left Arm, Right Arm | Shoulder (3), Elbow, Wrist (2), Hand - 7 axes |
+| Left Leg, Right Leg | Hip (3), Knee, Ankle (2), Foot (a node: force sensor and IMU) - 6 axes |
+| Wheelbase | Z stage, Wheel drives (2) |
+
+Which FRUs are listed follows the robot picked on the Robots page: a walking robot has the legs and no Wheelbase, a wheelbase robot the Wheelbase and no legs, the Torso Arm the torso and the two arms; with no robot picked every FRU is listed. A click on FRU-Joints opens the page and lists the FRUs; a click on a FRU lists its joints and marks the FRU on the page; a click on a joint marks that joint. The page's table gives, for every joint, its axes and the motors the loaded configuration drives it with - taken from the configuration's robot model (on the torso rig: Waist yaw is MR_003, the rig's *hip rotation*; Waist pitch is the pair ML_001, ML_002, the *bow*). On the whole robot "hip" is the legs' joint, so the torso's are called waist. A joint in the robot model is tied to one here by its `fru_joint` entry (`"left_leg.knee"`). The search box finds a FRU or a joint by name.
+
+**Wide rows (0.8.112).** When a row is wider than the sidebar - a test's id, name and motors - a scrollbar appears along the sidebar's bottom; drag it, or hold Shift and turn the wheel. The folding triangles are at the left of the rows, so they stay in view.
+
+**The tests of a joint and of a motor (0.8.111).** A joint that tests move folds too: under it are those tests, and a click on one opens the Test page with that test chosen and its editor open (as the page's Edit does). Under **Motors**, each motor likewise lists the tests that run it, and the bench tests written for its type. Which tests those are comes from the tests themselves: a test's `system` step names its configuration, its steps address the motors by node (node n is the configuration's n-th motor; a coupled motor brings its partner), and the configuration's robot model ties the motors to joints. On the **Test page** the same grouping heads the list: *Torso > Waist yaw*, *Torso > Waist pitch (bow)*, *Torso > Waist yaw + Waist pitch (bow)* for a test that moves both, then *Bench > Rotary actuator* and *Bench > Linear actuator* for tests with no system configuration.
 
 A joint is what moves: one motor, or coupled motors that act as one. The page lists the joints of the loaded configuration (coupled groups with their members and allowed skew, and the single motors) with their travel. Planned: a name per joint, joint travel limits in joint units, kinematic sign and ratio per motor, and the order of joints along a robot.
 

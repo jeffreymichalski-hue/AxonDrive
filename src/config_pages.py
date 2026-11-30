@@ -49,8 +49,8 @@ ITEMS: List[Item] = [
          "enable disable fault reset motor actuator node select tick coupled", help="Motors"),
     Item("moves", "Moves", "move", PAGE["move"], "Define moves (ramp, hold, sine), run them by hand, find and go home.",
          "move jog find home go home ramp sine hold speed limits define", help="Moves"),
-    Item("joint", "Joint", "joint", PAGE["joint"], "The joints: which motors act together, their coupling and travel.",
-         "joint coupled group skew kinematics travel", help="Joint"),
+    Item("joint", "FRU-Joints", "joint", PAGE["joint"], "The robot's FRUs (torso, head, arms, legs, wheelbase) and the joints in each: which motors act together, their coupling and travel.",
+         "joint fru frus coupled group skew kinematics travel torso head neck arm shoulder elbow wrist hand leg hip knee ankle foot waist wheelbase", help="FRU-Joints"),
     Item("sensors", "Sensors", "sensors", PAGE["sensors"], "The IMUs on the boards: live attitude, mount orientation, six-side and gyro calibration, level horizon.",
          "encoder imu a1333 admt4000 bmi270 bmi330 asm330 vn100 position sensor calibration orientation gyro level horizon",
          help="Sensors"),
@@ -155,6 +155,7 @@ class Section:
 
 SECTIONS: Dict[str, Section] = {
     "joint": Section(
+        "A FRU is a part of the robot that is swapped as one - the torso, the head, an arm, a leg, the wheelbase - and holds joints. "
         "A joint is the thing that moves: one motor, or several that act together. Coupled motors (the same letter in the node table's COUPLED column) move as "
         "one joint and protect each other; the allowed skew between them and the joint's travel are set here.",
         planned=("a name for each joint", "joint travel limits in joint units (the motors' travel, through the mechanism)", "kinematic sign and ratio per motor",

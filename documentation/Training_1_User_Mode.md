@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 1 - Running Tests (User Mode)
 
-*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.106, November 2026.*
+*For operators who run AxonDrive tests and read their results. No test editing, no manual motion. AxonDrive 0.8.112, November 2026.*
 
 ## 1. What AxonDrive is
 
@@ -48,6 +48,8 @@ The words are only the state; the solid button beside them is what you press. **
 3. Press **Run**. The Progress table fills in: one row per step with STATUS (running, pass, fail, skipped, aborted) and DETAIL (what was measured). The outcome label next to the buttons shows RUNNING, then PASS, FAIL or ABORTED.
 4. **Stop** aborts the run: every motor is told to stop and the drives are disabled.
 5. At the end a result window appears: PASS in green or FAIL in red, the DUT and serial, test time, and for a FAIL the failed steps with what was measured. **Show Report** opens the CSV. **Test Next DUT** goes straight on to Run for the same test (0.8.105): the serial prompt opens by itself, or the test starts at once when it asks for no serial; **Close** returns to the Test page.
+
+**The list is grouped (0.8.111).** The tests stand under headings that say what they move: the FRU and joint - *Torso > Waist yaw*, *Torso > Waist pitch (bow)*, *Torso > Waist yaw + Waist pitch (bow)* for a test that moves both - and, after them, *Bench > Rotary actuator* and *Bench > Linear actuator* for the tests of a single actuator on the bench. Each heading shows how many tests it holds and folds at the triangle in front of it. Select the test's own row to run it; a heading is not a test. Search filters the list as before and opens the headings it finds tests under. The **MOTORS** column (0.8.112) names the motors a test runs - `MR_003`, or `ML_001, ML_002` for the coupled pair; a bench test names none and shows the node it addresses and its type, `node 1 (rotary)`. The test list and the Progress list each have a scrollbar at their right.
 
 Serial numbers: a test can require a serial. If it does, a prompt asks for it before the run starts and it goes into the report file name and header.
 
