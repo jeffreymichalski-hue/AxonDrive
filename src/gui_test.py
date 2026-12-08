@@ -18,13 +18,36 @@ from .theme import OK, BAD, WARN, ACCENT, MUTED, FIELD
 from . import theme as T
 
 
+SETUP_HINTS = (                                                                    # 0.8.119: a failed setup step, in the operator's words
+    ("imu_connect", "Check the VN-100: its USB cable plugged in at both ends. Then press Test Next DUT or Run."),
+    ("lidar_connect", "Check the lidar: powered on and its Ethernet cable in. Then press Test Next DUT or Run."),
+    ("system", "Check the motors: power on and the EtherCAT cables in. Then press Test Next DUT or Run."),
+    ("imu_zero", "Check that the IMU is connected and the robot is still. Then press Test Next DUT or Run."),
+)
+
+
+def setup_hint(label, detail=""):
+    """What to check when this failed result row is a setup step (connecting an IMU, the lidar or the motors), or ""."""
+    lab = str(label or "").strip().lower()
+    if "ESTOP" in str(detail or "") or "E-stop" in str(detail or ""):                    # 0.8.121
+        return "The E-stop is engaged. Release it (or power its circuit), then press Test Next DUT or Run."
+    if "link to this motor is lost" in str(detail or ""):
+        return "Check the motors: power on and the EtherCAT cables in. Then press Test Next DUT or Run."
+    if lab.startswith("system") and "could not open interface" in str(detail or ""):     # 0.8.120: a permission, not a cable
+        return "AxonDrive is not allowed to open the network ports. See the status log (Show Report) for the one command that grants it, then restart AxonDrive."
+    for op, hint in SETUP_HINTS:
+        if lab.startswith(op):
+            return hint
+    return ""
+
+
 class TestPagesMixin:
     # ------------------------------------------------------------------ setup
     def _init_test_support(self):
         self.moves = Move.load_all()
         self.tests = Test.load_all()
         self.runner = MotionRunner(self.get_master, self._make_master_for_runner, self.log)
-        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test, monitor=self._monitor_from_test, lidar_connect=self._lidar_connect_from_test,
+        self.engine = TestEngine(lambda: self.master_, self.runner, self.log, group_of=self._group_of_node, system_setup=self._system_setup_from_test, imu_zero=self._imu_zero_from_test, monitor=self._monitor_from_test, lidar_connect=self._lidar_connect_from_test, imu_connect=self._imu_connect_from_test,
                                  imu_track_clear=self._imu_track_clear_from_test, metrics=self._metrics_from_test,
                                  imu_track_save=self._imu_track_save_from_test)
         self.engine.node_params = self._node_params      # steps inherit each motor's saved home set, gravity ff and mode-5 gains
@@ -115,7 +138,7 @@ class TestPagesMixin:
         self.tree_tests.tag_configure("group", font=("TkDefaultFont", 10, "bold"))
         sb_t = ttk.Scrollbar(tf, orient="vertical", command=self.tree_tests.yview); self.tree_tests.configure(yscrollcommand=sb_t.set)
         sb_t.pack(side="right", fill="y"); self.tree_tests.pack(side="left", fill="x", expand=True)
-        self._test_groups_closed = set()
+        self._testgroups_closed = set()
         ttk.Label(f, text="Progress", style="Big.TLabel").pack(anchor="w")
         pc = (("n", "#", 40), ("step", "STEP", 360), ("status", "STATUS", 90), ("detail", "DETAIL", 620))
         pf = ttk.Frame(f); pf.pack(anchor="w", fill="both", expand=True)                  # 0.8.112: with a scrollbar
@@ -137,14 +160,14 @@ class TestPagesMixin:
 
     def _fill_tests(self):
         """The test table: every test whose id, name, DUT, type or description contains all the words in the Search box, under the
-        heading of the FRU and joint it moves (test_groups.grouped; 0.8.111). A heading's row is "grp:<key>": it is not a test."""
+        heading of the FRU and joint it moves (testgroups.grouped; 0.8.111). A heading's row is "grp:<key>": it is not a test."""
         from .search import matches
-        from . import test_groups as TG
+        from . import testgroups as TG
         q = self.var_test_q.get() if hasattr(self, "var_test_q") else ""
         keep = self.tree_tests.selection()
-        closed = getattr(self, "_test_groups_closed", None)
+        closed = getattr(self, "_testgroups_closed", None)
         if closed is None:
-            closed = self._test_groups_closed = set()
+            closed = self._testgroups_closed = set()
         for g in self.tree_tests.get_children():                    # which headings the user folded
             if str(g).startswith("grp:"):
                 try:
@@ -179,7 +202,7 @@ class TestPagesMixin:
         """The MOTORS column (0.8.112): the motors the test runs, from its system configuration - "MR_003", "ML_001, ML_002" - and for a
         bench test, which has none, the node it addresses and the type its moves are for: "node 1 (rotary)"."""
         try:
-            from . import test_groups as TG
+            from . import testgroups as TG
             inf = TG.info(t, getattr(self, "moves", None))
             if inf["motors"]:
                 return ", ".join(inf["motors"])
@@ -623,7 +646,11 @@ class TestPagesMixin:
         # modal without covering the page and without a Tk grab (0.8.62): the page stays visible behind the panel, the sidebar and the
         # Test page's actions refuse until the panel is acknowledged (see result_up), the Monitor window and E-STOP keep working
         w = tk.Frame(self, bg=bg, bd=2, relief="ridge")
-        w.place(relx=0.5, rely=0.5, anchor="center", width=1100, height=640)
+        try:                                                                       # 0.8.119: never larger than the window it is drawn in
+            pw = min(1100, max(640, int(self.winfo_width()) - 16)); ph = min(640, max(420, int(self.winfo_height()) - 16))
+        except Exception:
+            pw, ph = 1100, 640
+        w.place(relx=0.5, rely=0.5, anchor="center", width=pw, height=ph)
         w.lift()
         self.result_screen = w
         f = tk.Frame(w, bg=bg); f.pack(fill="both", expand=True)
@@ -632,7 +659,15 @@ class TestPagesMixin:
             self._result_logo = logo
             tk.Label(f, image=logo, bg=bg).grid(row=0, column=0, padx=16, pady=8, sticky="w")
         tk.Label(f, text="%s  -  %s  -  Result" % (t.test_id, t.name), bg=bg, font=("Verdana", 15, "bold"), wraplength=760).grid(row=0, column=1, columnspan=2, pady=8)
-        tk.Label(f, text=eng.outcome, bg=bg, fg="white", font=("Verdana", 64, "bold")).grid(row=1, column=0, columnspan=3, pady=10, sticky="nsew")
+        fails = [r for r in eng.results if r.status in ("fail", "aborted")]
+        big = 64 if len(fails) <= 2 else 44                                        # 0.8.119: a long failure list leaves the outcome less room, the buttons none less
+        hint = setup_hint(fails[0].label, fails[0].detail) if fails else ""
+        if hint:
+            big = 44
+        oc = tk.Frame(f, bg=bg); oc.grid(row=1, column=0, columnspan=3, pady=(10 if big == 64 else 2), sticky="nsew")
+        tk.Label(oc, text=eng.outcome, bg=bg, fg="white", font=("Verdana", big, "bold")).pack()
+        if hint:                                                                   # the run stopped while setting up: say what to check, in plain words
+            tk.Label(oc, text="The test did not run.  " + hint, bg=bg, fg="white", font=("Verdana", 12, "bold"), wraplength=pw - 80).pack(pady=(0, 2))
         m = self.master_
         dut = "node 1: %s" % (m.slaves[0].name if (m and m.slaves) else "no device")
         if m and m.slaves and m.slaves[0].is_axon:
@@ -646,14 +681,14 @@ class TestPagesMixin:
                   (" - runs %s" % ", ".join(str(n) for n in sr["failed_runs"][:10])) if sr["failed_runs"] else "", sr.get("over", ""))) if sr else ""
         tk.Label(f, text="Test time: %.1f s      Result: %s      %s%s" % (eng.duration_s, eng.outcome, eng.started_str, series), bg=bg, font=("Verdana", 11),
                  wraplength=1040).grid(row=3, column=0, columnspan=3, pady=2)
-        fails = [r for r in eng.results if r.status in ("fail", "aborted")]
+        MAX_ROWS = 4                                                               # what fits above the buttons; the rest is in the report
         if fails:
             fd = tk.Frame(f, bg="white", relief="ridge", bd=2)
             fd.grid(row=4, column=0, columnspan=3, padx=60, pady=8, sticky="ew")
             tk.Label(fd, text="FAILURE DETAIL : %d failed step(s)" % len(fails), bg="white", fg="#C22020", font=("Verdana", 11, "bold")).grid(row=0, column=0, columnspan=3, pady=4)
             for c, h in enumerate(("Failed Step", "Measured", "Pass Criteria")):
                 tk.Label(fd, text=h, bg="white", anchor="w", font=("Verdana", 10, "bold")).grid(row=1, column=c, sticky="w", padx=14, pady=2)
-            for i, r in enumerate(fails[:8], start=2):
+            for i, r in enumerate(fails[:MAX_ROWS], start=2):
                 criteria = ""
                 if r.label.startswith("move "):
                     mv = self.moves.get(r.label.split()[1])
@@ -665,11 +700,14 @@ class TestPagesMixin:
                     criteria = "within 1 deg of center in 20 s"
                 elif r.label.startswith("deenergize"):
                     criteria = "MOTOR_DISABLED reported within 3 s"
-                tk.Label(fd, text="%d  %s" % (r.index + 1, r.label), bg="white", anchor="w", font=("Verdana", 10)).grid(row=i, column=0, sticky="w", padx=14, pady=1)
-                tk.Label(fd, text=r.detail[:80], bg="white", anchor="w", fg="#C22020", font=("Verdana", 10)).grid(row=i, column=1, sticky="w", padx=14, pady=1)
+                detail = r.detail
+                if r.label.startswith("criterion") and detail.endswith(")") and " (" in detail:   # 0.8.117: the bound in its own column
+                    detail, _, criteria = detail[:-1].rpartition(" (")
+                tk.Label(fd, text="%d  %s" % (r.index + 1, r.label[:60]), bg="white", anchor="w", font=("Verdana", 10)).grid(row=i, column=0, sticky="w", padx=14, pady=1)
+                tk.Label(fd, text=detail[:80], bg="white", anchor="w", fg="#C22020", font=("Verdana", 10)).grid(row=i, column=1, sticky="w", padx=14, pady=1)
                 tk.Label(fd, text=criteria, bg="white", anchor="w", fg="#1E8A3C", font=("Verdana", 10)).grid(row=i, column=2, sticky="w", padx=14, pady=1)
-            if len(fails) > 8:
-                tk.Label(fd, text="... and %d more - see the report" % (len(fails) - 8), bg="white", anchor="w", font=("Verdana", 10)).grid(row=10, column=0, columnspan=3, sticky="w", padx=14)
+            if len(fails) > MAX_ROWS:
+                tk.Label(fd, text="... and %d more - Show Report lists them all" % (len(fails) - MAX_ROWS), bg="white", anchor="w", font=("Verdana", 10)).grid(row=10, column=0, columnspan=3, sticky="w", padx=14)
             fd.columnconfigure(2, weight=1)
         br = tk.Frame(f, bg=bg); br.grid(row=5, column=0, columnspan=3, pady=18, sticky="ew")
         ttk.Button(br, text="Test Next DUT", style="BigGreen.TButton", width=16, command=self._next_dut).pack(side="left", padx=50)
@@ -677,7 +715,14 @@ class TestPagesMixin:
         ttk.Button(br, text="Close", style="BigSel.TButton", width=10, command=self._hide_result_screen).pack(side="right", padx=50)
         from . import __version__
         tk.Label(f, text="AxonDrive %s      report: %s" % (__version__, eng.csv_path), bg=bg, font=("Verdana", 8)).grid(row=6, column=0, columnspan=3, pady=4, sticky="s")
-        f.columnconfigure(1, weight=1); f.rowconfigure(5, weight=1)
+        # 0.8.119: the spare height - and any shortage - goes to the failure list, never to the button row (six failed rows pushed
+        # Test Next DUT, Show Report and Close out of the panel, and nothing else could dismiss it)
+        f.columnconfigure(1, weight=1); f.rowconfigure(4, weight=1); f.rowconfigure(5, minsize=64)
+        for key in ("<Escape>", "<Return>", "<KP_Enter>"):
+            try:
+                w.bind(key, lambda e: self._hide_result_screen())
+            except Exception:
+                pass
         w.focus_set()
 
     def _next_dut(self):
@@ -754,7 +799,17 @@ class TestPagesMixin:
             from . import imu_analysis as IA
             lines.append("")
             lines.append("IMU analysis (over %.1f s, %d samples)" % (eng.metrics.get("imu.span_s", 0.0), int(eng.metrics.get("imu.samples", 0))))
+            imus_ = [e for e in (eng.metrics.get("imus") or []) if isinstance(e, dict)]
+            if len(imus_) > 1:
+                lines.append("  of %s (the test's IMU)" % next((e.get("label", "") for e in imus_ if e.get("primary")), "the test's IMU"))
             lines.extend(IA.g_table_lines(eng.metrics))
+            for e in imus_:                                                        # 0.8.117: the run's other IMUs, each with its own table
+                if e.get("primary"):
+                    continue
+                m_ = e.get("metrics") or {}
+                lines.append("")
+                lines.append("IMU analysis - %s (over %.1f s, %d samples)" % (e.get("label", ""), m_.get("imu.span_s", 0.0), int(m_.get("imu.samples", 0))))
+                lines.extend(IA.g_table_lines(m_))
             resp = eng.metrics.get("step.responses") or []
             if resp:
                 lines.append("Step response of the IMU's attitude, per step move")
@@ -897,8 +952,8 @@ class TestPagesMixin:
             os.remove(t.path()); self._refresh_tests()
 
     # ------------------------------------------------------------------ test builder
-    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect")   # no duration of their own
-    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
+    ACTIONS = ("system", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "disable", "deenergize", "sync", "coupled_move", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "imu_connect")   # no duration of their own
+    PALETTE_ORDER = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "imu_connect", "connect", "select", "limits", "enable", "find_center", "home", "hold", "halt", "dwell", "disable", "deenergize", "sync", "coupled_move")
 
     def _test_editor(self, t: Test):
         """Two scrollable lists: the palette (actions, dwell, saved moves) on the left and the test's
@@ -926,15 +981,15 @@ class TestPagesMixin:
         criteria = [dict(c) for c in t.criteria]
         cf = ttk.LabelFrame(w, text="Pass / fail criteria - judged on the IMU analysis when the test ends (the g-force table, the attitude, the step response over the step moves)", padding=6)
         cf.pack(fill="x", padx=8)
-        tv_crit = ttk.Treeview(cf, columns=("metric", "min", "max"), show="headings", height=3, selectmode="browse")
-        for c_, head, wid in (("metric", "METRIC", 520), ("min", "MIN", 90), ("max", "MAX", 90)):
+        tv_crit = ttk.Treeview(cf, columns=("metric", "imu", "min", "max"), show="headings", height=3, selectmode="browse")
+        for c_, head, wid in (("metric", "METRIC", 470), ("imu", "IMU", 90), ("min", "MIN", 80), ("max", "MAX", 80)):
             tv_crit.heading(c_, text=head); tv_crit.column(c_, width=wid, anchor="w" if c_ == "metric" else "e", stretch=(c_ == "metric"))
         tv_crit.pack(side="left", fill="x", expand=True)
         def redraw_crit():
             for i in tv_crit.get_children():
                 tv_crit.delete(i)
             for k, c in enumerate(criteria):
-                tv_crit.insert("", "end", iid=str(k), values=("%s   [%s]   %s" % (c["metric"], IA.UNITS.get(c["metric"], ""), IA.LABELS.get(c["metric"], "")),
+                tv_crit.insert("", "end", iid=str(k), values=("%s   [%s]   %s" % (c["metric"], IA.UNITS.get(c["metric"], ""), IA.LABELS.get(c["metric"], "")), c.get("imu") or "test's",
                                                               "" if c.get("min") is None else "%g" % c["min"], "" if c.get("max") is None else "%g" % c["max"]))
         cr = ttk.Frame(cf); cr.pack(side="left", fill="y", padx=(8, 0))
         ttk.Label(cr, text="Metric").grid(row=0, column=0, sticky="w")
@@ -956,11 +1011,18 @@ class TestPagesMixin:
                 self._error("Criterion", "min and max must be numbers (or empty)"); return
             if lo is None and hi is None:
                 self._error("Criterion", "give a min, a max or both"); return
-            criteria.append({"metric": v_cmetric.get(), "min": lo, "max": hi}); redraw_crit()
+            crit = {"metric": v_cmetric.get(), "min": lo, "max": hi}
+            who = v_cimu.get().strip().lower()
+            if who and who not in ("test's", "test"):                                  # 0.8.117: judged on that IMU of the run (usb, livox, sim or part of a serial number)
+                crit["imu"] = who
+            criteria.append(crit); redraw_crit()
         def remove_crit():
             sel = tv_crit.selection()
             if sel:
                 del criteria[int(sel[0])]; redraw_crit()
+        ttk.Label(cr, text="IMU").grid(row=3, column=0, sticky="w", pady=(4, 0)); v_cimu = tk.StringVar(value="test's")
+        ttk.Combobox(cr, textvariable=v_cimu, width=8, values=["test's", "usb", "livox", "sim"]).grid(row=3, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(cr, text="the test's own IMU, or one of the run's: usb (VN-100), livox, sim, or part of a serial number", foreground=MUTED).grid(row=3, column=2, columnspan=4, sticky="w", padx=(8, 0), pady=(4, 0))
         ttk.Button(cr, text="Add criterion", width=14, command=add_crit).grid(row=2, column=4, padx=(10, 2), pady=(4, 0))
         ttk.Button(cr, text="Remove criterion", width=16, command=remove_crit).grid(row=2, column=5, pady=(4, 0))
         redraw_crit()
@@ -1652,10 +1714,16 @@ class TestPagesMixin:
         boards = [i for i in imus if getattr(i, "kind", "") in ("vn100", "spi_imu")]
         on_node = [i for i in boards if getattr(i, "host", "") == "node %d" % node]
         usb = [i for i in imus if getattr(i, "kind", "") == "vn100_serial"]; sims = [i for i in imus if getattr(i, "kind", "") == "vn100_sim"]
-        pick = {"node": on_node, "usb": usb, "sim": sims, "any": on_node or boards or usb or sims}.get(want, [])
+        pick = {"node": on_node, "usb": usb or (sims if getattr(self, "simulate", False) else []),     # under --sim the simulated VN-100 stands in for the one on USB (0.8.113)
+                "sim": sims, "any": on_node or boards or usb or sims}.get(want, [])
         if not pick:
             return False, "imu_zero: no IMU for '%s' (step node %d; IMUs known: %s)" % (want, node, ", ".join(getattr(i, "host", "?") for i in imus) or "none")
         imu = pick[0]
+        t_busy = time.monotonic()                                          # the page may still be reading the IMU just connected (imu_connect, 0.8.113): wait for it
+        while page is not None and getattr(page, "_busy", False) and time.monotonic() - t_busy < 15.0:
+            if abort is not None and abort.is_set():
+                return False, "aborted"
+            time.sleep(0.1)
         if page is not None and getattr(page, "_busy", False):
             return False, "imu_zero: the Sensors page is busy (%s)" % page._busy
         ok, detail, info = S.zero_imu(imu, hold_s=hold_s, abort=abort, log=self.log)
@@ -1702,6 +1770,73 @@ class TestPagesMixin:
         src = str((getattr(getattr(self.engine, "test", None), "monitor", None) or {}).get("source", ""))
         return next((r for r in recs if "imu:" + r.key == src), recs[0])
 
+    def _imu_connect_from_test(self, node, params, abort):
+        """The `imu_connect` test step (0.8.113), run from the engine thread: connect the VectorNav VN-100 on USB - found on the USB
+        serial ports by itself, as the Sensors page's Auto does - so the test does not depend on someone having connected it, check its
+        serial number when the step names one, and, asked to (params["monitor"]), open the Monitor on it: the IMU is then recorded and
+        logged for the run. Under --sim the simulated VN-100 stands in for the sensor. Returns (ok, detail)."""
+        from . import config_pages as CP
+        want = str(params.get("imu", "usb") or "usb").lower()
+        if want != "usb":
+            return False, "imu_connect: imu must be usb (not '%s'); the lidar's IMU is connected by lidar_connect" % want
+        page = self.page_widgets.get(CP.PAGE["sensors"]) if hasattr(self, "page_widgets") else None
+        if page is None:
+            return False, "imu_connect: the Sensors page is not there"
+        sim = bool(getattr(self, "simulate", False))
+        try:
+            if sim:
+                if getattr(page, "sim_imu", None) is None:
+                    self.ui_call(page.refresh)
+                    t0 = time.monotonic()
+                    while getattr(page, "sim_imu", None) is None and time.monotonic() - t0 < 3.0:
+                        time.sleep(0.05)
+                imu = page.sim_imu; how = "the simulated VN-100 stands in under --sim"
+                if imu is None:
+                    return False, "imu_connect: no simulated IMU"
+            else:
+                imu, how = page.connect_usb(port=str(params.get("port", "") or ""), baud=params.get("baud", "auto") or "auto",
+                                            hz=int(params.get("rate_hz", 40) or 40), abort=abort)
+        except Exception as e:
+            return False, "imu_connect: %s" % e
+        sn = str(getattr(imu, "serial_no", None) or getattr(imu, "serial", None) or "")
+        need = str(params.get("serial", "") or "")
+        if need and not sim and sn.lstrip("0") != need.lstrip("0"):
+            return False, "imu_connect: the VN-100 on USB is serial %s, the test asks for %s" % (sn or "unknown", need)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0 and not imu.read().get("ok"):         # its data has to arrive
+            if abort is not None and abort.is_set():
+                return False, "aborted"
+            time.sleep(0.05)
+        if not imu.read().get("ok"):
+            return False, "imu_connect: the VN-100 sends no data - is its USB cable in? (%s)" % how
+        mon = params.get("monitor")
+        shown = ""
+        if mon:
+            sel = dict(mon) if isinstance(mon, dict) else {"group": "Attitude", "signals": ["att_pitch", "att_roll", "att_yaw"], "window_s": 10.0}
+            sel["source"] = "imu:" + IMK(imu)
+            done = threading.Event(); opened = {}
+            def put():
+                try:
+                    if not self.monitor_panels():
+                        try:
+                            self.open_monitor_window(); opened["yes"] = True
+                        except Exception as e:
+                            self.log("imu_connect: the Monitor window did not open (%s); the IMU is recorded all the same" % e)
+                    self.apply_monitor_selection(sel, "imu_connect")
+                    self._record_for_test(imu)
+                except Exception as e:
+                    self.log("imu_connect: Monitor: %s" % e)
+                finally:
+                    done.set()
+            self.ui_call(put)
+            done.wait(5.0)
+            shown = "; Monitor%s on it" % (" opened" if opened else "")
+        else:
+            done = threading.Event()
+            self.ui_call(lambda: (self._record_for_test(imu), done.set()))
+            done.wait(3.0)
+        return True, "VN-100 serial %s, %s; imu:%s%s" % (sn or "?", how, IMK(imu), shown)
+
     def _lidar_connect_from_test(self, node, params, abort):
         """The `lidar_connect` test step (0.8.103), run from the engine thread: connect the Livox Mid-360 - the simulated one, which
         rides the robot's chain at the Livox mount, or the one on the network - so its IMU can be zeroed, monitored and recorded.
@@ -1722,6 +1857,16 @@ class TestPagesMixin:
             except Exception as e:
                 return False, "lidar_connect: the mount is not usable (%s)" % e
         notes = []
+        if lx.is_open(key):                                                       # 0.8.119: connected earlier but silent now (powered down since): connect again
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < 1.5 and not lx.links[key]["imu"].read().get("ok"):
+                time.sleep(0.05)
+            if not lx.links[key]["imu"].read().get("ok"):
+                self.log("lidar_connect: the lidar connected earlier sends no data - connecting again")
+                try:
+                    lx.disconnect(key)
+                except Exception as e:
+                    self.log("lidar_connect: closing the old connection: %s" % e)
         if not lx.is_open(key):
             st = lx.settings()
             try:
@@ -1736,7 +1881,7 @@ class TestPagesMixin:
                 return False, "aborted"
             time.sleep(0.05)
         if not imu.read().get("ok"):
-            return False, "lidar_connect (%s): connected, but the IMU sends no data (IMU data switched off in the lidar, or its data goes to another host)" % key
+            return False, "lidar_connect (%s): the lidar sends no IMU data - is it powered? (or IMU data is switched off in the lidar, or its data goes to another host)" % key
         for n in notes:
             self.log("lidar_connect: " + n)
         done = threading.Event()
@@ -1744,6 +1889,11 @@ class TestPagesMixin:
             try:
                 t = getattr(self.engine, "test", None)
                 sel = dict(getattr(t, "monitor", None) or {})
+                for p_ in (self.monitor_panels() if hasattr(self, "monitor_panels") else []):   # 0.8.118: a Monitor already up lists the lidar's IMU now
+                    try:
+                        p_.refresh_sources()
+                    except Exception as e:
+                        self.log("lidar_connect: the Monitor's tabs: %s" % e)
                 if sel.get("source") == "imu:" + IMK(imu):
                     self.apply_monitor_selection(sel, "lidar_connect")              # its IMU is there now: recorded, and every Monitor shows it
                 from .gui_monitor_panel import recorder_for
@@ -1783,6 +1933,21 @@ class TestPagesMixin:
                 t_from = r.t_end                                                  # the statistics start over there, as the Monitor's do
         t, cols = hist.rows(t_from, None)
         metrics = IA.imu_metrics(t, cols)
+        imus = []                                                                 # 0.8.117: each IMU of the run over the same window, for the criteria that name one
+        try:
+            from .gui_monitor_panel import imu_short
+            for c_ in (getattr(self, "_imu_caps", {}) or {}).values():
+                rec = c_["rec"]; own = rec is rec0
+                if own:
+                    m_ = {k: v for k, v in metrics.items()}
+                else:
+                    sel = [s for s in c_["samples"] if t_from is None or s["t"] >= t_from]
+                    keys = [k for k in (sel[0] if sel else {}) if k != "t"]
+                    m_ = IA.imu_metrics([s["t"] for s in sel], {k: [s.get(k, float("nan")) for s in sel] for k in keys})
+                imus.append({"key": rec.key, "label": imu_short(rec.imu), "kind": str(getattr(rec.imu, "kind", "")), "primary": own,
+                             "serial": str(getattr(rec.imu, "serial_no", None) or getattr(rec.imu, "serial", None) or ""), "metrics": m_})
+        except Exception as e:
+            self.log("test: the analysis of the run's other IMUs failed: %s" % e)
         responses = []
         for r in eng.results:
             if r.index >= len(eng.test.steps):
@@ -1806,6 +1971,8 @@ class TestPagesMixin:
         if responses:
             metrics.update(IA.step_metrics(responses))
             metrics["step.responses"] = responses                                  # kept for the report (not a criterion)
+        if imus:
+            metrics["imus"] = imus
         return metrics
 
     def _monitor_from_test(self, node, params):
@@ -1953,7 +2120,8 @@ class TestPagesMixin:
             if txt.startswith("connected"):
                 stage_select(); return
             if txt.startswith(("failed", "timed out")) or time.monotonic() - t0 > 60:
-                finish(False, "connect %s" % txt); return
+                why = getattr(self, "_connect_error", "") if txt.startswith("failed") else ""
+                finish(False, "connect %s%s" % (txt, (": " + why) if why else "")); return     # 0.8.120: with the reason
             self.after(100, poll_connect, t0)
         def start():
             trace("system step: start on the Tk thread")
@@ -1961,7 +2129,10 @@ class TestPagesMixin:
                 for n in params.get("interfaces") or []:
                     if n in self.if_vars:
                         self.if_vars[n].set(True)
-                if self.motors and all(mo["master"].running for mo in self.motors) and not params.get("reconnect"):
+                lost = [mo for mo in self.motors if getattr(mo["master"], "link_lost_at", None) is not None]
+                if lost:                                        # 0.8.121: motors that were powered down since are connected again, not passed as running
+                    self.log("system step: the link to %d motor(s) was lost - opening the buses again" % len(lost))
+                if self.motors and not lost and all(mo["master"].running for mo in self.motors) and not params.get("reconnect"):
                     stage_select(); return                      # already connected and selected: just (re)load the configuration
                 self._open(auto=False)                          # this step loads the configuration and selects the motors itself: no jump to the Robots page
                 if not self.buses:

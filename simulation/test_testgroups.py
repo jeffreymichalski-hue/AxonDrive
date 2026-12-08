@@ -1,7 +1,7 @@
 """Which motors and joints a test exercises, and the headings the tests are listed under (0.8.111)."""
 import json, os, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from src import test_groups as TG
+from src import testgroups as TG
 from src.testplan import Test, Step
 from src.motion import Move
 

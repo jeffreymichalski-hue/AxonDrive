@@ -19,7 +19,7 @@ from . import frus as FR
 from .syscfg import SYSCFG_DIR
 
 # steps that address no motor: their node number is a place holder
-NO_MOTOR_OPS = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "dwell")
+NO_MOTOR_OPS = ("system", "imu_zero", "imu_track_clear", "imu_track_save", "monitor", "lidar_connect", "imu_connect", "dwell")
 
 _SYS_CACHE: Dict[str, Tuple[float, Optional[dict]]] = {}
 

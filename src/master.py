@@ -31,7 +31,7 @@ try:
 except Exception:  # pragma: no cover - hardware library optional
     pysoem = None
 
-__version__ = "0.8.112"
+__version__ = "0.8.121"
 DEADMAN_S = 0.5
 WKC_MISS_LIMIT = 40        # consecutive bad cycles before the link is declared lost: 100 ms at 400 Hz
 ENABLE_STEP_TIMEOUT_S = 1.0
@@ -1212,8 +1212,13 @@ class AxonMaster:
             if fsm() == 3 or int(self.telemetry.get("diag__faults__x", 0)) & D.FAULT0_STOPPING_MASK:
                 self.write_service("clear_faults", 1); self._sdo_apply()
                 if not self._sdo_wait(lambda: fsm() != 3, 1.0):
-                    self.log("enable: faults did not clear (fsm_state %s, faults 0x%04X) - check the joint encoder and the fault list" % (
-                        self.FSM17.get(fsm(), fsm()), int(self.telemetry.get("diag__faults__x", 0))))
+                    f = int(self.telemetry.get("diag__faults__x", 0))
+                    names = [n for i, n in enumerate(D.FAULT_BITS_1P7) if n and f & (1 << i)]
+                    # 0.8.121: name the faults; an E-stop that is still open is the usual one that will not clear, and it is not the joint encoder
+                    what = ("the E-stop is engaged - release it (or power its circuit) and run again" if "ESTOP" in names
+                            else "check the fault list")
+                    self.last_error = "enable refused: faults [%s] did not clear - %s" % (", ".join(names) or ("0x%04X" % f), what)
+                    self.log("enable: faults did not clear (fsm_state %s, faults 0x%04X [%s]) - %s" % (self.FSM17.get(fsm(), fsm()), f, ", ".join(names), what))
                     self.enable_requested = False; self.enable_phase = ""
                     return
                 self.log("enable: faults cleared (fsm_state %s, faults 0x%04X)" % (self.FSM17.get(fsm(), fsm()), int(self.telemetry.get("diag__faults__x", 0))))
@@ -1237,7 +1242,11 @@ class AxonMaster:
                     attempt, self.FSM17.get(fsm(), fsm()), "retrying" if attempt < 3 else "giving up"))
                 time.sleep(0.4)
         except Exception as e:
-            self.log("enable sequence failed: %s" % e)
+            why = str(e) or type(e).__name__                                 # 0.8.121: never an empty reason
+            if self.link_lost_at is not None:
+                why = "the EtherCAT link to this motor is lost (%s) - check its power and cable" % why
+            self.last_error = "enable refused: %s" % why
+            self.log("enable sequence failed: %s" % why)
             self.enable_requested = False; self.enable_phase = ""
 
     def disable(self):

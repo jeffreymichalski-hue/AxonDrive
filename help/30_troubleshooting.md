@@ -19,6 +19,8 @@ AxonDrive still works without the launch screen: it opens straight into the appl
 | You see | It means | Do |
 |---|---|---|
 | "no wired Ethernet adapter found" | AxonDrive lists no usable interface | plug in the USB Ethernet adapters before starting; check the raw-socket permission below |
+| a test's `enable` step fails with `faults [DRIVER, ESTOP] did not clear` | the E-stop is engaged, or its circuit has no power | release the E-stop (check its 24 V supply), then run again |
+| **every** interface answers `could not open interface` (it worked before) | a system update replaced Python and removed its raw-Ethernet permission | grant it again and restart AxonDrive: `sudo setcap cap_net_raw,cap_net_admin+eip $(readlink -f $(which python3))`; check with `getcap $(readlink -f $(which python3))` |
 | the Connection page lists the interface but Connect fails | the program may not open raw Ethernet | grant it once: `sudo setcap cap_net_raw,cap_net_admin+eip $(readlink -f venv/bin/python)`; check with `getcap` |
 | a motor appears that is not there (a phantom third motor) | a switch in the EtherCAT path | cable each Axon directly to its own interface; keep switches out of the path |
 | **Disconnected** stays red after you press **Connect** (top right) | no bus opened | the Connection page shows why (an interface not ticked, no adapter, a cable): fix it and press Connect again |

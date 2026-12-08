@@ -149,11 +149,49 @@ def pick_attitude_channel(cols: Dict[str, Sequence[float]], idx: Sequence[int]) 
 
 
 # ------------------------------------------------------------------------------------------------------------ the criteria
+IMU_CHOICES = ("", "usb", "livox", "sim")      # a criterion's "imu": "" the test's IMU, else which IMU of the run (or part of a serial number)
+
+
+def imu_matches(want: str, kind: str, serial: str) -> bool:
+    """Does a criterion's "imu" name this IMU of the run (0.8.117)? "usb": the VN-100 (the simulated one stands in under --sim);
+    "sim": the simulated VN-100; "livox": the lidar's IMU; anything else: part of its serial number."""
+    want = str(want or "").strip().lower(); kind = str(kind or "").lower(); serial = str(serial or "").lower()
+    if want == "usb":
+        return kind.startswith("vn100")
+    if want == "sim":
+        return kind == "vn100_sim"
+    if want == "livox":
+        return kind.startswith("livox")
+    return bool(want) and want in serial
+
+
+def metrics_of(metrics: Dict, want: str):
+    """(metrics, label) of the IMU a criterion names among the run's IMUs (metrics["imus"]); ({}, "") when the run has none like it."""
+    for e in metrics.get("imus") or []:
+        if isinstance(e, dict) and imu_matches(want, e.get("kind", ""), e.get("serial", "")):
+            return e.get("metrics") or {}, str(e.get("label", ""))
+    return {}, ""
+
+
 def evaluate(criteria: List[Dict], metrics: Dict[str, float]) -> List[Dict]:
-    """[{"metric", "min", "max", "value", "ok", "text"}] for each criterion against the metrics."""
+    """[{"metric", "min", "max", "value", "ok", "text"}] for each criterion against the metrics. A criterion with "imu" (0.8.117: usb,
+    livox, sim or part of a serial number) is judged on that IMU of the run, the others on the test's own IMU, as before."""
     out = []
     for c in criteria or []:
         name = str(c.get("metric", "")); lo = c.get("min"); hi = c.get("max")
+        want = str(c.get("imu", "") or "").strip()
+        if want:
+            m_, who = metrics_of(metrics, want)
+            v = m_.get(name)
+            unit = UNITS.get(name, "")
+            bounds = " ".join(x for x in (("min %g" % lo) if lo is not None else "", ("max %g" % hi) if hi is not None else "") if x) or "no bound"
+            if v is None or v != v:
+                ok, text = False, "%s [%s]: not measured (%s)" % (name, who or ("no %s IMU in the run" % want), bounds)
+            else:
+                ok = (lo is None or v >= float(lo)) and (hi is None or v <= float(hi))
+                text = "%s [%s] = %.4g %s (%s)" % (name, who, v, unit, bounds)
+            out.append({"metric": name, "imu": want, "imu_label": who, "min": lo, "max": hi, "value": v, "ok": bool(ok), "text": text})
+            continue
         v = metrics.get(name)
         unit = UNITS.get(name, "")
         bounds = " ".join(x for x in (("min %g" % lo) if lo is not None else "", ("max %g" % hi) if hi is not None else "") if x) or "no bound"

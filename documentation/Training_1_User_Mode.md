@@ -68,7 +68,7 @@ The result window at the end shows the last run and the count of the series: *Se
 
 *Screenshot from 0.7.2; the result window is unchanged.*
 
-1. **PASS** in green (FAIL in red, ABORTED in amber): every step on every node passed. On a FAIL the failed steps are listed with the measured value and the pass criterion.
+1. **PASS** in green (FAIL in red, ABORTED in amber): every step on every node passed. When the test could not start - an IMU, the lidar or the motors did not connect - the panel reads **The test did not run** with what to check (a cable, the power; or, when no network port could be opened at all, that AxonDrive has lost its permission to use them, with the command that restores it in the status log - 0.8.120; or that the E-stop is engaged and must be released - 0.8.121); fix it and press Test Next DUT or Run (0.8.119). The panel's three buttons are always in view, and Esc or Enter closes it. On a FAIL the failed steps are listed (the first four; Show Report lists them all) with the measured value and the pass criterion (0.8.117: a failed g-force limit names the IMU it was measured on and shows its bound, such as *min 0.2*, in the Pass Criteria column).
 2. **DUT** name and part number from the test, the serial if one was entered, and node 1's identity as read from the firmware (Axon Linear, HW 6.2, firmware 1.7, PB320_03).
 3. **Test time, result and timestamp.** tm01 took 56.5 s: about 17 s to home the rotary, 30 s of sine, and the de-energize confirmations.
 4. **Test Next DUT** closes this window and goes to Run for the same test: the serial prompt opens with the last serial selected (scan the next unit, or press Enter for the same one) and its Run # box at 1.

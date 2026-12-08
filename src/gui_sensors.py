@@ -681,6 +681,73 @@ class SensorsPage(ttk.Frame):
                 self.app.ui_call(self._done, None, "open %s: %s" % (port, e))
         threading.Thread(target=work, daemon=True).start()
 
+    def connect_usb(self, port="", baud="auto", hz=40, abort=None):
+        """Connect the VN-100 on USB and return it - for a worker thread (the `imu_connect` test step, 0.8.113); it does what Auto and
+        Connect do, and waits for it. A VN-100 already connected is returned as it is. With no port every USB serial port is tried at
+        every rate. Raises RuntimeError with the reason when no sensor answers. Tk is touched only through app.ui_call."""
+        from . import vn100_serial as V
+        t0 = time.monotonic()
+        while self._busy and time.monotonic() - t0 < 25.0:              # the page's own scan or connect is under way: let it finish
+            if abort is not None and abort.is_set():
+                raise RuntimeError("aborted")
+            time.sleep(0.1)
+        if self.serial_imus:
+            imu0 = self.serial_imus[0]
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < 1.5 and not imu0.read().get("ok"):
+                time.sleep(0.05)
+            if imu0.read().get("ok"):
+                return imu0, "already connected"
+            # 0.8.119: connected earlier but silent now (unplugged, or powered down, since): drop it and look for the sensor again
+            self.app.log("sensors: the VN-100 connected earlier sends no data - closing it and looking for the sensor again")
+            done0 = threading.Event()
+            def drop():
+                try:
+                    self._serial_disconnect()
+                finally:
+                    done0.set()
+            self.app.ui_call(drop); done0.wait(5.0)
+        if self._busy:
+            raise RuntimeError("the Sensors page is busy (%s)" % self._busy)
+        self._busy = "a test is connecting the VN-100 on USB"           # the page's automatic scan stays off the port meanwhile
+        self._auto_tried = True
+        try:
+            log = lambda m: self.app.log("sensors: " + m)
+            if not port:
+                port, b, note = V.find_sensor(log=log)
+                if port is None:
+                    raise RuntimeError("no VN-100 found on USB - is it plugged in? (%s)" % note)
+            else:
+                b = baud
+                if b in ("auto", "", None):
+                    b, note = V.find_baud(port, log=log)
+                    if b is None:
+                        raise RuntimeError("%s: no baud rate answered (%s)" % (port, note))
+            imu = V.SerialVN100(port, int(b), log=self.app.log, identify=False)
+            time.sleep(0.4)
+            self.app.log("sensors: VN-100 session setup: " + ", ".join(imu.session_setup(int(hz))))
+            time.sleep(0.6)
+            r = imu.read()
+            done = threading.Event()
+            def put():
+                try:
+                    self._busy = False
+                    try:
+                        self.lbl_busy.configure(text=""); self.v_port.set(port); self.v_baud.set(str(b))
+                    except Exception:
+                        pass
+                    self.serial_imus.append(imu); self.refresh()
+                    self.app.log("sensors: VN-100 on %s: model %s, serial %s, firmware %s, %s" % (port, imu.model, imu.serial, imu.firmware,
+                                 "streaming" if r["ok"] else "no VNYMR stream yet"))
+                finally:
+                    done.set()
+            self.app.ui_call(put)
+            done.wait(5.0)
+            return imu, "%s at %s" % (port, b)
+        finally:
+            if self._busy == "a test is connecting the VN-100 on USB":
+                self._busy = False
+
     def _serial_disconnect(self):
         for imu in self.serial_imus:
             try:
@@ -975,13 +1042,14 @@ class SensorsPage(ttk.Frame):
         elif self._view_ref is None:
             self._view_ref = R
         Rbox, Rax = K.case_in_robot(R, (mr, mp, my), getattr(self, "_stored_m", None), self._view_ref)
-        draw_box(c, w / 2, h / 2 + 4, min(w, h) * 0.27, K._mul(K.DRAW_FROM_BEHIND, Rax), dim=not r.get("ok"), chamfer=ch, wide=wide,
+        draw_box(c, w / 2, h / 2 - 14, min(w, h) * 0.25, K._mul(K.DRAW_FROM_BEHIND, Rax), dim=not r.get("ok"), chamfer=ch, wide=wide,
                  Rbox=K._mul(K.DRAW_FROM_BEHIND, Rbox), faces_named=True)
         c.create_text(8, 6, anchor="nw", text=self._imu_name(self.cur) if self.cur else "IMU", fill="#adb5bd", font=("TkFixedFont", 9))
-        c.create_text(w - 8, 6, anchor="ne", text="robot frame from behind: +X right  +Y up  +Z toward you   (block: the case as the ORIENTATION mounts it, turning with the IMU from where it was when first seen; arrows: the axes it reports)", fill="#6c7a89", font=("TkFixedFont", 8))
-        c.create_text(w - 8, 20, anchor="ne", text="orientation %s" % S.mount_label(mr, mp, my), fill="#adb5bd", font=("TkFixedFont", 8))
+        c.create_text(w - 8, 6, anchor="ne", text="orientation %s" % S.mount_label(mr, mp, my), fill="#adb5bd", font=("TkFixedFont", 8))
+        c.create_text(8, h - 6, anchor="sw", width=max(120, w - 16), fill="#6c7a89", font=("TkFixedFont", 8),      # 0.8.117: under the block, wrapped - it ran over the name
+                      text="robot frame from behind: +X right  +Y up  +Z toward you   (block: the case as the ORIENTATION mounts it, turning with the IMU from where it was when first seen; arrows: the axes it reports)")
         if not r.get("ok"):
-            c.create_text(w / 2, h - 10, text="no data", fill="#ff6b6b", font=("TkDefaultFont", 9))
+            c.create_text(w / 2, h - 44, text="no data", fill="#ff6b6b", font=("TkDefaultFont", 9))
 
     def _draw_sides(self, view, r=None):
         """The accelerometer calibration's live view: the robot IMU as it lies, large, with the side it is on named under it; to the

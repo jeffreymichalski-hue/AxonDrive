@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "robot": "torso_arm",
   "motors": [
     {
       "id": "ML_001",

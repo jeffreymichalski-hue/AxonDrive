@@ -423,7 +423,11 @@ class Track3D(tk.Canvas):
             w, h = 300, 300
         view = tuple(self.view)
         self.create_text(8, 6, anchor="nw", text=title or "3-D track (position estimate)", fill="#adb5bd", font=("TkDefaultFont", 9, "bold"))
-        self.create_text(w - 8, 6, anchor="ne", text="robot frame: +X right  +Y up  +Z out of the back   view: %s" % self._view_name(), fill="#6c7a89", font=("TkFixedFont", 8))
+        hint = self.create_text(8, 22, anchor="nw", width=max(120, w - 16), text="robot frame: +X right  +Y up  +Z out of the back   view: %s" % self._view_name(), fill="#6c7a89", font=("TkFixedFont", 8))   # 0.8.117: under the title - it ran over it
+        try:
+            cap_y = int(self.bbox(hint)[3]) + 2                                    # where the next caption goes: under the hint, however many lines it wrapped to
+        except Exception:
+            cap_y = 36
         kept = [k for k in kept if k]
         if not points and not kept and not loaded:
             self._region = None
@@ -488,7 +492,7 @@ class Track3D(tk.Canvas):
                 coords.extend(sp(p))
             if len(coords) >= 4:
                 self.create_line(*coords, fill="#c8ced4", width=1, dash=(4, 3))
-            self.create_text(w - 8, 20, anchor="ne", text="dashed: the simulator's true path", fill="#8a949b", font=("TkFixedFont", 8))
+            self.create_text(8, cap_y, anchor="nw", text="dashed: the simulator's true path", fill="#8a949b", font=("TkFixedFont", 8))
         ox, oy = sr([0.0, 0.0, 0.0])
         for i, name in enumerate("XYZ"):                                         # the axes through the motion's extents, through the origin
             lo_r, hi_r = reach[i]
@@ -1756,6 +1760,15 @@ class MonitorPanel(ttk.Frame):
                     motors = getattr(self.app, "motors", []) or []
                     page = self._sensors_page()
                     imus = tuple(id(i) for i in (getattr(page, "imus", []) or [])) if page is not None else self._imus_seen
+                    try:                                                      # 0.8.118: a lidar connected after the Monitor opened (a test's lidar_connect) gets its tab too
+                        lx = getattr(self.app, "livox", None)
+                        extra = tuple(id(i) for i in lx.imus()) if lx is not None else ()
+                        if extra and page is not None:
+                            imus = imus + tuple(i for i in extra if i not in imus)
+                            if any(i not in (self._imus_seen or ()) for i in extra):
+                                self.refresh_sources(); imus = self._imus_seen
+                    except Exception:
+                        pass
                     if tuple(id(mo["master"]) for mo in motors) != self._motors_key:
                         self.refresh()                                        # the motors changed: the Sensors page lists their IMUs again
                     elif imus != self._imus_seen and imus:

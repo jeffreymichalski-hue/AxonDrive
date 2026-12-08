@@ -30,6 +30,20 @@ from .syscfg import SystemConfig, SYSCFG_DIR, SYSCFG_TEMPLATE, MODE_GAIN_DEFAULT
 
 # the pages (frames) of the Configure window are numbered by config_pages.PAGE; the sidebar (gui_config.py) lists them
 CONNECT_TIMEOUT_S = 20.0
+
+
+SETCAP_CMD = "sudo setcap cap_net_raw,cap_net_admin+eip $(readlink -f $(which python3))"
+
+
+def raw_socket_hint(err) -> str:
+    """What to do when no interface could be opened at all (0.8.120): that is not a cable or a motor, it is this program not being
+    allowed raw Ethernet - the capability given to Python once with setcap is lost when a system update replaces Python."""
+    parts = [p for p in str(err or "").split(";") if p.strip()]
+    if parts and all("could not open interface" in p for p in parts):
+        return ("AxonDrive is not allowed to open the network ports (raw Ethernet). A system update that replaced Python removes the "
+                "permission. Grant it again in a terminal, then restart AxonDrive:  " + SETCAP_CMD)
+    return ""
+
 from . import theme as T
 from . import config_pages as CP
 from .theme import ACCENT, OK, BAD, WARN, MUTED, TEXT
@@ -2120,10 +2134,18 @@ class AxonGui(TestPagesMixin, tk.Tk):
             self.master_ = None
             return
         if "error" in result:
+            why = result["error"]; hint = raw_socket_hint(why)
+            self._connect_error = why + ((" - " + hint) if hint else "")           # 0.8.120: the reason, for a test's system step
             self.lbl_connect.configure(text="failed", foreground=BAD)
-            self.log("connect failed: %s" % result["error"])
-            self._error("Connect failed", result["error"])
+            self.log("connect failed: %s" % why)
+            if hint:
+                self.log("connect failed: " + hint)
+            eng = getattr(self, "engine", None)
+            if eng is not None and getattr(eng, "running", False):                 # a test is running: its step reports this - no dialog to wait on
+                return                                                             # (the box held the run until somebody pressed OK, and it is a window on a test's path)
+            self._error("Connect failed", why + (("\n\n" + hint) if hint else ""))
             return
+        self._connect_error = ""
         self.btn_rescan.state(["!disabled"])
         self._show_slaves(result["slaves"])
         if getattr(self, "_auto_after_connect", False):

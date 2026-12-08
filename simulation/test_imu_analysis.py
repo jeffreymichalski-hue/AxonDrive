@@ -77,6 +77,24 @@ def test_the_criteria_are_judged_on_the_metrics():
     assert lines[0].startswith("G force, gravity included") and any(l.strip().startswith("Z") and "1.500" in l for l in lines) and any("Vector" in l and "0.200" in l for l in lines)
 
 
+def test_a_criterion_names_its_imu():
+    """0.8.117: a criterion with "imu" is judged on that IMU of the run; one without, on the test's own IMU as before."""
+    m = {"imu.gl.vec.max": 0.83, "imus": [
+        {"kind": "livox_imu", "serial": "47MDMBL0030075", "label": "Livox Mid-360 IMU 47MDMBL0030075", "primary": True, "metrics": {"imu.gl.vec.max": 0.83}},
+        {"kind": "vn100_serial", "serial": "0100133994", "label": "VN-100 0100133994", "metrics": {"imu.gl.vec.max": 0.33, "imu.gl.y.max": 0.07}}]}
+    rows = IA.evaluate([{"metric": "imu.gl.vec.max", "imu": "usb", "min": 0.2}, {"metric": "imu.gl.vec.max", "imu": "livox", "min": 0.17},
+                        {"metric": "imu.gl.y.max", "imu": "usb", "min": 0.08}, {"metric": "imu.gl.vec.max", "imu": "133994", "max": 0.3},
+                        {"metric": "imu.gl.vec.max", "imu": "sim", "min": 0.1}, {"metric": "imu.gl.x.max", "imu": "livox", "min": 0.1},
+                        {"metric": "imu.gl.vec.max", "min": 0.5}], m)
+    assert [r["ok"] for r in rows] == [True, True, False, False, False, False, True]
+    assert rows[0]["text"] == "imu.gl.vec.max [VN-100 0100133994] = 0.33 g (min 0.2)" and rows[0]["imu"] == "usb" and rows[0]["imu_label"] == "VN-100 0100133994"
+    assert rows[1]["value"] == 0.83 and "Livox" in rows[1]["text"]
+    assert "no sim IMU in the run" in rows[4]["text"] and "not measured" in rows[5]["text"] and "imu" not in rows[6]
+    assert IA.imu_matches("usb", "vn100_sim", "100426") and IA.imu_matches("sim", "vn100_sim", "") and not IA.imu_matches("sim", "vn100_serial", "")
+    assert IA.imu_matches("LIVOX", "livox_imu", "") and not IA.imu_matches("", "livox_imu", "47") and IA.imu_matches("47mdm", "livox_imu", "47MDMBL0030075")
+    assert IA.evaluate([{"metric": "imu.gl.vec.max", "imu": "usb", "min": 0.2}], {})[0]["ok"] is False          # no IMUs at all
+
+
 def test_the_engine_judges_the_criteria_at_the_end():
     """The criteria become result rows after the steps; a failing one fails the test; without an analysis every criterion fails as
     'not measured'; an aborted run is not judged."""
@@ -97,6 +115,14 @@ def test_the_engine_judges_the_criteria_at_the_end():
     run(eng, t); assert eng.outcome == "FAIL" and all(r.status == "fail" and "not measured" in r.detail for r in eng.results[1:])
     import json
     d = json.load(open(eng.result_path)); assert len(d["criteria"]) == 2 and d["criteria"][0]["ok"] is False and d["metrics"] == {}
+    # 0.8.119: a run that stopped at a failed step is not judged - one cause, one failed row; the criteria rows say why they were skipped
+    class Bad:
+        def connect(self): return False, "no slave answered"
+    called = []
+    eng = TestEngine(lambda: None, Bad(), lambda s: None, metrics=lambda e: called.append(1) or {"imu.gl.vec.max": 9.0, "imu.att.pitch.range": 1.0})
+    run(eng, t)
+    assert eng.outcome == "FAIL" and [r.status for r in eng.results] == ["fail", "skipped", "skipped"] and not called and eng.criteria_results == []
+    assert eng.results[1].detail == "not judged: the run stopped at step 1 (connect)" and eng.results[1].label.startswith("criterion: G force vec")
     t2 = Test("t906", "no criteria", steps=[Step("connect", 1)])
     eng = TestEngine(lambda: None, Mo(), lambda s: None, metrics=lambda e: {"imu.gl.vec.max": 0.6})
     run(eng, t2); assert eng.outcome == "PASS" and len(eng.results) == 1 and eng.metrics == {}       # no criteria: no analysis asked for

@@ -100,7 +100,7 @@ def test_the_simulated_lidar_rides_the_robot_at_its_mount():
 
 
 def test_the_lidar_connect_step():
-    assert "lidar_connect" in TP.OPS and TP.SETUP_OPS == ("system", "lidar_connect", "imu_zero")
+    assert "lidar_connect" in TP.OPS and TP.SETUP_OPS == ("system", "lidar_connect", "imu_connect", "imu_zero")
     s = TP.Step("lidar_connect", 1, params={"lidar": "sim"}); assert s.label() == "lidar_connect: connect the Livox lidar and its IMU (sim)"
     got = []
     eng = TP.TestEngine(lambda: None, None, lambda m: None, lidar_connect=lambda node, params, abort: (got.append((node, params)) or True, "ok"))

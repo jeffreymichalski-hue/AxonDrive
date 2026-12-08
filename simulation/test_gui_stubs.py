@@ -874,7 +874,7 @@ def test_the_sidebar_folds_sensors_imus_and_motors():
     """0.8.107: Sensors, IMUs and Motors are closed when the window opens. A click opens the item's page and its list (a second click
     closes it); IMUs opens inside Sensors. Motors lists the configuration's motors: a click on one opens the Motors page with that
     motor the active one. A search finds what is under a closed item."""
-    app = App(); app.step = 0
+    app = App(); app.step = 0; app.tests = {}                        # the saved tests come in further down
     og = app.goto; app.goto = lambda page: (og(page), setattr(app, "step", page))[0]                # the application shows the page
     activated = []; app._activate_motor = lambda mo: activated.append(mo)
     sb = GC.ConfigSidebar(W(), app)
@@ -1397,6 +1397,12 @@ def test_monitor_window_reads_bounded_history_on_its_own():
             src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "gui_test.py")).read()
             body = src[src.index("    def _show_result_screen(self):"):src.index("    def _next_dut(self):")]
             assert "grab_set()" not in body and "blocker" not in body                         # neither a grab nor a cover: the page stays visible
+            # 0.8.119: the buttons can not be pushed out of the panel (six failed rows did), and the keyboard closes it
+            assert "f.rowconfigure(4, weight=1); f.rowconfigure(5, minsize=64)" in body and "f.rowconfigure(5, weight=1)" not in body
+            assert "fails[:MAX_ROWS]" in body and "MAX_ROWS = 4" in body and '"<Escape>"' in body and "winfo_height()" in body
+            from src.gui_test import setup_hint
+            assert "VN-100" in setup_hint("imu_connect: connect the IMU (usb) and show it on the Monitor") and "lidar" in setup_hint("lidar_connect: connect the Livox lidar")
+            assert "motors" in setup_hint("system (arm_rcm_R1_L2_L3.json)") and setup_hint("coupled move mL_R002 (group of node 2)") == "" and setup_hint("criterion: usb - G force") == ""
             app.result_screen = W(); app.step = 5
             assert app.result_up(nudge=False) and app._run_test() is None
             app.goto(0); assert app.step == 5                                                   # the sidebar refuses while the result waits
@@ -2285,7 +2291,7 @@ def test_the_imu_zero_test_step_zeroes_the_simulated_vn100_and_resets_the_analyz
             rows_, truth_, meta_ = TF.load(os.path.join(run_dir, "20261127_090000_SN7_find_home_all_004.csv"))
             app._drain_log()
             assert len(rows_) >= 2 and meta_.get("imu") == rec.label and any("saved %d track points" % len(rows_) in l for l in _log_lines(app)), (len(rows_), meta_, [l for l in _log_lines(app) if "track" in l][-3:])
-            ok, detail = app._imu_zero_from_test(3, {"imu": "usb"}, threading.Event()); assert not ok and "no IMU for 'usb'" in detail
+            ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail   # (usb: under --sim the simulated VN-100 stands in, 0.8.113)
             ok, detail = app._imu_zero_from_test(3, {"imu": "node"}, threading.Event()); assert not ok and "no IMU for 'node'" in detail
             # the step is on the Test page's palette and in a test file's steps
             from src.testplan import Test, Step, OPS
@@ -2394,13 +2400,17 @@ def test_criteria_in_the_editor_and_the_analysis_callback():
             app._test_editor(t)
             ed = [k for k in app.kids if any(c[0] == "title" and c[1] and str(c[1][0]).startswith("Test editor") for c in k.calls)][-1]
             tv = _find_kind(ed, "crit")                                                                   # the criteria tree: one row from the file
-            assert tv is not None and len(tv.get_children()) == 1 and "step.overshoot_pct.max" in tv.items["0"]["values"][0] and tv.items["0"]["values"][2] == "30"
+            assert tv is not None and len(tv.get_children()) == 1 and "step.overshoot_pct.max" in tv.items["0"]["values"][0] and tv.items["0"]["values"][3] == "30" and tv.items["0"]["values"][1] == "test's"
             btn_add = _find(ed, "Add criterion"); btn_rm = _find(ed, "Remove criterion"); assert btn_add is not None and btn_rm is not None
             cmb = next(k for k in _walk(ed) if "imu.g.x.max" in (k.opts.get("values") or ()))
             cmb.opts["textvariable"].set("imu.gl.vec.max")
             mins = [k for k in _walk(ed) if k.opts.get("width") == 8 and "textvariable" in k.opts]
             mins[0].opts["textvariable"].set("1.0"); btn_add.opts["command"]()
-            assert len(tv.get_children()) == 2 and tv.items["1"]["values"][1] == "1" and tv.items["1"]["values"][2] == ""
+            assert len(tv.get_children()) == 2 and list(tv.items["1"]["values"][1:]) == ["test's", "1", ""]
+            cmb_imu = next(k for k in _walk(ed) if "livox" in (k.opts.get("values") or ()))               # 0.8.117: a criterion on one IMU of the run
+            cmb_imu.opts["textvariable"].set("livox"); btn_add.opts["command"]()
+            assert len(tv.get_children()) == 3 and tv.items["2"]["values"][1] == "livox"
+            tv.selection_set("2"); btn_rm.opts["command"](); cmb_imu.opts["textvariable"].set("test's"); assert len(tv.get_children()) == 2
             tv.selection_set("0"); btn_rm.opts["command"](); assert len(tv.get_children()) == 1 and "imu.gl.vec.max" in tv.items["0"]["values"][0], (tv.items, tv.sel)
             _find(ed, "Save test").opts["command"]()
             back = Test.load(os.path.join(tmp, "tS_T01.json")); assert back.criteria == [{"metric": "imu.gl.vec.max", "min": 1.0, "max": None}]
@@ -2704,9 +2714,9 @@ def _walk(widget):
 
 
 def _find_kind(widget, what):
-    """The criteria Treeview: the one whose columns are metric / min / max."""
+    """The criteria Treeview: the one whose columns are metric / imu / min / max."""
     for k in _walk(widget):
-        if isinstance(k, TK.ttk.Treeview) and tuple(k.opts.get("columns", ())) == ("metric", "min", "max"):
+        if isinstance(k, TK.ttk.Treeview) and tuple(k.opts.get("columns", ())) == ("metric", "imu", "min", "max"):
             return k
     return None
 
@@ -2942,7 +2952,142 @@ def test_a_series_of_runs_on_one_dut_and_next_dut_goes_to_run():
     finally:
         M.settings_path = old
 
+
+def test_the_imu_connect_step_connects_the_vn100_on_usb_and_opens_the_monitor():
+    """0.8.113: the imu_connect step connects the VN-100 on USB by itself (the Sensors page's connect_usb), checks the serial number the
+    step names, opens the Monitor on the IMU when asked and has it recorded for the run. Under --sim the simulated VN-100 stands in.
+    imu_zero waits for the Sensors page to finish reading the sensor just connected."""
+    G = _gui()
+    tmp = tempfile.mkdtemp(); old = M.settings_path
+    M.settings_path = lambda: os.path.join(tmp, "s.json")
+    try:
+        from src.testplan import Test, Step, TestEngine
+        import src.testplan as TP
+        assert "imu_connect" in TP.OPS and TP.SETUP_OPS == ("system", "lidar_connect", "imu_connect", "imu_zero")
+        st = Step("imu_connect", 2, params={"imu": "usb", "monitor": True}); assert st.label() == "imu_connect: connect the IMU (usb) and show it on the Monitor"
+        eng = TestEngine(lambda: None, None, lambda m: None); ok, detail = eng._do(st); assert not ok and "needs the GUI" in detail
+        # the real path, the sensor stood in for by a fake the page hands out
+        app = G.AxonGui(simulate=False, launcher=True, board_imu=False)
+        page = app.page_widgets[CP.PAGE["sensors"]]
+        class FakeVN:
+            kind = "vn100_serial"; host = "USB /dev/ttyUSB0"; serial = "0100133994"; model = "VN-100"; firmware = "2.1"; port = "/dev/ttyUSB0"; baud = 115200
+            def read(self): return {"ok": True, "rpy": [0.0, 0.0, 0.0], "rate": [0.0, 0.0, 0.0], "accel": [0.0, 0.0, 9.8], "quat": [0, 0, 0, 1], "t": time.time(), "rate_hz": 40.0}
+            def read_ref_frame(self): return [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+            def close(self): pass
+        fake = FakeVN(); asked = []
+        page.connect_usb = lambda port="", baud="auto", hz=40, abort=None: (asked.append((port, baud, hz)) or (fake, "/dev/ttyUSB0 at 115200"))
+        opened = []; app.open_monitor_window = lambda: opened.append(1)
+        applied = []; app.apply_monitor_selection = lambda sel, why="": applied.append(dict(sel))
+        recorded = []; app._record_for_test = lambda imu: recorded.append(imu)
+        out = {}
+        def run(key, params):
+            th = threading.Thread(target=lambda: out.update({key: app._imu_connect_from_test(2, params, threading.Event())}), daemon=True)
+            th.start(); assert _drain(app, 10.0, lambda: key in out), key
+            return out[key]
+        ok, detail = run("a", {"imu": "usb", "serial": "0100133994", "rate_hz": 50, "monitor": {"group": "Attitude", "signals": ["att_roll"], "window_s": 10.0, "track_mode": "arm"}})
+        assert ok and "serial 0100133994" in detail and "imu:serial:0100133994" in detail and "Monitor opened on it" in detail, detail
+        assert asked == [("", "auto", 50)] and opened == [1] and recorded == [fake]
+        assert applied == [{"group": "Attitude", "signals": ["att_roll"], "window_s": 10.0, "track_mode": "arm", "source": "imu:serial:0100133994"}]
+        ok, detail = run("b", {"imu": "usb", "serial": "100133994"})                              # the serial number with or without its leading zeros
+        assert ok and "Monitor" not in detail and len(recorded) == 2 and len(applied) == 1          # no monitor asked: recorded all the same, no window
+        ok, detail = run("c", {"imu": "usb", "serial": "0100999999"})
+        assert not ok and "is serial 0100133994, the test asks for 0100999999" in detail
+        page.connect_usb = lambda **k: (_ for _ in ()).throw(RuntimeError("no VN-100 answers on USB (no USB serial port (/dev/ttyUSB*, /dev/ttyACM*))"))
+        ok, detail = run("d", {"imu": "usb"}); assert not ok and detail.startswith("imu_connect: no VN-100 answers on USB")
+        ok, detail = app._imu_connect_from_test(2, {"imu": "livox"}, threading.Event()); assert not ok and "lidar_connect" in detail
+        app.closing = True
+        # under --sim the simulated VN-100 stands in, whatever serial the step names; imu_zero usb takes it too
+        app2 = G.AxonGui(simulate=True, launcher=True, board_imu=False)
+        app2.open_monitor_window = lambda: None
+        th = threading.Thread(target=lambda: out.update(s=app2._imu_connect_from_test(2, {"imu": "usb", "serial": "0100133994", "monitor": True}, threading.Event())), daemon=True)
+        th.start(); assert _drain(app2, 10.0, lambda: "s" in out)
+        ok, detail = out["s"]; assert ok and "simulated VN-100 stands in" in detail and "imu:serial:100426" in detail, detail
+        th = threading.Thread(target=lambda: out.update(z=app2._imu_zero_from_test(2, {"imu": "usb", "hold_s": 0.4}, threading.Event())), daemon=True)
+        th.start(); assert _drain(app2, 30.0, lambda: "z" in out) and out["z"][0], out.get("z")
+        app2.closing = True
+        # the test file for the rig: sets itself up, no lidar
+        t = Test.load_all()["t_R002_R1_L2_L3_No_Livox"]
+        assert [x.op for x in t.steps][:3] == ["imu_connect", "imu_zero", "system"] and t.steps[2].params == {"config": "arm_rcm_R1_L2_L3.json"}
+        assert t.steps[0].params["serial"] == "0100133994" and t.steps[0].params["monitor"]["track_mode"] == "arm" and t.steps[1].params["imu"] == "usb"
+        assert not any(x.op in ("lidar_connect", "monitor") or x.params.get("imu") == "livox" for x in t.steps) and t.monitor["source"] == "imu:serial:0100133994"
+        orig = Test.load_all()["t_R001_R1_L2_L3"]                                                    # the motion is the original's, step for step
+        assert [(x.op, x.node, x.move_id, x.duration_s) for x in t.steps[3:]] == [(x.op, x.node, x.move_id, x.duration_s) for x in orig.steps if x.op not in ("monitor", "imu_zero", "imu_connect", "system", "lidar_connect")]
+        # 0.8.117: the test with the lidar connects both IMUs itself and judges each on its own limits
+        assert [x.op for x in orig.steps][:5] == ["lidar_connect", "imu_connect", "imu_zero", "imu_zero", "system"] and orig.steps[2].params["imu"] == "usb" and orig.steps[3].params["imu"] == "livox"   # 0.8.118: both IMUs before the motors
+        assert sorted(set(c["imu"] for c in orig.criteria)) == ["livox", "usb"]
+    finally:
+        M.settings_path = old
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn(); print("ok", name)
+
+
+def test_a_vn100_that_went_silent_is_looked_for_again():
+    """0.8.119: connect_usb (the imu_connect step) returns a VN-100 already connected only while it still sends data; one unplugged or
+    powered down since is closed and the sensor is looked for again, and the failure says what to check."""
+    import types
+    from src import gui_sensors as GS, vn100_serial as V
+    cls = next(c for c in vars(GS).values() if isinstance(c, type) and "connect_usb" in vars(c))
+    class Imu:
+        def __init__(self, ok): self.ok = ok; self.closed = False
+        def read(self): return {"ok": self.ok}
+        def close(self): self.closed = True
+    logs = []
+    def page(imu):
+        me = types.SimpleNamespace(_busy=False, _auto_tried=False, serial_imus=[imu], app=types.SimpleNamespace(log=logs.append, ui_call=lambda fn: fn()))
+        def drop():
+            for i in me.serial_imus: i.close()
+            me.serial_imus = []
+        me._serial_disconnect = drop
+        return me
+    live = Imu(True); me = page(live)
+    assert cls.connect_usb(me) == (live, "already connected") and not live.closed
+    dead = Imu(False); me = page(dead)
+    keep = V.find_sensor; V.find_sensor = lambda log=None: (None, None, "no USB serial port")
+    try:
+        try:
+            cls.connect_usb(me); assert False, "a silent VN-100 was returned as connected"
+        except RuntimeError as e:
+            assert "no VN-100 found on USB - is it plugged in?" in str(e), e
+    finally:
+        V.find_sensor = keep
+    assert dead.closed and me.serial_imus == [] and me._busy is False and any("sends no data" in m for m in logs)
+
+
+def test_a_failed_connect_during_a_test_is_the_steps_to_report():
+    """0.8.120: when no interface can be opened the reason is a lost raw-Ethernet permission, and the log, the step and the panel say
+    so with the command that grants it; while a test runs there is no Connect failed box to wait on."""
+    from src.gui import raw_socket_hint, SETCAP_CMD
+    from src.gui_test import setup_hint
+    all_ = "enp129s0: could not open interface enp129s0; enxd8d090363196: could not open interface enxd8d090363196"
+    assert SETCAP_CMD in raw_socket_hint(all_) and "restart AxonDrive" in raw_socket_hint(all_)
+    assert raw_socket_hint("enp129s0: could not open interface enp129s0; enx1: no slave answered") == "" and raw_socket_hint("") == ""
+    assert "not allowed to open the network ports" in setup_hint("system (arm_rcm_R1_L2_L3.json)", "connect failed: " + all_)
+    assert "motors" in setup_hint("system (arm_rcm_R1_L2_L3.json)", "connect failed: enp129s0: no slave answered")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "src", "gui.py")).read()
+    body = src[src.index("    def _poll_connect(self, th, result, t0):"):src.index("    def _error(self, title, msg):")]
+    assert body.index('getattr(eng, "running", False)') < body.index('self._error("Connect failed"') and "self._connect_error = why" in body
+    step = open(os.path.join(root, "src", "gui_test.py")).read()
+    assert 'why = getattr(self, "_connect_error", "") if txt.startswith("failed") else ""' in step
+
+
+def test_an_enable_that_is_refused_says_why():
+    """0.8.121: a 1.7 drive whose faults will not clear names them (0x0006 = DRIVER, ESTOP: the E-stop is engaged, not the joint
+    encoder); a lost link gives a reason, never an empty one; the system step connects again after a lost link."""
+    from src import axon_defs as D
+    from src.gui_test import setup_hint
+    assert [n for i, n in enumerate(D.FAULT_BITS_1P7) if n and 0x0006 & (1 << i)] == ["DRIVER", "ESTOP"]
+    assert [n for i, n in enumerate(D.FAULT_BITS_1P7) if n and 0x0406 & (1 << i)] == ["DRIVER", "ESTOP", "ACTUATOR"]
+    d = "node 2: enable refused: faults [DRIVER, ESTOP] did not clear - the E-stop is engaged - release it (or power its circuit) and run again"
+    assert setup_hint("enable (node 2)", d).startswith("The E-stop is engaged.")
+    assert "motors" in setup_hint("enable (node 1)", "enable refused: the EtherCAT link to this motor is lost (SdoError) - check its power and cable")
+    assert setup_hint("enable (node 1)", "enable timed out") == ""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    m = open(os.path.join(root, "src", "master.py")).read()
+    assert 'what = ("the E-stop is engaged' in m and "why = str(e) or type(e).__name__" in m and "check the joint encoder and the fault list" not in m
+    g = open(os.path.join(root, "src", "gui_test.py")).read()
+    assert 'if self.motors and not lost and all(mo["master"].running for mo in self.motors)' in g
+

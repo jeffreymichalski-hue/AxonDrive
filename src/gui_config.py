@@ -214,8 +214,8 @@ class ConfigSidebar(tk.Frame):
     #   mv:<n>:<move id>   under a motor of Moves: the moves written for that motor's type (rotary / linear)
     #   fru:<fru id>       under FRU-Joints: the robot's FRUs (frus.frus_for the robot picked), each folding (0.8.110)
     #   fj:<fru>:<joint>   under a FRU: its joints
-    #   tm:<n>:<test id>   under a motor of Motors: the tests that run it (test_groups.for_motor; 0.8.111)
-    #   tj:<fru>:<joint>:<test id>   under a joint: the tests that move it (test_groups.for_joint)
+    #   tm:<n>:<test id>   under a motor of Motors: the tests that run it (testgroups.for_motor; 0.8.111)
+    #   tj:<fru>:<joint>:<test id>   under a joint: the tests that move it (testgroups.for_joint)
     def _kids(self, iid):
         """The ids listed directly under a row: fixed items first, then the rows made from the configuration."""
         return CP.children(iid) + [r for r in self._dyn_order if self._dyn[r]["parent"] == iid]
@@ -314,7 +314,7 @@ class ConfigSidebar(tk.Frame):
         def add(rid, parent, label, icon, ind, click, **more):
             self._make_row(rid, label, icon, ind, click)
             self._dyn[rid] = dict(parent=parent, label=label, **more); self._dyn_order.append(rid)
-        from . import test_groups as TG                   # 0.8.111: the tests under the motors they run and the joints they move
+        from . import testgroups as TG                   # 0.8.111: the tests under the motors they run and the joints they move
         mvd = {m.move_id: m for m in moves}
         def tlabel(t):                                    # a test's row: its id, its name and the motors it runs (0.8.112)
             ms = TG.info(t, mvd)["motors"]

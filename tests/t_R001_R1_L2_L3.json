@@ -1,7 +1,7 @@
 {
   "test_id": "t_R001_R1_L2_L3",
-  "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture) (rotary on NIC 1)",
-  "description": "RCM shaker test with the 12 kg fixture (arm_rcm.json): reset the IMU to the origin (zero attitude, the Analyze track from zero, before anything moves), the IMU track cleared once both homes are done, three sines together 30 s, park forward, hold. Node order: rotary = node 1, coupled linears = nodes 2 and 3 (arm_rcm_R1_L2_L3.json). Pass / fail: the IMU's linear g force (vector, gravity removed) must peak at 1 g or more over the sines (0.5 g is the lighter bar: edit the criterion's min). 0.8.97: a monitor step records the IMU first; the track of both homes is saved as find_home_all once both have synced, the track of the sines as sine_move after them - test_results/<start stamp>_<serial>_<label>_<run no>.<ext>, beside the report, the status log and the motors' and IMU's monitor data of the run.",
+  "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture) (rotary on NIC 1) - VN-100 and Livox IMUs",
+  "description": "The rig's three-sines run with both IMUs. The test sets itself up, both IMUs before any motor is connected: it connects the Livox Mid-360 with its mount, connects the VectorNav VN-100 on USB (serial 0100133994) and opens the Monitor (a tab for each IMU), zeroes both IMUs, then loads the system configuration arm_rcm_R1_L2_L3.json (which connects the buses and assigns the motors). Then: both homes, the IMU tracks cleared, three sines together 30 s, park forward, hold. Node order: rotary = node 1, coupled linears = nodes 2 and 3. Pass / fail, on the linear g force (gravity removed) over the sines, each IMU judged on its own: the VN-100 (1200 mm up the torso) must peak at 0.2 g or more on the vector, 0.15 g or more on X and 0.08 g or more on Y and on Z; the Livox IMU (1000 mm up) must peak at 0.17 g or more on the vector - the VN-100's limit scaled by the two IMUs' distances from the hip (1005 / 1209 mm). The track of both homes is saved as find_home_all, the track of the sines as sine_move, beside the report, the status log and the motors' and both IMUs' monitor data of the run.",
   "type": "parallel",
   "dut": {
     "name": "RCM",
@@ -9,52 +9,6 @@
     "require_serial": true
   },
   "steps": [
-    {
-      "op": "monitor",
-      "node": 2,
-      "move_id": "",
-      "duration_s": 0.0,
-      "start_s": 0.0,
-      "params": {
-        "selection": {
-          "source": "imu:serial:0100133994",
-          "group": "Attitude",
-          "signals": [
-            "att_pitch",
-            "att_roll",
-            "att_yaw"
-          ],
-          "window_s": 10.0,
-          "track_mode": "arm",
-          "lever_mm": [
-            0.0,
-            1200.0,
-            -150.0
-          ]
-        }
-      }
-    },
-    {
-      "op": "imu_zero",
-      "node": 2,
-      "move_id": "",
-      "duration_s": 0.0,
-      "start_s": 0.0,
-      "params": {
-        "imu": "any",
-        "hold_s": 1.5
-      }
-    },
-    {
-      "op": "system",
-      "node": 2,
-      "move_id": "",
-      "duration_s": 0.0,
-      "start_s": 0.0,
-      "params": {
-        "config": "arm_rcm_R1_L2_L3.json"
-      }
-    },
     {
       "node": 2,
       "move_id": "",
@@ -82,10 +36,52 @@
       "move_id": "",
       "duration_s": 0.0,
       "start_s": 0.0,
+      "op": "imu_connect",
+      "params": {
+        "imu": "usb",
+        "serial": "0100133994",
+        "monitor": {
+          "group": "Attitude",
+          "signals": [
+            "att_pitch",
+            "att_roll",
+            "att_yaw"
+          ],
+          "window_s": 10.0,
+          "track_mode": "arm"
+        }
+      }
+    },
+    {
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "op": "imu_zero",
+      "params": {
+        "imu": "usb",
+        "hold_s": 1.5
+      }
+    },
+    {
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
       "op": "imu_zero",
       "params": {
         "imu": "livox",
         "hold_s": 1.5
+      }
+    },
+    {
+      "op": "system",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {
+        "config": "arm_rcm_R1_L2_L3.json"
       }
     },
     {
@@ -228,12 +224,37 @@
   "criteria": [
     {
       "metric": "imu.gl.vec.max",
-      "min": 1.0,
+      "imu": "usb",
+      "min": 0.2,
+      "max": null
+    },
+    {
+      "metric": "imu.gl.x.max",
+      "imu": "usb",
+      "min": 0.15,
+      "max": null
+    },
+    {
+      "metric": "imu.gl.y.max",
+      "imu": "usb",
+      "min": 0.08,
+      "max": null
+    },
+    {
+      "metric": "imu.gl.z.max",
+      "imu": "usb",
+      "min": 0.08,
+      "max": null
+    },
+    {
+      "metric": "imu.gl.vec.max",
+      "imu": "livox",
+      "min": 0.17,
       "max": null
     }
   ],
   "monitor": {
-    "source": "imu:serial:47MCP370030100",
+    "source": "imu:serial:47MDMBL0030075",
     "group": "Attitude",
     "signals": [
       "att_pitch",

@@ -334,6 +334,7 @@ rather than a tracked unit leave `require_serial` false.
 | `halt` | Stops any running generator and holds. | — |
 | `disable` | Disables the drive (mode OFF, CiA 402 disable) and moves on. | — |
 | `imu_zero` | (`imu: livox` zeroes the Livox Mid-360's IMU a `lidar_connect` step connected - `livox_sim` / `livox_real` when both are open; 0.8.103.) Reset the IMU to the origin: waits until it is still (`hold_s`), stores the zero attitude where it is (a VN-100 on USB tares itself, a board's IMU through its reference frame - the same store as the Sensors page's Set zero) and starts the Monitor's velocity / position track and g-force statistics over. Needs the GUI. In a parallel or timed test it is a setup step like `system`: it runs before any node's list starts, in file order, so the IMU is zeroed while nothing moves. First, before `system`, it zeroes a VN-100 on USB; after `system` it can zero a board's IMU. | `imu`: `any` (the board IMU of the step's node, else the first board IMU, else the VN-100 on USB, else the simulated one), `node`, `usb` or `sim`; `hold_s` (default 1.5) |
+| `imu_connect` | Connects the VectorNav VN-100 on USB for the test (0.8.113), so a run does not depend on someone having connected it on the Sensors page. With no `port` every USB serial port is tried at every rate, as the page's Auto does; a VN-100 that is already connected is kept. `serial` is the serial number the sensor must have: the step fails on another one (leading zeros do not matter). `monitor` opens the Monitor window on this IMU: `true` for the Attitude group, or a Monitor selection without its source (`group`, `signals`, `window_s`, `track_mode`). The IMU is recorded and logged for the run from here on. The step fails when no VN-100 answers or it sends no data. Under `--sim` the simulated VN-100 stands in. Needs the GUI. A setup step: in a parallel or timed test it runs first, in file order - put it first, then `imu_zero` with `imu: usb`, then `system`. | `imu` (`usb`), `serial`, `port`, `baud`, `rate_hz`, `monitor` |
 | `lidar_connect` | Connects the Livox Mid-360 and its IMU (0.8.103), so the IMU can be zeroed (`imu_zero` with `imu: livox`), shown on the Monitor and recorded for the test's IMU log and criteria. `lidar`: `sim` - the simulated lidar, which rides the robot's chain at the Livox mount; `real` - the lidar on the network (address from `lidar_ip`, else the system configuration's `lidars.livox`, else the settings file); `auto` - the simulated one under `--sim`, the real one otherwise. `mount` is the IMU's mount the test runs with, put into the robot model (`robot_model.imus.livox`): `mount_mm` [x, y, z] in the robot frame and `mount_rpy_deg` [roll, pitch, yaw] from level. A lidar that is already connected is kept. The step fails when the lidar does not answer or sends no IMU data. Needs the GUI. A setup step like `system` and `imu_zero`: in a parallel or timed test it runs first, in file order - put it after `system` and before the Livox `imu_zero`. When the test's Monitor selection names this lidar's IMU (`imu:serial:<the lidar's serial number>`; the simulated lidar is `47MCPSIM000001`) the selection is applied again once the lidar is connected, and the run's IMU log, criteria and track files are that IMU's. | `lidar` (`sim` / `real` / `auto`), `lidar_ip`, `host_ip`, `mount` |
 | `monitor` | Switches every Monitor to the step's selection (`params.selection`, as Save to Test writes it): the linear motor's signals for its steps, the rotary's for its, All motors at the end (0.8.81); opens the Monitor window when none is up (0.8.97; `open: false` leaves it closed - the IMU named is recorded either way). The editor's palette records what the Monitor shows when the step is added | `selection`, `open` |
 | `imu_track_clear` | Clears the Monitor's IMU tracks (the kept ones too) and starts its velocity / position and g-force statistics over; the IMU's own zero is not touched. A lane step: it runs where it is put - after the home, before the moves under test (in a parallel test put it after the sync that follows both homes). Passes with nothing to do when no IMU is being recorded. | — |
@@ -354,6 +355,31 @@ fail, with the value and the bound in its detail - and a failing criterion fails
 measured (no IMU recorded, no step move) fails as *not measured*. The editor's **Pass / fail criteria** panel adds and removes them
 (the metric from a list, min and / or max); the report's text shows the g-force table and the step table under the steps, and the
 `.json` carries `criteria` and `metrics`.
+
+**Criteria are judged only on a run that completed (0.8.119).** When a step failed, the criteria are not evaluated: each gets a result
+row with status `skipped` and the detail `not judged: the run stopped at step N (<step>)`, and the `.json` carries an empty `criteria`
+list. The failed step is then the one cause on the result panel. (Before, a run that never connected its IMU failed every one of
+that IMU's limits as *not measured*, and a run that ended in a drive fault could pass a g-force minimum on the jolt of the fault.)
+The setup steps also recover on their own from a connection that went silent since it was made: `imu_connect` closes a VN-100 that
+sends no data and looks for the sensor again, `lidar_connect` connects the lidar again.
+
+**A criterion on one IMU of the run (0.8.117).** A run can record more than one IMU (the VN-100 and the lidar's). A criterion with
+`"imu"` is judged on that IMU, over the same window: `"usb"` the VN-100 (the simulated one stands in under `--sim`), `"livox"` the
+lidar's IMU, `"sim"` the simulated VN-100, or part of a serial number. Without `"imu"` it is judged on the test's own IMU (the one the
+`monitor` selection names), as before. So one test can hold each IMU to its own limits:
+
+```json
+"criteria": [
+  {"metric": "imu.gl.vec.max", "imu": "usb",   "min": 0.2,  "max": null},
+  {"metric": "imu.gl.vec.max", "imu": "livox", "min": 0.17, "max": null}
+]
+```
+
+The result row reads `criterion: usb - <label>` with the IMU's name and serial number in its detail
+(`imu.gl.vec.max [VN-100 0100133994] = 0.33 g (min 0.2)`); a criterion naming an IMU the run did not record fails as *not measured*.
+The report's text carries a g-force table for each IMU, and the `.json` carries them under `metrics.imus`. In the editor, the
+**IMU** box beside min and max picks it (*test's*, usb, livox, sim, or type part of a serial number). The FAIL screen shows the bound
+in its **Pass Criteria** column.
 
 The metrics (`src/imu_analysis.py`, `catalog()`):
 
@@ -376,8 +402,9 @@ three or six repeated steps is judged on all of them. The attitude channel is th
 RCM fixture's rotary). A step move for this analysis should hold its target for the whole response: `completion: continuous` with
 `timeout_s` of a few seconds (`mS_R001` / `mS_R002` and `mS_L001` / `mS_L002`: +-5 deg and +-5 mm, held 3 s). The step tests `tS_R001`
 (rotary) and `tS_L001` (coupled linears) run three +5 / -5 pairs after `imu_zero`, home and `imu_track_clear`, with criteria on the
-overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` requires the
-linear vector g force to peak at 1 g or more over its sines (`imu.gl.vec.max` min 1.0; set 0.5 for the lighter bar). It names
+overshoot (25 %), the settling time (1.5 s) and the rise time (1 s) - placeholders to tune from real runs. `t_R001_R1_L2_L3` connects both IMUs itself, before its `system` step connects the motors (0.8.118: `lidar_connect` first, then
+`imu_connect` for the VN-100, which opens the Monitor with a tab for each IMU, then an `imu_zero` for each) and holds each to its own limits on the linear g force over its sines (0.8.117): the VN-100
+0.2 g or more on the vector and X, 0.08 g on Y and Z; the lidar's IMU, lower on the torso, 0.17 g on the vector (the VN-100's limit scaled by the IMUs' distances from the hip). It names
 `arm_rcm_R1_L2_L3.json` - the rig's wiring, the rotary on node 1 - so the system step refuses it where the motors come up in another
 order, the simulator's among them (linear, linear, rotary); `t_R001_L1_L2_R3` (0.8.96) is the same fifteen steps with the coupled
 linears on nodes 1 and 2 and the rotary on node 3, naming `arm_rcm.json`: the one to run under `--sim`.

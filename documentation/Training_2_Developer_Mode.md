@@ -1,6 +1,6 @@
 # AxonDrive Training, Part 2 - Developing Tests (Developer Mode)
 
-*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.112, November 2026.*
+*For engineers who connect the bench, configure motors, define moves and write tests. Assumes Part 1. AxonDrive 0.8.113, November 2026.*
 
 ## 1. The Configure sidebar
 
@@ -96,6 +96,7 @@ In a parallel test the engine groups the steps by node and runs each node's list
 | sync | n | parallel: barrier by label; timed: checkpoint | label, timeout_s | bench barrier (tm01); checkpoint simulator |
 | disable | n | mode OFF and disable; the coupled group | - | bench |
 | deenergize | n | disable and wait for the firmware to confirm the motor is off; the coupled group | timeout_s | bench |
+| imu_connect | n | connect the VectorNav VN-100 on USB by itself (0.8.113), check its serial number, and open the Monitor on it; a setup step, put first | imu (`usb`), serial, port, baud, rate_hz, monitor | simulator (the simulated VN-100 stands in) |
 | lidar_connect | n | connect the Livox Mid-360 and its IMU (0.8.103): the simulated lidar, which rides the robot at its mount, or the real one; a setup step, put after `system` | lidar (`sim` / `real` / `auto`), lidar_ip, host_ip, mount | simulator |
 | imu_zero | n | zero an IMU's attitude where it sits; `imu: livox` is the lidar's IMU. An IMU a test zeroes is recorded and logged for the run (0.8.104) | imu, hold_s | bench (VN-100); simulator (Livox) |
 
@@ -174,6 +175,8 @@ Each write to the IMU resets a VN-100 for about a second (the status line shows 
 **Two IMUs in a run (0.8.104).** A run logs every IMU it uses: the test's IMU as `<run>_imu_monitor_<NNN>`, each other as `<run>_imu_<kind>_<serial>_monitor_<NNN>`, and the report's `imus` says which is which. **Analyze > Repeatability** names each IMU in the Source column, compares each with the same IMU of the other runs, and in its orange **compare** rows gives the difference between the two IMUs of a run - RMS, maximum and mean - on `link_pitch` / `link_roll` / `link_yaw` (the torso link's attitude in the robot frame as each IMU sees it, its mount taken out: two IMUs on one link must agree), on the size of the angular rate, and on the g force (which differs where the IMUs sit apart). The link channels are on the Monitor too (group **Link**); they need the motors' centers (Find Home).
 
 **Unattended series (0.8.105).** The serial prompt's **Run #** runs a test that many times in a row on one unit, without the result window between runs; see Part 1. With Repeatability this is the long-run check: set Run # to 50, come back, and Analyze the last 50 runs.
+
+**Limits for each IMU in one test (0.8.117).** A test that records both the VN-100 and the lidar's IMU can judge each on its own limits: in the test editor's **Pass / fail criteria** panel pick the metric, type the min or max, and pick the **IMU** (*test's*, usb for the VN-100, livox). The rig's test `t_R001_R1_L2_L3` does this: it connects both IMUs itself, and the lidar's limit is the VN-100's scaled by the two IMUs' distances from the hip (the lidar sits 200 mm lower, so the same rotation moves it less). The report shows a g-force table for each IMU. The test connects and zeroes both IMUs before it connects the motors, and the Monitor shows a tab for each IMU, including a lidar connected after the Monitor opened (0.8.118).
 
 ## 15. The Monitor's IMU tabs
 
