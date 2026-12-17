@@ -16,7 +16,7 @@ At the top right the bar shows the connection state and, next to it, a button th
 
 | State (text and dot) | Button | Means |
 |---|---|---|
-| **Disconnected** (red) | **Connect** (green) | no EtherCAT bus is open. Connect opens the buses on the interfaces ticked on the Connection page (wired ports are ticked by default; with `--sim` the three simulated buses). If none is ticked the Connection page opens so you can tick them. When the scan ends, the **Robots** page opens by itself (in developer mode): it identifies the robot from the motors found, loads its system configuration and selects the motors. |
+| **Disconnected** (red) | **Connect** (green) | no EtherCAT bus is open. Connect opens the buses on the interfaces ticked on the Connection page (the saved motor ports, or without a saved order the wired ports, are ticked by default; with `--sim` the three simulated buses). If none is ticked the Connection page opens so you can tick them. When the scan ends, the **Robots** page opens by itself (in developer mode): it identifies the robot from the motors found, loads its system configuration and selects the motors. |
 | **Connecting ...** (amber) | **Connecting ...** (grey) | the buses are being opened and scanned; the button does nothing until it ends |
 | **Connected - N bus(es)** (green) | **Disconnect** (slate) | one or more buses are open and scanned; no motors are selected yet |
 | **Connected - N motor(s)** (green) | **Disconnect** (slate) | N motors are selected and their cyclic exchange is running |

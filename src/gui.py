@@ -1161,7 +1161,12 @@ class AxonGui(TestPagesMixin, tk.Tk):
         ttk.Checkbutton(srow, text="Use the built-in simulator (no hardware): the list below then offers simulated motors instead of NICs", variable=self.var_sim, command=self._refresh_adapters).pack(side="left")
         self.var_sim_type = tk.StringVar(value="rotary")             # kept for the single-motor code paths
         self.if_frame = ttk.LabelFrame(f, text="Interfaces", padding=6); self.if_frame.pack(anchor="w", fill="x", pady=4)
-        self.if_vars = {}                                              # ifname -> BooleanVar
+        self.if_vars = {}                                              # ifname -> BooleanVar, in list order: the buses are opened, and the motors numbered, in this order
+        prow = ttk.Frame(f); prow.pack(anchor="w", pady=(0, 2))        # 0.8.122: the motor port order
+        ttk.Button(prow, text="Save port order", command=self._save_port_order).pack(side="left")
+        ttk.Button(prow, text="Clear saved order", command=self._clear_port_order).pack(side="left", padx=6)
+        ttk.Button(prow, text="Refresh list", command=self._refresh_adapters).pack(side="left")
+        self.lbl_ports = ttk.Label(f, text="", foreground=MUTED, wraplength=900, justify="left"); self.lbl_ports.pack(anchor="w", pady=(0, 2))
         brow = ttk.Frame(f); brow.pack(anchor="w", pady=8)
         self.btn_connect = ttk.Button(brow, text="Connect", style="BigGreen.TButton", command=self._open); self.btn_connect.pack(side="left")
         self.btn_rescan = ttk.Button(brow, text="Rescan", command=lambda: self._open(auto=False), state="disabled"); self.btn_rescan.pack(side="left", padx=6)
@@ -1202,23 +1207,74 @@ class AxonGui(TestPagesMixin, tk.Tk):
 
     def _refresh_adapters(self):
         """Rebuild the interface checklist: real NICs, or the three simulated motors in simulator mode.
-        Wired ports are ticked by default; Wi-Fi, loopback and virtual links are listed unticked."""
-        for w in self.if_frame.winfo_children():
-            w.destroy()
-        self.if_vars = {}
+        0.8.122: with a saved motor port order (ports.py) the saved ports come first, in that order, ticked, and the other wired ports
+        are unticked. Without one, ports named ethercat* are first and ticked; with no such port every wired port is ticked."""
+        from . import ports as _ports
+        self._ports_missing = []
         if self.var_sim.get():
             entries = [(n, d, True) for n, d in self.SIM_BUSES]
         else:
             self.adapters = PysoemBackend.adapters()
-            # wired Ethernet only: kernel names en* / eth*, never loopback, Wi-Fi, bridges, docker or virtual links
-            skip = ("lo", "wl", "docker", "veth", "br-", "virbr", "tun", "tap", "vmnet", "vbox")
-            entries = [(n, d, True) for n, d in self.adapters if n.startswith(("en", "eth")) and not n.startswith(skip)]
-            if not entries:
-                ttk.Label(self.if_frame, text="(no wired Ethernet adapter found - pysoem installed?)", foreground=BAD).pack(anchor="w")
+            entries, self._ports_missing = _ports.arrange(self.adapters, _ports.saved_order())
+        self._draw_if_rows(entries)
+
+    def _draw_if_rows(self, entries):
+        """Draw the checklist from (name, description, ticked) in order; the up and down buttons reorder the real ports."""
+        for w in self.if_frame.winfo_children():
+            w.destroy()
+        self.if_vars = {}
+        sim = bool(self.var_sim.get())
+        if not entries and not sim:
+            ttk.Label(self.if_frame, text="(no wired Ethernet adapter found - pysoem installed?)", foreground=BAD).pack(anchor="w")
         for n, d, on in entries:
+            row = ttk.Frame(self.if_frame); row.pack(anchor="w", fill="x")
             v = tk.BooleanVar(value=on); self.if_vars[n] = v
-            ttk.Checkbutton(self.if_frame, text="%-14s %s" % (n, d or ""), variable=v).pack(anchor="w")
+            if not sim:
+                ttk.Button(row, text="\u25b2", width=2, command=lambda n=n: self._move_port(n, -1)).pack(side="left")
+                ttk.Button(row, text="\u25bc", width=2, command=lambda n=n: self._move_port(n, +1)).pack(side="left", padx=(1, 6))
+            ttk.Checkbutton(row, text="%-14s %s" % (n, d or ""), variable=v).pack(side="left")
+        for n in getattr(self, "_ports_missing", []):
+            ttk.Label(self.if_frame, text="%-14s saved motor port - NOT FOUND: plug its adapter in and press Refresh list" % n, foreground=BAD).pack(anchor="w")
         self.ifname = next((n for n, v in self.if_vars.items() if v.get()), None)   # first ticked: the single-bus paths still use it
+        self._port_order_status()
+
+    def _port_order_status(self):
+        if not hasattr(self, "lbl_ports"):
+            return
+        from . import ports as _ports
+        if self.var_sim.get():
+            self.lbl_ports.configure(text="Simulated motors: the port order does not apply.", foreground=MUTED); return
+        saved = _ports.saved_order()
+        if saved:
+            self.lbl_ports.configure(text="Saved motor port order: %s. The buses are opened, and the motors numbered, in this order, whichever USB port each adapter is in."
+                                          % ", ".join(saved), foreground=BAD if getattr(self, "_ports_missing", []) else OK)
+        else:
+            self.lbl_ports.configure(text="No motor port order is saved: the ports are in the order Linux found them, which changes with the USB port each adapter is in. "
+                                          "Tick the motor ports, put them in motor order with the arrows, then press Save port order.", foreground=WARN)
+
+    def _move_port(self, name, delta):
+        from . import ports as _ports
+        state = {n: bool(v.get()) for n, v in self.if_vars.items()}
+        desc = dict(getattr(self, "adapters", []) or [])
+        order = _ports.move(list(self.if_vars), name, delta)
+        self._draw_if_rows([(n, desc.get(n, ""), state[n]) for n in order])
+
+    def _save_port_order(self):
+        from . import ports as _ports
+        if self.var_sim.get():
+            return
+        chosen = [n for n, v in self.if_vars.items() if v.get()]
+        if not chosen:
+            self._error("No port ticked", "Tick the motor ports and put them in motor order first"); return
+        _ports.save_order(chosen)
+        self.log("ports: motor port order saved: %s" % ", ".join(chosen))
+        self._refresh_adapters()
+
+    def _clear_port_order(self):
+        from . import ports as _ports
+        _ports.clear_order()
+        self.log("ports: the saved motor port order was cleared")
+        self._refresh_adapters()
 
     def _p_select(self):
         """2  Select: the node table and the motor tabs now live at the foot of the Robots page; this page just points there."""
@@ -2083,6 +2139,17 @@ class AxonGui(TestPagesMixin, tk.Tk):
         chosen = [n for n, v in self.if_vars.items() if v.get()]
         if not chosen:
             self._error("No interface", "Tick at least one interface (or simulated motor) in the list"); return
+        if not self.var_sim.get():                                     # 0.8.122: a saved motor port that is gone would move every later motor up one bus
+            from . import ports as _ports
+            present = {n for n, _ in PysoemBackend.adapters()}
+            gone = [n for n in _ports.saved_order() if n not in present]
+            if gone:
+                why = "saved motor port%s not found: %s" % ("s" if len(gone) > 1 else "", ", ".join(gone))
+                self._connect_error = why
+                self.lbl_connect.configure(text="failed", foreground=BAD)
+                self.log("connect failed: %s. Plug the adapter in and press Refresh list, or press Clear saved order." % why)
+                self._error("Motor port not found", "%s.\n\nPlug the adapter in and press Refresh list, or press Clear saved order on the Connection page." % (why[0].upper() + why[1:]))
+                return
         for n in chosen:
             try:
                 m = AxonMaster(self._backend_for(n), log=self.log)

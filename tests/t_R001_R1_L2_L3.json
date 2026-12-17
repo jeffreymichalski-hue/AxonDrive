@@ -1,7 +1,7 @@
 {
   "test_id": "t_R001_R1_L2_L3",
   "name": "RCM fixture: three sines together, 30 s, park leaned forward (12 kg fixture) (rotary on NIC 1) - VN-100 and Livox IMUs",
-  "description": "The rig's three-sines run with both IMUs. The test sets itself up, both IMUs before any motor is connected: it connects the Livox Mid-360 with its mount, connects the VectorNav VN-100 on USB (serial 0100133994) and opens the Monitor (a tab for each IMU), zeroes both IMUs, then loads the system configuration arm_rcm_R1_L2_L3.json (which connects the buses and assigns the motors). Then: both homes, the IMU tracks cleared, three sines together 30 s, park forward, hold. Node order: rotary = node 1, coupled linears = nodes 2 and 3. Pass / fail, on the linear g force (gravity removed) over the sines, each IMU judged on its own: the VN-100 (1200 mm up the torso) must peak at 0.2 g or more on the vector, 0.15 g or more on X and 0.08 g or more on Y and on Z; the Livox IMU (1000 mm up) must peak at 0.17 g or more on the vector - the VN-100's limit scaled by the two IMUs' distances from the hip (1005 / 1209 mm). The track of both homes is saved as find_home_all, the track of the sines as sine_move, beside the report, the status log and the motors' and both IMUs' monitor data of the run.",
+  "description": "The rig's three-sines run with both IMUs. The test sets itself up, both IMUs before any motor is connected: it connects the Livox Mid-360 with its mount, connects the VectorNav VN-100 on USB (serial 0100133994) and opens the Monitor (a tab for each IMU), zeroes both IMUs, then loads the system configuration arm_rcm_R1_L2_L3.json (which connects the buses and assigns the motors). A 3 s dwell before each enable lets the buses settle after the connect (added December 14 2026 for the USB NICs). Then: both homes, the IMU tracks cleared, three sines together 30 s, park forward, hold. Node order: rotary = node 1, coupled linears = nodes 2 and 3. Pass / fail, on the linear g force (gravity removed) over the sines, each IMU judged on its own: the VN-100 (1200 mm up the torso) must peak at 0.2 g or more on the vector, 0.15 g or more on X and 0.08 g or more on Y and on Z; the Livox IMU (1000 mm up) must peak at 0.17 g or more on the vector - the VN-100's limit scaled by the two IMUs' distances from the hip (1005 / 1209 mm). The track of both homes is saved as find_home_all, the track of the sines as sine_move, beside the report, the status log and the motors' and both IMUs' monitor data of the run.",
   "type": "parallel",
   "dut": {
     "name": "RCM",
@@ -85,6 +85,14 @@
       }
     },
     {
+      "op": "dwell",
+      "node": 2,
+      "move_id": "",
+      "duration_s": 3.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
       "op": "enable",
       "node": 2,
       "move_id": "",
@@ -136,6 +144,14 @@
       "node": 2,
       "move_id": "",
       "duration_s": 0.0,
+      "start_s": 0.0,
+      "params": {}
+    },
+    {
+      "op": "dwell",
+      "node": 1,
+      "move_id": "",
+      "duration_s": 3.0,
       "start_s": 0.0,
       "params": {}
     },

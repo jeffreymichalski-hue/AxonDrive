@@ -17,7 +17,7 @@ Stop the run with **Stop**; stop everything at once with **E-STOP**. The full st
 ## 2. Connect a bench and look at it (engineer)
 
 1. Choose **Configure** on the launch screen. The list down the left is the sidebar ([The Configure Window](50_configure.md)).
-2. **Connect:** press **Connect** at the top right (with `--sim` the simulated buses are ticked by default; live, the wired ports are; the **Connection** item shows the interfaces). The state changes to **Connected - N bus(es)**.
+2. **Connect:** press **Connect** at the top right (with `--sim` the simulated buses are ticked by default; live, the saved motor ports are, or the wired ports when no order is saved; the **Connection** item shows the interfaces and sets their order). The state changes to **Connected - N bus(es)**.
 3. **Robots:** this page opens by itself. It identifies the robot from the motors found, loads its system configuration and selects the motors, and the state changes to **Connected - N motor(s)**. If more than one saved configuration fits, or none does, it says so: choose the robot and a configuration and press **Apply**, or **Browse ...**.
 4. **Failsafes** (the limits): check each motor's limits, then **Apply limits**.
 5. **Motors**, tab **Enable**: enable a motor. Keep a hand near E-STOP.
